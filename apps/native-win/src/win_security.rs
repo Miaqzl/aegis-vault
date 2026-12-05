@@ -37,7 +37,8 @@ pub mod platform {
         GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
     };
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatA, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
+        RegisterClipboardFormatA, SetClipboardData,
     };
     use windows::Win32::System::Diagnostics::Debug::{
         CheckRemoteDebuggerPresent, IsDebuggerPresent,
@@ -556,13 +557,42 @@ pub mod platform {
         Ok(())
     }
 
+    pub fn clipboard_sequence_number() -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
+    }
+
     pub fn clear_clipboard() {
+        // Active Defense: overwrite clipboard with 32-char random noise (marked non-history)
+        // before emptying, defeating third-party clipboard history sniffers.
+        let mut noise = [0u8; 24];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut noise);
+        let noise_str: String = noise.iter().map(|b| format!("{:02x}", b)).collect();
+        let _ = copy_secret_protected(&noise_str);
         unsafe {
             if OpenClipboard(HWND::default()).is_ok() {
                 let _ = EmptyClipboard();
                 let _ = CloseClipboard();
             }
         }
+    }
+
+    /// Computes SHA-256 of the running executable on disk for active runtime tamper detection.
+    pub fn compute_current_exe_sha256() -> Option<String> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let path = std::env::current_exe().ok()?;
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = file.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let digest = hasher.finalize();
+        Some(digest.iter().map(|b| format!("{:02x}", b)).collect())
     }
 
     /// Audits all DLLs loaded inside our own process to detect unexpected hook/injected modules
@@ -671,7 +701,23 @@ pub mod platform {
         Ok(())
     }
 
+    pub fn clipboard_sequence_number() -> u32 {
+        0
+    }
+
     pub fn clear_clipboard() {}
+
+    pub fn compute_current_exe_sha256() -> Option<String> {
+        None
+    }
+
+    pub fn is_debugger_attached() -> bool {
+        false
+    }
+
+    pub fn audit_loaded_dlls() -> Vec<String> {
+        Vec::new()
+    }
 
     pub fn dpapi_save_secret_key(_secret_key: &str) -> Result<(), String> {
         Err("DPAPI is Windows-only".into())

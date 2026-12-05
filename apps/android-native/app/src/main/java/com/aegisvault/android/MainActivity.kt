@@ -37,6 +37,7 @@ import com.aegisvault.android.crypto.EncryptedEnvelope
 import com.aegisvault.android.net.CloudVaultRecord
 import com.aegisvault.android.net.CloudflareSyncClient
 import com.aegisvault.android.net.PendingApprovalItem
+import com.aegisvault.android.net.SecurityEventItem
 import com.aegisvault.android.net.SyncConflictException
 import com.aegisvault.android.net.UnauthorizedException
 import com.aegisvault.android.security.AndroidSecurity
@@ -67,6 +68,7 @@ data class AndroidServiceSummary(
     val title: String,
     val url: String,
     val favorite: Boolean,
+    val isHoneypot: Boolean = false,
     val trashedAt: Long?,
     val accounts: List<AndroidAccountSummary>,
     val envelope: EncryptedEnvelope,
@@ -264,6 +266,7 @@ private fun parseSummaries(records: List<CloudVaultRecord>, ring: DerivedKeyRing
                 title = obj.getString("title"),
                 url = obj.optString("url", ""),
                 favorite = obj.optBoolean("favorite", false),
+                isHoneypot = obj.optBoolean("isHoneypot", false),
                 trashedAt = trashedAt,
                 accounts = accounts,
                 envelope = rec.envelope,
@@ -317,6 +320,9 @@ fun AegisAndroidM3App(
     var cachedRecords by remember { mutableStateOf<List<CloudVaultRecord>>(emptyList()) }
     var services by remember { mutableStateOf<List<AndroidServiceSummary>>(emptyList()) }
     var pendingApprovals by remember { mutableStateOf<List<PendingApprovalItem>>(emptyList()) }
+    var securityEvents by remember { mutableStateOf<List<SecurityEventItem>>(emptyList()) }
+    var sessionVersion by remember { mutableIntStateOf(1) }
+    var revokingAll by remember { mutableStateOf(false) }
 
     // Navigation & Filters
     var selectedTab by remember { mutableIntStateOf(0) } // 0=Vault, 1=Approvals, 2=Audit, 3=Generator, 4=Settings
@@ -505,6 +511,15 @@ fun AegisAndroidM3App(
                 continue
             } catch (_: Exception) {
                 offlineMode = true
+            }
+
+            // 3. Independent Active Defense Security Radar polling
+            try {
+                val secResp = withContext(Dispatchers.IO) { client.fetchSecurityEvents(activeTok) }
+                sessionVersion = secResp.sessionVersion
+                securityEvents = secResp.events
+            } catch (_: Exception) {
+                // Non-fatal if older Worker does not support /api/security/events yet
             }
 
             delay(3000)
@@ -975,15 +990,22 @@ fun AegisAndroidM3App(
                         unselectedTextColor = m3.textMuted,
                     ),
                 )
+                val recentAlertsCount = remember(securityEvents, tickSec) {
+                    val cutoff = System.currentTimeMillis() - 86_400_000L
+                    securityEvents.count {
+                        it.createdAt >= cutoff && it.eventType in setOf("honey_tripwire", "duress_triggered", "runtime_tamper")
+                    }
+                }
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
                     icon = {
                         BadgedBox(
                             badge = {
-                                if (weakServices.isNotEmpty()) {
+                                val badgeN = weakServices.size + recentAlertsCount
+                                if (badgeN > 0) {
                                     Badge(containerColor = Color(0xFFE11D48), contentColor = Color.White) {
-                                        Text("${weakServices.size}")
+                                        Text("$badgeN")
                                     }
                                 }
                             }
@@ -1417,43 +1439,206 @@ fun AegisAndroidM3App(
                         }
                     }
 
-                    // ===== TAB 2: WATCHTOWER AUDIT =====
+                    // ===== TAB 2: ACTIVE DEFENSE RADAR & WATCHTOWER AUDIT =====
                     2 -> {
-                        Text("安全审计中心", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = m3.text)
-                        Spacer(Modifier.height(12.dp))
-                        Surface(
-                            shape = RoundedCornerShape(24.dp),
-                            color = m3.primaryContainer,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(Modifier.padding(20.dp)) {
-                                Text("安全健康评分", fontSize = 12.sp, color = m3.onPrimaryContainer.copy(alpha = 0.8f))
-                                Row(verticalAlignment = Alignment.Bottom) {
-                                    Text("$healthScore", fontSize = 36.sp, fontWeight = FontWeight.Bold, color = m3.onPrimaryContainer)
-                                    Text(" / 100", fontSize = 15.sp, color = m3.onPrimaryContainer.copy(alpha = 0.7f), modifier = Modifier.padding(bottom = 6.dp))
-                                }
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    "弱密码 ${weakServices.size} · 未开 2FA ${no2faServices.size} · 总条目 ${activeServices.size}",
-                                    fontSize = 12.sp,
-                                    color = m3.onPrimaryContainer,
-                                )
-                            }
-                        }
-                        Spacer(Modifier.height(14.dp))
                         val risks = (weakServices + no2faServices).distinctBy { it.id }
-                        if (risks.isEmpty()) {
-                            Surface(shape = RoundedCornerShape(20.dp), color = m3.surfaceLow, modifier = Modifier.fillMaxWidth()) {
-                                Text(
-                                    "密码库健康状态优秀，未检测到弱密码风险！",
-                                    color = m3.success,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(20.dp),
-                                )
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            contentPadding = PaddingValues(bottom = 84.dp),
+                        ) {
+                            item {
+                                Text("安全雷达与主动防御", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = m3.text)
                             }
-                        } else {
-                            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                items(risks, key = { it.id }) { svc ->
+                            // 1. Health Score Card
+                            item {
+                                Surface(
+                                    shape = RoundedCornerShape(24.dp),
+                                    color = m3.primaryContainer,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(Modifier.padding(20.dp)) {
+                                        Text("安全健康评分", fontSize = 12.sp, color = m3.onPrimaryContainer.copy(alpha = 0.8f))
+                                        Row(verticalAlignment = Alignment.Bottom) {
+                                            Text("$healthScore", fontSize = 36.sp, fontWeight = FontWeight.Bold, color = m3.onPrimaryContainer)
+                                            Text(" / 100", fontSize = 15.sp, color = m3.onPrimaryContainer.copy(alpha = 0.7f), modifier = Modifier.padding(bottom = 6.dp))
+                                        }
+                                        Spacer(Modifier.height(4.dp))
+                                        Text(
+                                            "弱密码 ${weakServices.size} · 未开 2FA ${no2faServices.size} · 总条目 ${activeServices.size}",
+                                            fontSize = 12.sp,
+                                            color = m3.onPrimaryContainer,
+                                        )
+                                    }
+                                }
+                            }
+                            // 2. Remote Kill-Switch Card
+                            item {
+                                Surface(
+                                    shape = RoundedCornerShape(24.dp),
+                                    color = m3.errorContainer.copy(alpha = 0.72f),
+                                    border = BorderStroke(1.dp, m3.error.copy(alpha = 0.45f)),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(Modifier.padding(18.dp)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(Icons.Rounded.GppBad, null, tint = m3.onErrorContainer, modifier = Modifier.size(22.dp))
+                                            Spacer(Modifier.width(8.dp))
+                                            Text("远程一键熔断所有电脑", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = m3.onErrorContainer, modifier = Modifier.weight(1f))
+                                            Surface(shape = RoundedCornerShape(999.dp), color = m3.error) {
+                                                Text(
+                                                    "会话 v$sessionVersion",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = Color.White,
+                                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 2.dp),
+                                                )
+                                            }
+                                        }
+                                        Spacer(Modifier.height(6.dp))
+                                        Text(
+                                            "怀疑电脑离身未锁屏或遭入侵？一键吊销全网会话版本并销毁电脑端快捷登录凭证，电脑将在 5 秒内强制擦除内存锁屏（本机保持在线）。",
+                                            fontSize = 12.sp,
+                                            color = m3.onErrorContainer.copy(alpha = 0.9f),
+                                        )
+                                        Spacer(Modifier.height(12.dp))
+                                        Button(
+                                            onClick = {
+                                                val r = ring ?: return@Button
+                                                if (revokingAll) return@Button
+                                                AndroidSecurity.authenticateBiometric(
+                                                    activity = activity,
+                                                    title = "验证身份以执行远程一键熔断",
+                                                    subtitle = "将立即踢下线所有 Windows 电脑会话",
+                                                    onSuccess = {
+                                                        revokingAll = true
+                                                        scope.launch {
+                                                            try {
+                                                                val dev = "Android (${android.os.Build.MODEL})"
+                                                                val (nextSv, freshTok) = withValidToken(r) { client, t ->
+                                                                    client.revokeAllOtherSessions(t, dev)
+                                                                }
+                                                                token = freshTok
+                                                                sessionVersion = nextSv
+                                                                try {
+                                                                    securityEvents = withContext(Dispatchers.IO) {
+                                                                        CloudflareSyncClient(serverUrl).fetchSecurityEvents(freshTok).events
+                                                                    }
+                                                                } catch (_: Exception) {}
+                                                                toastMsg = "已触发全网远程熔断（v$nextSv）！所有电脑端将在 5 秒内强制锁屏"
+                                                            } catch (e: Exception) {
+                                                                toastMsg = "熔断失败：${e.message}"
+                                                            } finally {
+                                                                revokingAll = false
+                                                            }
+                                                        }
+                                                    },
+                                                    onError = { err -> toastMsg = "身份验证未通过：$err" },
+                                                )
+                                            },
+                                            enabled = !revokingAll,
+                                            colors = ButtonDefaults.buttonColors(containerColor = m3.error, contentColor = Color.White),
+                                            shape = RoundedCornerShape(999.dp),
+                                            modifier = Modifier.fillMaxWidth().height(44.dp),
+                                        ) {
+                                            Icon(Icons.Rounded.PowerSettingsNew, null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(if (revokingAll) "正在执行全网熔断..." else "扫脸 / 锁屏验证并一键熔断所有电脑", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                        }
+                                    }
+                                }
+                            }
+                            // 3. Real-time Security Event Radar
+                            item {
+                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
+                                    Text("实时安全事件雷达", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = m3.text, modifier = Modifier.weight(1f))
+                                    Text("Cloudflare 边缘实时审计", fontSize = 11.sp, color = m3.textMuted)
+                                }
+                            }
+                            if (securityEvents.isEmpty()) {
+                                item {
+                                    Surface(shape = RoundedCornerShape(20.dp), color = m3.surfaceLow, modifier = Modifier.fillMaxWidth()) {
+                                        Text(
+                                            "暂无安全事件记录（登录、失败尝试、蜜罐或熔断操作均会实时推送到此）",
+                                            fontSize = 12.sp,
+                                            color = m3.textMuted,
+                                            modifier = Modifier.padding(16.dp),
+                                        )
+                                    }
+                                }
+                            } else {
+                                items(securityEvents.take(15), key = { it.id }) { ev ->
+                                    val (tagLabel, isCritical, isWarn) = when (ev.eventType) {
+                                        "honey_tripwire" -> Triple("蜜罐诱饵告警", true, false)
+                                        "duress_triggered" -> Triple("胁迫密码触发", true, false)
+                                        "runtime_tamper" -> Triple("运行时篡改拦截", true, false)
+                                        "login_fail" -> Triple("密码/签名校验失败", false, true)
+                                        "remote_revoke" -> Triple("远程一键熔断", false, true)
+                                        else -> Triple("安全登录通过", false, false)
+                                    }
+                                    val pillBg = when {
+                                        isCritical -> m3.error
+                                        isWarn -> m3.tertiaryContainer
+                                        else -> m3.secondaryContainer
+                                    }
+                                    val pillFg = when {
+                                        isCritical -> Color.White
+                                        isWarn -> m3.onTertiaryContainer
+                                        else -> m3.onSecondaryContainer
+                                    }
+                                    val geo = listOf(ev.ipCountry, ev.ipCity).filter { it.isNotBlank() && it != "Unknown" }.joinToString(" · ").ifBlank { "边缘节点" }
+                                    Surface(
+                                        shape = RoundedCornerShape(18.dp),
+                                        color = if (isCritical) m3.errorContainer.copy(alpha = 0.55f) else m3.surfaceLow,
+                                        border = if (isCritical) BorderStroke(1.dp, m3.error) else null,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Column(Modifier.padding(14.dp)) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Surface(shape = RoundedCornerShape(8.dp), color = pillBg) {
+                                                    Text(
+                                                        tagLabel,
+                                                        fontSize = 10.5.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = pillFg,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                                    )
+                                                }
+                                                Spacer(Modifier.width(8.dp))
+                                                Text(
+                                                    ev.deviceName,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = m3.text,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                Text(relativeSyncLabel(ev.createdAt), fontSize = 11.sp, color = m3.textMuted)
+                                            }
+                                            Spacer(Modifier.height(5.dp))
+                                            Text(ev.detail, fontSize = 12.sp, color = m3.text)
+                                            Text("来源地区：$geo", fontSize = 11.sp, color = m3.textMuted)
+                                        }
+                                    }
+                                }
+                            }
+                            // 4. Vault Password Risk List
+                            item {
+                                Text("账密体检建议", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = m3.text, modifier = Modifier.padding(top = 6.dp))
+                            }
+                            if (risks.isEmpty()) {
+                                item {
+                                    Surface(shape = RoundedCornerShape(20.dp), color = m3.surfaceLow, modifier = Modifier.fillMaxWidth()) {
+                                        Text(
+                                            "密码库健康状态优秀，未检测到弱密码风险！",
+                                            color = m3.success,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(20.dp),
+                                        )
+                                    }
+                                }
+                            } else {
+                                items(risks, key = { "risk-${it.id}" }) { svc ->
                                     val (col, glyph) = brandBadge(svc.title, svc.url, svc.category)
                                     val isWeak = weakServices.any { it.id == svc.id }
                                     Surface(shape = RoundedCornerShape(20.dp), color = m3.surfaceLow, modifier = Modifier.fillMaxWidth()) {
@@ -2415,6 +2600,7 @@ fun AegisAndroidM3App(
         var newPassword by remember(curEditor) { mutableStateOf(existingAccObj?.optString("password", "") ?: "") }
         var newTotp by remember(curEditor) { mutableStateOf(existingAccObj?.optString("totpSecret", "") ?: "") }
         var newNotes by remember(curEditor) { mutableStateOf(existingAccObj?.optString("notes", "") ?: "") }
+        var newIsHoneypot by remember(curEditor) { mutableStateOf(existingSvc?.isHoneypot ?: false) }
         val customFields = remember(curEditor) {
             mutableStateListOf<Pair<String, String>>().apply {
                 val cfArr = existingAccObj?.optJSONArray("customFields")
@@ -2571,6 +2757,23 @@ fun AegisAndroidM3App(
                     modifier = Modifier.fillMaxWidth(),
                 )
 
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = m3.surfaceLowest,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("设为蜜罐诱饵条目", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = m3.text)
+                            Text("电脑端有人查看或复制该条目时，将立即锁屏擦除内存并向手机雷达发送告警", fontSize = 11.sp, color = m3.textMuted)
+                        }
+                        Switch(checked = newIsHoneypot, onCheckedChange = { newIsHoneypot = it })
+                    }
+                }
+
                 Spacer(Modifier.height(6.dp))
                 Button(
                     onClick = {
@@ -2638,6 +2841,7 @@ fun AegisAndroidM3App(
                                     .put("title", newTitle.trim())
                                     .put("url", newUrl.trim())
                                     .put("favorite", existingSvc?.favorite ?: false)
+                                    .put("isHoneypot", newIsHoneypot)
                                     .put("trashedAt", JSONObject.NULL)
                                     .put("accounts", nextAccounts)
                                     .put("updatedAt", now)

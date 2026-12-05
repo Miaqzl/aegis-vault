@@ -12,6 +12,7 @@ interface UserRow {
   salt_b64: string;
   kdf_params_json: string;
   auth_verifier: string;
+  session_version?: number;
   created_at: number;
 }
 
@@ -43,9 +44,21 @@ interface ApprovalRow {
   expires_at: number;
 }
 
+interface SecurityEventRow {
+  id: string;
+  user_id: string;
+  event_type: string;
+  device_name: string;
+  ip_country: string;
+  ip_city: string;
+  detail: string;
+  created_at: number;
+}
+
 interface SessionPayload {
   uid: string;
   email: string;
+  sv: number;
   exp: number;
 }
 
@@ -252,6 +265,37 @@ function isValidActionEnvelope(env: unknown): boolean {
   );
 }
 
+async function recordSecurityEvent(
+  db: D1Database,
+  request: Request,
+  userId: string,
+  eventType: string,
+  deviceName: string,
+  detail: string
+): Promise<void> {
+  try {
+    const cf = (request as Request & { cf?: { country?: string; city?: string } }).cf;
+    const country = typeof cf?.country === 'string' && cf.country ? cf.country : 'Unknown';
+    const city = typeof cf?.city === 'string' ? cf.city : '';
+    const now = Date.now();
+    await db
+      .prepare(
+        'INSERT INTO security_events (id, user_id, event_type, device_name, ip_country, ip_city, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+      )
+      .bind(crypto.randomUUID(), userId, eventType, deviceName.slice(0, 80), country, city.slice(0, 60), detail.slice(0, 240), now)
+      .run();
+    // Retain latest 60 security events per user
+    await db
+      .prepare(
+        'DELETE FROM security_events WHERE user_id = ? AND id NOT IN (SELECT id FROM security_events WHERE user_id = ? ORDER BY created_at DESC LIMIT 60)'
+      )
+      .bind(userId, userId)
+      .run();
+  } catch {
+    // Non-fatal if audit table is unavailable
+  }
+}
+
 export default {
   async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
     const reqOrigin = request.headers.get('Origin') ?? '*';
@@ -277,6 +321,7 @@ export default {
           cipherSuite: 'XCHACHA20P1305+CUSTOMMIX+AES256GCM',
           approvals: true,
           remoteLogin: 'X25519-REMOTE-LOGIN-V1',
+          activeDefense: true,
         },
         200,
         allowedOrigin
@@ -323,7 +368,7 @@ export default {
         .run();
 
       const token = await createSessionToken(
-        { uid: userId, email, exp: Date.now() + 1000 * 60 * 60 * 12 },
+        { uid: userId, email, sv: 1, exp: Date.now() + 1000 * 60 * 60 * 12 },
         env.SESSION_SIGNING_SECRET
       );
       return jsonResp({ userId, email, token }, 201, allowedOrigin);
@@ -372,25 +417,39 @@ export default {
       }
 
       const valid = await verifyChallengeResponse(user.auth_verifier, ch.challenge, signature);
+      const ua = request.headers.get('User-Agent') ?? 'Unknown Client';
+      const devLabel = ua.includes('Android') ? 'Android 客户端' : ua.includes('Native') ? 'Windows 电脑端' : '未知客户端';
       if (!valid) {
+        await recordSecurityEvent(env.DB, request, user.id, 'login_fail', devLabel, '零知识登录挑战签名验证失败（疑似主密码或密钥错误）');
         return jsonResp({ error: 'Invalid authentication signature' }, 401, allowedOrigin);
       }
 
       await env.DB.prepare('DELETE FROM auth_challenges WHERE email = ?').bind(email).run();
+      await recordSecurityEvent(env.DB, request, user.id, 'login_ok', devLabel, '零知识身份校验通过');
 
+      const sv = typeof user.session_version === 'number' ? user.session_version : 1;
       const token = await createSessionToken(
-        { uid: user.id, email: user.email, exp: Date.now() + 1000 * 60 * 60 * 12 },
+        { uid: user.id, email: user.email, sv, exp: Date.now() + 1000 * 60 * 60 * 12 },
         env.SESSION_SIGNING_SECRET
       );
-      return jsonResp({ token, userId: user.id, email: user.email }, 200, allowedOrigin);
+      return jsonResp({ token, userId: user.id, email: user.email, sessionVersion: sv }, 200, allowedOrigin);
     }
 
-    // ===== Authenticated + Anti-Replay Protected Routes =====
+    // ===== Authenticated + Anti-Replay + Active Kill-Switch Protected Routes =====
     const authHeader = request.headers.get('Authorization');
     const sess = await verifySessionToken(authHeader, env.SESSION_SIGNING_SECRET);
     if (!sess) {
       return jsonResp({ error: 'Unauthorized' }, 401, allowedOrigin);
     }
+    const userSvRow = await env.DB.prepare('SELECT session_version FROM users WHERE id = ?')
+      .bind(sess.uid)
+      .first<{ session_version?: number }>();
+    const currentSv = typeof userSvRow?.session_version === 'number' ? userSvRow.session_version : 1;
+    const tokenSv = typeof sess.sv === 'number' ? sess.sv : 1;
+    if (tokenSv < currentSv) {
+      return jsonResp({ error: 'Session revoked by remote kill-switch', revoked: true }, 401, allowedOrigin);
+    }
+
     const rawToken = authHeader!.slice(7).trim();
     const replayOk = await verifyAntiReplay(request, rawBody, rawToken, env.DB);
     if (!replayOk) {
@@ -635,6 +694,76 @@ export default {
         200,
         allowedOrigin
       );
+    }
+
+    // 9. Active Defense: Remote Kill-Switch (Revoke All Other Sessions Immediately)
+    if (path === '/api/security/revoke-all') {
+      const nextSv = currentSv + 1;
+      await env.DB.prepare('UPDATE users SET session_version = ? WHERE id = ?')
+        .bind(nextSv, sess.uid)
+        .run();
+      await env.DB.prepare("UPDATE approval_requests SET status = 'denied' WHERE user_id = ? AND status = 'pending'")
+        .bind(sess.uid)
+        .run();
+      const deviceName =
+        typeof body.deviceName === 'string' && body.deviceName.trim() ? body.deviceName.trim() : 'Android 控制台';
+      await recordSecurityEvent(
+        env.DB,
+        request,
+        sess.uid,
+        'remote_revoke',
+        deviceName,
+        `已触发全网远程熔断（会话版本升级至 v${nextSv}），所有其他设备强制踢下线`
+      );
+      const freshToken = await createSessionToken(
+        { uid: sess.uid, email: sess.email, sv: nextSv, exp: Date.now() + 1000 * 60 * 60 * 12 },
+        env.SESSION_SIGNING_SECRET
+      );
+      return jsonResp({ ok: true, sessionVersion: nextSv, token: freshToken }, 200, allowedOrigin);
+    }
+
+    // 10. Active Defense: Fetch Security Audit Event Radar
+    if (path === '/api/security/events') {
+      const rows = await env.DB.prepare(
+        'SELECT * FROM security_events WHERE user_id = ? ORDER BY created_at DESC LIMIT 30'
+      )
+        .bind(sess.uid)
+        .all<SecurityEventRow>();
+      return jsonResp(
+        {
+          sessionVersion: currentSv,
+          events: (rows.results ?? []).map((e) => ({
+            id: e.id,
+            eventType: e.event_type,
+            deviceName: e.device_name,
+            ipCountry: e.ip_country,
+            ipCity: e.ip_city,
+            detail: e.detail,
+            createdAt: e.created_at,
+          })),
+        },
+        200,
+        allowedOrigin
+      );
+    }
+
+    // 11. Active Defense: Report Client Tripwire (Honeypot / Duress / Runtime Tamper)
+    if (path === '/api/security/report') {
+      const allowedTypes = new Set(['honey_tripwire', 'duress_triggered', 'runtime_tamper', 'clipboard_tamper']);
+      const eventType = typeof body.eventType === 'string' && allowedTypes.has(body.eventType) ? body.eventType : '';
+      const deviceName =
+        typeof body.deviceName === 'string' && body.deviceName.trim() ? body.deviceName.trim() : 'Windows PC';
+      const detail = typeof body.detail === 'string' && body.detail.trim() ? body.detail.trim() : '主动防御触发';
+      if (!eventType) {
+        return jsonResp({ error: 'Invalid security event type' }, 400, allowedOrigin);
+      }
+      await recordSecurityEvent(env.DB, request, sess.uid, eventType, deviceName, detail);
+      if (eventType === 'duress_triggered') {
+        await env.DB.prepare('UPDATE users SET session_version = session_version + 1 WHERE id = ?')
+          .bind(sess.uid)
+          .run();
+      }
+      return jsonResp({ ok: true }, 200, allowedOrigin);
     }
 
     return jsonResp({ error: 'Not found' }, 404, allowedOrigin);

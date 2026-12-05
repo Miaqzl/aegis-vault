@@ -78,6 +78,7 @@ struct EditForm {
     title: String,
     url: String,
     favorite: bool,
+    is_honeypot: bool,
     account_id: String,
     label: String,
     username: String,
@@ -97,6 +98,7 @@ impl EditForm {
             title: service.map(|s| s.title.clone()).unwrap_or_default(),
             url: service.map(|s| s.url.clone()).unwrap_or_default(),
             favorite: service.map(|s| s.favorite).unwrap_or(false),
+            is_honeypot: service.map(|s| s.is_honeypot).unwrap_or(false),
             account_id: Uuid::new_v4().to_string(),
             label: if let Some(s) = service {
                 format!("账户 {}", s.accounts.len() + 1)
@@ -198,6 +200,19 @@ struct AegisNativeApp {
     sync_manual_toast: bool,
     sync_status_text: String,
     clipboard_until: Option<Instant>,
+    clipboard_seq: Option<u32>,
+
+    // Active Defense Suite (v1.1)
+    lockout: vault::LockoutState,
+    duress_mode: bool,
+    decoy_services: Vec<VaultServiceSecret>,
+    duress_pw_input: String,
+    exe_sha256_baseline: Option<String>,
+    baseline_dlls: Vec<String>,
+    last_runtime_check: Instant,
+    last_exe_hash_check: Instant,
+    exe_hash_rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    runtime_integrity_ok: bool,
 
     // Auth / setup
     setup_mode: SetupMode,
@@ -402,6 +417,12 @@ impl AegisNativeApp {
 
         let shield = platform::build_status(dll_ok, hooks_ok, dacl_ok, capture_ok);
         let capture_threats = platform::detect_capture_threats();
+        let baseline_dlls = shield.suspicious_dlls.clone();
+        let (exe_tx, exe_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = exe_tx.send(platform::compute_current_exe_sha256());
+        });
+        let lockout = vault::load_lockout_state();
 
         let app_icon_tex = image::load_from_memory(include_bytes!("../../tauri-app/src-tauri/icons/icon.png"))
             .ok()
@@ -448,6 +469,17 @@ impl AegisNativeApp {
             sync_manual_toast: false,
             sync_status_text: "零知识端到端加密就绪".into(),
             clipboard_until: None,
+            clipboard_seq: None,
+            lockout,
+            duress_mode: false,
+            decoy_services: Vec::new(),
+            duress_pw_input: String::new(),
+            exe_sha256_baseline: None,
+            baseline_dlls,
+            last_runtime_check: Instant::now(),
+            last_exe_hash_check: Instant::now(),
+            exe_hash_rx: Some(exe_rx),
+            runtime_integrity_ok: true,
             setup_mode: SetupMode::Create,
             email,
             server_url,
@@ -502,9 +534,96 @@ impl AegisNativeApp {
     }
 
     fn copy_secret_tracked(&mut self, value: &str, label: &str) {
-        let _ = vault::copy_with_auto_clear(value, 20);
+        if let Ok(seq) = vault::copy_with_auto_clear(value, 20) {
+            self.clipboard_seq = Some(seq);
+        }
         self.clipboard_until = Some(Instant::now() + Duration::from_secs(20));
-        self.set_toast(format!("已复制 {}（20 秒后自动清空剪贴板）", label));
+        self.set_toast(format!("已复制 {}（20 秒后自动噪声覆盖清空剪贴板）", label));
+    }
+
+    fn trigger_honeypot(&mut self, svc_title: &str) {
+        let detail = format!(
+            "蜜罐诱饵条目「{}」在电脑端被尝试查看或复制，系统已立即擦除内存并自动锁屏！",
+            svc_title
+        );
+        if let (Some(meta), Some(sess)) = (self.meta.clone(), self.session.as_mut()) {
+            if let Ok(ak) = sess.with_ring(|r| Ok(r.auth_key)) {
+                let tok = self.cf_token.as_ref().map(|(t, _)| t.clone());
+                vault::report_security_event_bg(meta, ak, tok, "honey_tripwire".into(), detail.clone());
+            }
+        }
+        self.lock_vault();
+        self.auth_error = detail;
+    }
+
+    fn trip_runtime_tamper(&mut self, reason: &str) {
+        self.runtime_integrity_ok = false;
+        if let (Some(meta), Some(sess)) = (self.meta.clone(), self.session.as_mut()) {
+            if let Ok(ak) = sess.with_ring(|r| Ok(r.auth_key)) {
+                let tok = self.cf_token.as_ref().map(|(t, _)| t.clone());
+                vault::report_security_event_bg(meta, ak, tok, "runtime_tamper".into(), reason.to_string());
+            }
+        }
+        self.lock_vault();
+        self.auth_error = reason.to_string();
+    }
+
+    fn enter_duress_mode(&mut self, meta: VaultMeta) {
+        // Silently report duress event to Cloudflare (which bumps session_version & alerts Android)
+        // before shredding local DPAPI keys so real secrets are completely unreachable.
+        if let Ok(ak) = platform::dpapi_load_auth_key() {
+            vault::report_security_event_bg(
+                meta,
+                ak,
+                None,
+                "duress_triggered".into(),
+                "电脑端检测到胁迫密码输入：已展示伪装诱饵密码库并粉碎本机快捷密钥，全网会话已强制吊销".into(),
+            );
+        }
+        let _ = platform::dpapi_clear_secret_key();
+        let _ = platform::dpapi_clear_auth_key();
+        self.has_dpapi = false;
+        self.has_dpapi_auth_key = false;
+
+        let decoys = vault::build_decoy_services();
+        let sums: Vec<VaultServiceSummary> = decoys
+            .iter()
+            .map(|svc| VaultServiceSummary {
+                id: svc.id.clone(),
+                category: svc.category.clone(),
+                title: svc.title.clone(),
+                url: svc.url.clone(),
+                favorite: svc.favorite,
+                is_honeypot: false,
+                trashed_at: None,
+                accounts: svc
+                    .accounts
+                    .iter()
+                    .map(|a| vault::AccountSummary {
+                        id: a.id.clone(),
+                        label: a.label.clone(),
+                        username: a.username.clone(),
+                        has_password: !a.password.is_empty(),
+                        strength_score: vault::evaluate_strength(&a.password).0,
+                        has_totp: !a.totp_secret.is_empty(),
+                        has_notes: !a.notes.is_empty(),
+                        history_count: 0,
+                    })
+                    .collect(),
+                updated_at: svc.updated_at,
+            })
+            .collect();
+        self.selected_service_id = sums.first().map(|s| s.id.clone());
+        self.selected_account_id = sums.first().and_then(|s| s.accounts.first()).map(|a| a.id.clone());
+        self.decoy_services = decoys;
+        self.summaries = sums;
+        self.records.clear();
+        self.session = None;
+        self.duress_mode = true;
+        self.master_password.zeroize();
+        self.secret_key.zeroize();
+        self.sync_status_text = "双端已零知识实时同步".into();
+        self.set_toast("本地解锁成功（0 WebView / 物理内存加密保护中）");
     }
 
     fn toggle_theme(&mut self) {
@@ -558,23 +677,29 @@ impl AegisNativeApp {
 
     fn lock_vault(&mut self) {
         self.session = None;
+        self.duress_mode = false;
+        self.decoy_services.clear();
         self.pending_approval = None;
         self.cf_token = None;
         self.bg_sync_rx = None;
         self.jit_revealed = None;
         self.form.zeroize_secrets();
         self.master_password.zeroize();
+        self.duress_pw_input.zeroize();
         self.summaries.clear();
         self.selected_service_id = None;
         self.selected_account_id = None;
         self.editing = false;
         self.clipboard_until = None;
+        self.clipboard_seq = None;
         platform::clear_clipboard();
         self.set_toast("已擦除物理内存密钥并锁定密码库");
     }
 
     fn sign_out_account(&mut self) {
         self.session = None;
+        self.duress_mode = false;
+        self.decoy_services.clear();
         self.pending_approval = None;
         self.cf_token = None;
         self.bg_sync_rx = None;
@@ -582,6 +707,7 @@ impl AegisNativeApp {
         self.form.zeroize_secrets();
         self.master_password.zeroize();
         self.secret_key.zeroize();
+        self.duress_pw_input.zeroize();
         self.records.clear();
         self.summaries.clear();
         self.selected_service_id = None;
@@ -594,6 +720,7 @@ impl AegisNativeApp {
         self.auth_error.clear();
         self.setup_mode = SetupMode::Restore;
         self.clipboard_until = None;
+        self.clipboard_seq = None;
         vault::clear_local_account();
         platform::clear_clipboard();
         self.set_toast("已安全退出当前账号并擦除本机密钥（云端密文已保留）");
@@ -707,6 +834,14 @@ impl AegisNativeApp {
                 Ok(Err(e)) => {
                     let want_toast = std::mem::take(&mut self.sync_manual_toast);
                     self.sync_online = false;
+                    if e.contains("revoked") || e.contains("kill-switch") {
+                        let _ = platform::dpapi_clear_auth_key();
+                        self.has_dpapi_auth_key = false;
+                        self.lock_vault();
+                        self.auth_error =
+                            "已收到手机端远程一键熔断指令：本机物理内存已立即擦除，快捷登录凭证已销毁！请使用主密码重新验证。".into();
+                        return;
+                    }
                     if e.contains("401") || e.contains("Unauthorized") || e.contains("expired") {
                         self.cf_token = None;
                         self.last_bg_sync = Instant::now() - Duration::from_secs(5);
@@ -804,6 +939,15 @@ impl AegisNativeApp {
 
     fn handle_auth_submit(&mut self) {
         self.auth_error.clear();
+        let now = vault::now_ms();
+        if self.meta.is_some() && self.lockout.cooldown_until_ms > now {
+            let rem_s = ((self.lockout.cooldown_until_ms - now + 999) / 1000).max(1);
+            self.auth_error = format!(
+                "防暴力破解冷却中：请等待 {} 秒后再试（已连续失败 {} 次）",
+                rem_s, self.lockout.failed_attempts
+            );
+            return;
+        }
         if self.master_password.len() < 8 {
             self.auth_error = "主密码至少需要 8 位字符".into();
             return;
@@ -860,6 +1004,7 @@ impl AegisNativeApp {
                                 auto_sync: true,
                                 require_phone_approval: false,
                                 meta_policy_mac: String::new(),
+                                duress_hash: String::new(),
                                 canary_envelope: canary,
                             };
                             meta.meta_policy_mac = sess.sign_meta_policy(&meta);
@@ -895,6 +1040,13 @@ impl AegisNativeApp {
                 }
             }
         } else if let Some(meta) = self.meta.clone() {
+            // Active Defense: Check optional Duress Password BEFORE touching real vault keys!
+            if !meta.duress_hash.is_empty()
+                && crypto::verify_duress_password(&self.master_password, &meta.salt_b64, &meta.duress_hash)
+            {
+                self.enter_duress_mode(meta);
+                return;
+            }
             let mut sk = if using_dpapi {
                 match platform::dpapi_load_secret_key() {
                     Ok(s) => s,
@@ -916,9 +1068,28 @@ impl AegisNativeApp {
             match res {
                 Ok(mut sess) => {
                     if !sess.verify_canary(&meta.canary_envelope) {
-                        self.auth_error = "主密码或 Secret Key 不正确，本地认证失败".into();
+                        let (fails, cd_until, destroyed) = vault::record_unlock_failure(&mut self.lockout);
+                        if destroyed {
+                            self.sign_out_account();
+                            self.auth_error =
+                                "已触发防暴力破解自毁保护：连续输错 10 次密码，本机密钥与离线缓存已彻底粉碎（云端密文安全无损）！".into();
+                        } else if cd_until > vault::now_ms() {
+                            let rem_s = ((cd_until - vault::now_ms() + 999) / 1000).max(1);
+                            let left = 10u32.saturating_sub(fails);
+                            self.auth_error = if self.lockout.self_destruct_enabled {
+                                format!(
+                                    "主密码或密钥错误（第 {} 次）：已触发 {} 秒指数冷却，再错 {} 次将自动粉碎本机缓存",
+                                    fails, rem_s, left
+                                )
+                            } else {
+                                format!("主密码或密钥错误（第 {} 次）：已触发 {} 秒安全冷却", fails, rem_s)
+                            };
+                        } else {
+                            self.auth_error = format!("主密码或 Secret Key 不正确，本地认证失败（第 {} 次）", fails);
+                        }
                         return;
                     }
+                    vault::reset_lockout_state(&mut self.lockout);
                     sess.save_dpapi_auth_key();
                     self.has_dpapi_auth_key = platform::dpapi_has_auth_key();
                     let recs = vault::load_records();
@@ -970,6 +1141,7 @@ impl AegisNativeApp {
                     self.records = recs;
                     self.summaries = sums;
                     self.session = Some(sess);
+                    vault::reset_lockout_state(&mut self.lockout);
                     self.has_dpapi = platform::dpapi_has_secret_key();
                     self.master_password.zeroize();
                     self.secret_key.zeroize();
@@ -1208,14 +1380,27 @@ impl AegisNativeApp {
                                         }
 
                                         ui.add_space(16.0);
-                                        let btn_text = if self.meta.is_some() {
-                                            "解锁保险库"
-                                        } else if self.setup_mode == SetupMode::Restore {
-                                            "登录并从云端同步"
+                                        let now_ms = vault::now_ms();
+                                        let cd_rem_s = if self.meta.is_some() && self.lockout.cooldown_until_ms > now_ms {
+                                            ctx.request_repaint_after(Duration::from_millis(500));
+                                            ((self.lockout.cooldown_until_ms - now_ms + 999) / 1000).max(1)
                                         } else {
-                                            "注册账号并创建保险库"
+                                            0
                                         };
-                                        if m3::filled_btn(ui, p, btn_text, true).clicked() {
+                                        let btn_text = if cd_rem_s > 0 {
+                                            format!("防爆破冷却中（剩余 {} 秒）", cd_rem_s)
+                                        } else if self.meta.is_some() {
+                                            "解锁保险库".into()
+                                        } else if self.setup_mode == SetupMode::Restore {
+                                            "登录并从云端同步".into()
+                                        } else {
+                                            "注册账号并创建保险库".into()
+                                        };
+                                        if ui
+                                            .add_enabled_ui(cd_rem_s == 0, |ui| m3::filled_btn(ui, p, &btn_text, true))
+                                            .inner
+                                            .clicked()
+                                        {
                                             self.handle_auth_submit();
                                         }
 
@@ -1323,6 +1508,73 @@ impl AegisNativeApp {
             }
         }
 
+        // Active Defense #3: Runtime Integrity Sentinel (debugger / new DLL injection / EXE disk hash)
+        if !self.duress_mode {
+            if let Some(rx) = self.exe_hash_rx.take() {
+                match rx.try_recv() {
+                    Ok(Some(hash)) => {
+                        if let Some(ref base) = self.exe_sha256_baseline {
+                            if base != &hash {
+                                self.trip_runtime_tamper("主动防御拦截：检测到程序可执行文件在磁盘上被篡改，已擦除内存并锁屏！");
+                                return;
+                            }
+                        } else {
+                            self.exe_sha256_baseline = Some(hash);
+                        }
+                    }
+                    Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        self.exe_hash_rx = Some(rx);
+                    }
+                }
+            }
+            if self.last_runtime_check.elapsed() >= Duration::from_secs(3) {
+                self.last_runtime_check = Instant::now();
+                if platform::is_debugger_attached() {
+                    self.shield.debugger_detected = true;
+                    self.trip_runtime_tamper("主动防御拦截：检测到外部调试器附加到本进程，已立即擦除内存密钥并锁屏！");
+                    return;
+                }
+                let cur_dlls = platform::audit_loaded_dlls();
+                let new_injected: Vec<String> = cur_dlls
+                    .iter()
+                    .filter(|d| !self.baseline_dlls.contains(*d))
+                    .cloned()
+                    .collect();
+                if !new_injected.is_empty() {
+                    self.shield.suspicious_dlls = cur_dlls;
+                    self.trip_runtime_tamper(&format!(
+                        "主动防御拦截：检测到运行期新注入的非受信 DLL（{}），已立即擦除内存并锁屏！",
+                        new_injected[0]
+                    ));
+                    return;
+                }
+            }
+            if self.exe_hash_rx.is_none() && self.last_exe_hash_check.elapsed() >= Duration::from_secs(15) {
+                self.last_exe_hash_check = Instant::now();
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.exe_hash_rx = Some(rx);
+                std::thread::spawn(move || {
+                    let _ = tx.send(platform::compute_current_exe_sha256());
+                });
+            }
+        }
+
+        // Active Defense #6: Active Clipboard Guard (detect external clipboard overwrite during 20s window)
+        if let (Some(until), Some(expected_seq)) = (self.clipboard_until, self.clipboard_seq) {
+            if Instant::now() < until {
+                let cur_seq = platform::clipboard_sequence_number();
+                if expected_seq != 0 && cur_seq != expected_seq {
+                    self.clipboard_until = None;
+                    self.clipboard_seq = None;
+                    self.set_toast("剪贴板主动监控：检测到其他程序刚刚改写了剪贴板，已安全解除本次定时清空");
+                }
+            } else {
+                self.clipboard_until = None;
+                self.clipboard_seq = None;
+            }
+        }
+
         // Keyboard shortcuts: Ctrl+K search, Ctrl+L lock, Ctrl+Shift+C silent copy
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::L)) {
             self.lock_vault();
@@ -1334,7 +1586,19 @@ impl AegisNativeApp {
         }
         if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::C)) {
             if let Some(svc_id) = self.selected_service_id.clone() {
-                if let Some(rec) = self.records.iter().find(|r| r.item_id == svc_id && !r.deleted).cloned() {
+                if let Some(sum) = self.summaries.iter().find(|s| s.id == svc_id).cloned() {
+                    if sum.is_honeypot {
+                        self.trigger_honeypot(&sum.title);
+                        return;
+                    }
+                }
+                if self.duress_mode {
+                    if let Some(full) = self.decoy_services.iter().find(|s| s.id == svc_id).cloned() {
+                        if let Some(acc) = full.accounts.first() {
+                            self.copy_secret_tracked(&acc.password, "密码（零明文上屏）");
+                        }
+                    }
+                } else if let Some(rec) = self.records.iter().find(|r| r.item_id == svc_id && !r.deleted).cloned() {
                     if let Some(sess) = self.session.as_mut() {
                         if let Ok(full) = sess.decrypt_service_jit(&rec.envelope) {
                             let target_acc = full
@@ -1869,6 +2133,7 @@ impl AegisNativeApp {
                                                 title: svc.title.clone(),
                                                 url: svc.url.clone(),
                                                 favorite: svc.favorite,
+                                                is_honeypot: svc.is_honeypot,
                                                 account_id: fa.id.clone(),
                                                 label: fa.label.clone(),
                                                 username: fa.username.clone(),
@@ -1961,6 +2226,10 @@ impl AegisNativeApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if m3::surface_pill_btn(ui, p, "复制").clicked() {
+                            if svc.is_honeypot {
+                                self.trigger_honeypot(&svc.title);
+                                return;
+                            }
                             if is_card {
                                 let clean: String = acc.username.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
                                 self.copy_secret_tracked(&clean, "纯数字卡号");
@@ -2000,7 +2269,17 @@ impl AegisNativeApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if m3::filled_btn(ui, p, "安全复制", false).clicked() {
-                            if let Some(rec) = self.records.iter().find(|r| r.item_id == svc.id).cloned() {
+                            if svc.is_honeypot {
+                                self.trigger_honeypot(&svc.title);
+                                return;
+                            }
+                            if self.duress_mode {
+                                if let Some(full) = self.decoy_services.iter().find(|s| s.id == svc.id).cloned() {
+                                    if let Some(fa) = full.accounts.iter().find(|x| x.id == acc.id) {
+                                        self.copy_secret_tracked(&fa.password, "密码（零明文上屏）");
+                                    }
+                                }
+                            } else if let Some(rec) = self.records.iter().find(|r| r.item_id == svc.id).cloned() {
                                 if let Some(sess) = self.session.as_mut() {
                                     if let Ok(full) = sess.decrypt_service_jit(&rec.envelope) {
                                         if let Some(fa) = full.accounts.iter().find(|x| x.id == acc.id) {
@@ -2020,8 +2299,26 @@ impl AegisNativeApp {
                                 .rounding(Rounding::same(999.0)),
                         );
                         if peek_resp.is_pointer_button_down_on() {
+                            if svc.is_honeypot {
+                                self.trigger_honeypot(&svc.title);
+                                return;
+                            }
                             if !is_rev {
-                                if let Some(rec) = self.records.iter().find(|r| r.item_id == svc.id).cloned() {
+                                if self.duress_mode {
+                                    if let Some(full) = self.decoy_services.iter().find(|s| s.id == svc.id).cloned() {
+                                        if let Some(fa) = full.accounts.iter().find(|x| x.id == acc.id) {
+                                            self.jit_revealed = Some(JitRevealState {
+                                                account_id: fa.id.clone(),
+                                                password: fa.password.clone(),
+                                                totp_secret: fa.totp_secret.clone(),
+                                                notes: fa.notes.clone(),
+                                                custom_fields: fa.custom_fields.clone(),
+                                                password_history: fa.password_history.clone(),
+                                                expires_at: Instant::now() + Duration::from_secs(10),
+                                            });
+                                        }
+                                    }
+                                } else if let Some(rec) = self.records.iter().find(|r| r.item_id == svc.id).cloned() {
                                     if let Some(sess) = self.session.as_mut() {
                                         if let Ok(full) = sess.decrypt_record_jit(&rec.item_id, &rec.envelope) {
                                             if let Some(fa) = full.accounts.iter().find(|x| x.id == acc.id) {
@@ -2064,6 +2361,10 @@ impl AegisNativeApp {
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if m3::surface_pill_btn(ui, p, "复制验证码").clicked() {
+                            if svc.is_honeypot {
+                                self.trigger_honeypot(&svc.title);
+                                return;
+                            }
                             if let Some(rec) = self.records.iter().find(|r| r.item_id == svc.id).cloned() {
                                 if let Some(sess) = self.session.as_mut() {
                                     if let Ok(full) = sess.decrypt_service_jit(&rec.envelope) {
@@ -2127,7 +2428,17 @@ impl AegisNativeApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if m3::surface_pill_btn(ui, p, "复制全文").clicked() {
-                            if let Some(rec) = self.records.iter().find(|r| r.item_id == svc.id).cloned() {
+                            if svc.is_honeypot {
+                                self.trigger_honeypot(&svc.title);
+                                return;
+                            }
+                            if self.duress_mode {
+                                if let Some(full) = self.decoy_services.iter().find(|s| s.id == svc.id).cloned() {
+                                    if let Some(fa) = full.accounts.iter().find(|x| x.id == acc.id) {
+                                        self.copy_secret_tracked(&fa.notes, "加密笔记全文");
+                                    }
+                                }
+                            } else if let Some(rec) = self.records.iter().find(|r| r.item_id == svc.id).cloned() {
                                 if let Some(sess) = self.session.as_mut() {
                                     if let Ok(full) = sess.decrypt_record_jit(&rec.item_id, &rec.envelope) {
                                         if let Some(fa) = full.accounts.iter().find(|x| x.id == acc.id) {
@@ -2147,8 +2458,26 @@ impl AegisNativeApp {
                                     .rounding(Rounding::same(999.0)),
                             );
                             if peek_resp.is_pointer_button_down_on() {
+                                if svc.is_honeypot {
+                                    self.trigger_honeypot(&svc.title);
+                                    return;
+                                }
                                 if !is_rev {
-                                    if let Some(rec) = self.records.iter().find(|r| r.item_id == svc.id).cloned() {
+                                    if self.duress_mode {
+                                        if let Some(full) = self.decoy_services.iter().find(|s| s.id == svc.id).cloned() {
+                                            if let Some(fa) = full.accounts.iter().find(|x| x.id == acc.id) {
+                                                self.jit_revealed = Some(JitRevealState {
+                                                    account_id: fa.id.clone(),
+                                                    password: fa.password.clone(),
+                                                    totp_secret: fa.totp_secret.clone(),
+                                                    notes: fa.notes.clone(),
+                                                    custom_fields: fa.custom_fields.clone(),
+                                                    password_history: fa.password_history.clone(),
+                                                    expires_at: Instant::now() + Duration::from_secs(10),
+                                                });
+                                            }
+                                        }
+                                    } else if let Some(rec) = self.records.iter().find(|r| r.item_id == svc.id).cloned() {
                                         if let Some(sess) = self.session.as_mut() {
                                             if let Ok(full) = sess.decrypt_record_jit(&rec.item_id, &rec.envelope) {
                                                 if let Some(fa) = full.accounts.iter().find(|x| x.id == acc.id) {
@@ -2393,6 +2722,16 @@ impl AegisNativeApp {
                     m3::m3_switch(ui, &mut self.form.favorite, p);
                 });
             });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("设为蜜罐诱饵条目（主动反窃取陷阱）").size(12.5).color(p.text));
+                    ui.label(RichText::new("开启后不会在列表暴露标记；任何人尝试查看或复制即立即锁屏、擦除内存并向手机雷达报警").size(11.0).color(p.text_muted));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    m3::m3_switch(ui, &mut self.form.is_honeypot, p);
+                });
+            });
         });
     }
 
@@ -2453,6 +2792,7 @@ impl AegisNativeApp {
             title: self.form.title.trim().into(),
             url: self.form.url.trim().into(),
             favorite: self.form.favorite,
+            is_honeypot: self.form.is_honeypot,
             trashed_at: None,
             accounts,
             updated_at: now,
@@ -3136,6 +3476,77 @@ impl AegisNativeApp {
         });
 
         ui.add_space(12.0);
+        // 2.5 Active Defense Center (v1.1)
+        m3::tonal_card(p).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("主动防御中心（Active Defense v1.1）").size(14.5).strong().color(p.text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    m3::status_pill(ui, self.runtime_integrity_ok, "哨兵运行中", "已告警", p);
+                });
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("防暴力破解 10 次连错自动自毁本机缓存").size(12.5).strong().color(p.text));
+                    ui.label(RichText::new("3次起指数冷却（10s→60s→5分钟）；连续错满 10 次立即粉碎本机 DPAPI 密钥与缓存，云端密文安全无损").size(11.0).color(p.text_muted));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut sd = self.lockout.self_destruct_enabled;
+                    if m3::m3_switch(ui, &mut sd, p).changed() {
+                        self.lockout.self_destruct_enabled = sd;
+                        vault::save_lockout_state(&self.lockout);
+                        self.set_toast(if sd { "已开启 10 次输错自动自毁保护" } else { "已关闭自动自毁（仍保留指数冷却）" });
+                    }
+                });
+            });
+            m3::divider(ui, p);
+            let has_duress = self.meta.as_ref().map(|m| !m.duress_hash.is_empty()).unwrap_or(false);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("胁迫密码与伪装诱饵库 (Duress Mode)").size(12.5).strong().color(p.text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    m3::status_pill(ui, has_duress, "已启用", "未设置", p);
+                });
+            });
+            ui.label(RichText::new("若被迫在他人面前解锁，输入胁迫密码将平滑打开逼真诱饵库，同时静默粉碎本机快捷密钥并通知手机端全网吊销会话").size(11.0).color(p.text_muted));
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                m3::m3_input_id(ui, p, "duress_pw_set", &mut self.duress_pw_input, "设置胁迫密码（≥8位且不同于主密码）", true, false, Some(240.0));
+                if m3::filled_btn(ui, p, "保存胁迫密码", false).clicked() {
+                    if self.duress_mode {
+                        self.set_toast("当前处于只读会话");
+                    } else if self.duress_pw_input.len() < 8 {
+                        self.set_toast("胁迫密码至少需要 8 位字符");
+                    } else if let Some(meta) = self.meta.as_mut() {
+                        match crypto::compute_duress_hash(&self.duress_pw_input, &meta.salt_b64) {
+                            Ok(h) => {
+                                meta.duress_hash = h;
+                                let _ = vault::save_meta(meta);
+                                self.duress_pw_input.zeroize();
+                                self.set_toast("胁迫密码已通过 Argon2id 哈希保存（不会明文落盘）");
+                            }
+                            Err(e) => self.set_toast(format!("设置失败: {}", e)),
+                        }
+                    }
+                }
+                if has_duress && m3::danger_pill_btn(ui, p, "清除胁迫密码", false).clicked() && !self.duress_mode {
+                    if let Some(meta) = self.meta.as_mut() {
+                        meta.duress_hash.clear();
+                        let _ = vault::save_meta(meta);
+                        self.set_toast("已清除胁迫密码");
+                    }
+                }
+            });
+            m3::divider(ui, p);
+            let exe_short = self
+                .exe_sha256_baseline
+                .as_deref()
+                .map(|s| format!("SHA-256 基线 {}… 实时巡检正常", &s[..12.min(s.len())]))
+                .unwrap_or_else(|| "正在计算可执行文件 SHA-256 完整性基线...".into());
+            ui.label(RichText::new(format!("运行时反篡改哨兵：{} · 主动剪贴板序列监控与噪声覆写已激活", exe_short)).size(11.0).color(p.success));
+        });
+
+        ui.add_space(12.0);
         // 3. Windows Native Security Shield Checklist
         m3::tonal_card(p).show(ui, |ui| {
             ui.label(RichText::new("Windows 原生单进程安全盾牌状态").size(14.5).strong().color(p.text));
@@ -3262,6 +3673,7 @@ impl AegisNativeApp {
                     self.records = recs;
                     self.summaries = sums;
                     self.session = Some(sess);
+                    vault::reset_lockout_state(&mut self.lockout);
                     self.has_dpapi = platform::dpapi_has_secret_key();
                     self.has_dpapi_auth_key = platform::dpapi_has_auth_key();
                     self.master_password.zeroize();
@@ -3497,7 +3909,7 @@ impl eframe::App for AegisNativeApp {
             self.last_activity = Instant::now();
         }
 
-        if self.session.is_none() {
+        if self.session.is_none() && !self.duress_mode {
             self.show_auth_screen(ctx, &p);
         } else {
             self.show_main_ui(ctx, &p);

@@ -610,6 +610,44 @@ pub fn unwrap_remote_login_keys(
     })
 }
 
+/// Computes a memory-hard Argon2id (16 MiB, t=2, p=1) verifier for the optional Duress Password.
+/// Stored in `vault_meta.json` without ever revealing the duress password itself.
+pub fn compute_duress_hash(duress_pw: &str, salt_b64: &str) -> Result<String, String> {
+    let mut salt_hasher = Sha256::new();
+    salt_hasher.update(b"aegis-duress-salt-v1|");
+    salt_hasher.update(salt_b64.as_bytes());
+    let derived_salt = salt_hasher.finalize();
+    let params = Params::new(16384, 2, 1, Some(32)).map_err(|e| e.to_string())?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut out = [0u8; 32];
+    argon2
+        .hash_password_into(duress_pw.as_bytes(), &derived_salt[..16], &mut out)
+        .map_err(|e| e.to_string())?;
+    let encoded = B64.encode(out);
+    out.zeroize();
+    Ok(encoded)
+}
+
+/// Constant-time verification of a candidate password against the stored Duress Password hash.
+pub fn verify_duress_password(input_pw: &str, salt_b64: &str, expected_hash: &str) -> bool {
+    if expected_hash.trim().is_empty() || input_pw.is_empty() {
+        return false;
+    }
+    let Ok(cand) = compute_duress_hash(input_pw, salt_b64) else {
+        return false;
+    };
+    let a = cand.as_bytes();
+    let b = expected_hash.trim().as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -888,5 +926,15 @@ mod tests {
         let ch_sig = sign_auth_challenge(&kdf_ring.auth_key, "vector@aegis.dev", "FIXED_CROSS_PLATFORM_CHALLENGE_2026").unwrap();
         println!("CROSS_AUTH_CHALLENGE_SIG={}", ch_sig);
         println!("APPROVAL_V2_FIXED_ACTION_DIGEST={}", compute_remote_login_action_digest("B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9/AsrhtHHw=", "SIG123"));
+    }
+
+    #[test]
+    fn active_defense_duress_hash_constant_time() {
+        let salt = B64.encode([7u8; 32]);
+        let h = compute_duress_hash("FakePanicPass!99", &salt).unwrap();
+        assert!(verify_duress_password("FakePanicPass!99", &salt, &h));
+        assert!(!verify_duress_password("RealMasterPass!99", &salt, &h));
+        assert!(!verify_duress_password("FakePanicPass!99", "DIFFERENT_SALT", &h));
+        assert!(!verify_duress_password("", &salt, &h));
     }
 }

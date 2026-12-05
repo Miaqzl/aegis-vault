@@ -21,8 +21,11 @@ android {
         applicationId = "com.aegisvault.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "2.1.0"
+        versionCode = 3
+        versionName = "2.2.0"
+        val defaultServerUrl = (System.getenv("AEGIS_DEFAULT_SERVER_URL")
+            ?: "https://your-aegis-sync.workers.dev").trim().replace("\"", "")
+        buildConfigField("String", "DEFAULT_SERVER_URL", "\"$defaultServerUrl\"")
     }
 
     signingConfigs {
@@ -61,6 +64,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 

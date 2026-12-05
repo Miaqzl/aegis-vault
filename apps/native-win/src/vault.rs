@@ -74,6 +74,9 @@ pub struct VaultServiceSecret {
     pub favorite: bool,
     #[serde(default)]
     #[zeroize(skip)]
+    pub is_honeypot: bool,
+    #[serde(default)]
+    #[zeroize(skip)]
     pub trashed_at: Option<i64>,
     pub accounts: Vec<AccountSecret>,
     #[zeroize(skip)]
@@ -100,6 +103,7 @@ pub struct VaultServiceSummary {
     pub title: String,
     pub url: String,
     pub favorite: bool,
+    pub is_honeypot: bool,
     pub trashed_at: Option<i64>,
     pub accounts: Vec<AccountSummary>,
     pub updated_at: i64,
@@ -131,7 +135,186 @@ pub struct VaultMeta {
     pub require_phone_approval: bool,
     #[serde(default)]
     pub meta_policy_mac: String,
+    #[serde(default)]
+    pub duress_hash: String,
     pub canary_envelope: EncryptedEnvelope,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LockoutState {
+    #[serde(default)]
+    pub failed_attempts: u32,
+    #[serde(default)]
+    pub cooldown_until_ms: i64,
+    #[serde(default = "default_true")]
+    pub self_destruct_enabled: bool,
+}
+
+impl Default for LockoutState {
+    fn default() -> Self {
+        Self {
+            failed_attempts: 0,
+            cooldown_until_ms: 0,
+            self_destruct_enabled: true,
+        }
+    }
+}
+
+pub fn load_lockout_state() -> LockoutState {
+    let Ok(dir) = data_dir() else {
+        return LockoutState::default();
+    };
+    let Ok(raw) = std::fs::read_to_string(dir.join("lockout.json")) else {
+        return LockoutState::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn save_lockout_state(state: &LockoutState) {
+    if let Ok(dir) = data_dir() {
+        if let Ok(json) = serde_json::to_string_pretty(state) {
+            let _ = std::fs::write(dir.join("lockout.json"), json);
+        }
+    }
+}
+
+/// Computes exponential brute-force cooldown duration (ms) for a given consecutive failure count.
+pub fn compute_cooldown_ms(failed_attempts: u32) -> i64 {
+    match failed_attempts {
+        0..=2 => 0,
+        3..=4 => 10_000,
+        5..=6 => 60_000,
+        _ => 300_000,
+    }
+}
+
+/// Records an unlock failure, updates cooldown, and triggers local self-destruct at >=10 fails if enabled.
+/// Returns `(failed_attempts, cooldown_until_ms, self_destructed)`.
+pub fn record_unlock_failure(state: &mut LockoutState) -> (u32, i64, bool) {
+    state.failed_attempts = state.failed_attempts.saturating_add(1);
+    if state.self_destruct_enabled && state.failed_attempts >= 10 {
+        clear_local_account();
+        state.failed_attempts = 0;
+        state.cooldown_until_ms = 0;
+        save_lockout_state(state);
+        return (10, 0, true);
+    }
+    let cd = compute_cooldown_ms(state.failed_attempts);
+    state.cooldown_until_ms = if cd > 0 { now_ms() + cd } else { 0 };
+    save_lockout_state(state);
+    (state.failed_attempts, state.cooldown_until_ms, false)
+}
+
+pub fn reset_lockout_state(state: &mut LockoutState) {
+    state.failed_attempts = 0;
+    state.cooldown_until_ms = 0;
+    save_lockout_state(state);
+}
+
+/// Builds 3 realistic decoy services for Duress Mode (never touches real encrypted vault records).
+pub fn build_decoy_services() -> Vec<VaultServiceSecret> {
+    let now = now_ms() - 86_400_000 * 12;
+    vec![
+        VaultServiceSecret {
+            id: "decoy-github".into(),
+            category: "login".into(),
+            title: "GitHub (Personal)".into(),
+            url: "https://github.com".into(),
+            favorite: true,
+            is_honeypot: false,
+            trashed_at: None,
+            accounts: vec![AccountSecret {
+                id: "decoy-gh-1".into(),
+                label: "日常开发".into(),
+                username: "dev_notes_2024@outlook.com".into(),
+                password: "Study#2024Notes!".into(),
+                totp_secret: String::new(),
+                notes: "开源学习仓库备用账号".into(),
+                custom_fields: Vec::new(),
+                password_history: Vec::new(),
+                updated_at: now,
+            }],
+            updated_at: now,
+        },
+        VaultServiceSecret {
+            id: "decoy-bilibili".into(),
+            category: "login".into(),
+            title: "Bilibili 哔哩哔哩".into(),
+            url: "https://www.bilibili.com".into(),
+            favorite: false,
+            is_honeypot: false,
+            trashed_at: None,
+            accounts: vec![AccountSecret {
+                id: "decoy-bili-1".into(),
+                label: "日常号".into(),
+                username: "138****4092".into(),
+                password: "Bili@Watch992".into(),
+                totp_secret: String::new(),
+                notes: "大会员自动续费已关闭".into(),
+                custom_fields: Vec::new(),
+                password_history: Vec::new(),
+                updated_at: now - 86_400_000 * 5,
+            }],
+            updated_at: now - 86_400_000 * 5,
+        },
+        VaultServiceSecret {
+            id: "decoy-wifi".into(),
+            category: "note".into(),
+            title: "家庭宽带与路由器备忘".into(),
+            url: String::new(),
+            favorite: false,
+            is_honeypot: false,
+            trashed_at: None,
+            accounts: vec![AccountSecret {
+                id: "decoy-wifi-1".into(),
+                label: "客厅 Wi-Fi".into(),
+                username: "Home_5G_Guest".into(),
+                password: "HomeWifi@2025".into(),
+                totp_secret: String::new(),
+                notes: "管理后台 192.168.1.1".into(),
+                custom_fields: Vec::new(),
+                password_history: Vec::new(),
+                updated_at: now - 86_400_000 * 20,
+            }],
+            updated_at: now - 86_400_000 * 20,
+        },
+    ]
+}
+
+/// Fire-and-forget background thread to report Active Defense tripwires to Cloudflare Radar.
+pub fn report_security_event_bg(
+    meta: VaultMeta,
+    mut auth_key: [u8; 32],
+    cached_token: Option<String>,
+    event_type: String,
+    detail: String,
+) {
+    std::thread::spawn(move || {
+        let base = meta.server_url.trim_end_matches('/').to_string();
+        let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into());
+        let device_name = format!("Windows ({})", host);
+        let token = match cached_token {
+            Some(t) => Some(t),
+            None => authenticate_cf_with_auth_key(&meta, &auth_key).ok(),
+        };
+        if let Some(tok) = token {
+            let body = json!({
+                "eventType": event_type,
+                "deviceName": device_name,
+                "detail": detail,
+            });
+            let url = format!("{}/api/security/report", base);
+            if let Err(e) = net_sync::hardened_post_json(&url, Some(&tok), &body) {
+                if e.contains("401") && !e.contains("revoked") {
+                    if let Ok(fresh) = authenticate_cf_with_auth_key(&meta, &auth_key) {
+                        let _ = net_sync::hardened_post_json(&url, Some(&fresh), &body);
+                    }
+                }
+            }
+        }
+        auth_key.zeroize();
+    });
 }
 
 fn default_true() -> bool {
@@ -440,13 +623,16 @@ pub fn generate_totp(secret_base32: &str) -> (String, u64) {
     (code, rem)
 }
 
-pub fn copy_with_auto_clear(secret: &str, delay_secs: u64) -> Result<(), String> {
+pub fn copy_with_auto_clear(secret: &str, delay_secs: u64) -> Result<u32, String> {
     platform::copy_secret_protected(secret)?;
+    let seq = platform::clipboard_sequence_number();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(delay_secs.clamp(5, 60)));
-        platform::clear_clipboard();
+        if seq == 0 || platform::clipboard_sequence_number() == seq {
+            platform::clear_clipboard();
+        }
     });
-    Ok(())
+    Ok(seq)
 }
 
 /// Sealed session holding the master key ring ONLY inside Win32 CryptProtectMemory + VirtualLock RAM.
@@ -561,6 +747,7 @@ impl VaultSession {
                     title: svc.title.clone(),
                     url: svc.url.clone(),
                     favorite: svc.favorite,
+                    is_honeypot: svc.is_honeypot,
                     trashed_at: svc.trashed_at,
                     accounts,
                     updated_at: svc.updated_at,
@@ -1111,6 +1298,7 @@ pub fn restore_from_cloudflare(
         auto_sync: true,
         require_phone_approval: false,
         meta_policy_mac: String::new(),
+        duress_hash: String::new(),
         canary_envelope: session.create_canary()?,
     };
     meta.meta_policy_mac = session.sign_meta_policy(&meta);
@@ -1214,6 +1402,10 @@ pub fn run_bg_sync_job(
         let push_body = json!({ "items": dirty_items });
         let push_res = match net_sync::hardened_post_json(&push_url, Some(&token), &push_body) {
             Ok(v) => v,
+            Err(e) if e.contains("revoked") || e.contains("kill-switch") => {
+                auth_key.zeroize();
+                return Err(e);
+            }
             Err(e) if e.contains("401") || e.contains("Unauthorized") => {
                 token = match auth_or_register(&auth_key) {
                     Ok(t) => t,
@@ -1250,6 +1442,10 @@ pub fn run_bg_sync_job(
 
     let remote = match VaultSession::pull_cloud_with_token(base, &token) {
         Ok(r) => r,
+        Err(e) if e.contains("revoked") || e.contains("kill-switch") => {
+            auth_key.zeroize();
+            return Err(e);
+        }
         Err(e) if e.contains("401") || e.contains("Unauthorized") => {
             token = match auth_or_register(&auth_key) {
                 Ok(t) => t,
@@ -1537,6 +1733,7 @@ pub fn parse_browser_csv(csv_text: &str) -> Result<Vec<VaultServiceSecret>, Stri
             title,
             url: url.trim().to_string(),
             favorite: false,
+            is_honeypot: false,
             trashed_at: None,
             accounts: Vec::new(),
             updated_at: now,
@@ -1578,6 +1775,7 @@ mod tests {
             title: "GitHub".into(),
             url: "https://github.com".into(),
             favorite: false,
+            is_honeypot: false,
             trashed_at: None,
             accounts: vec![AccountSecret {
                 id: "acc-1".into(),
@@ -1646,5 +1844,17 @@ mod tests {
         }];
         assert!(sess.merge_cloud_records(&mut local, genuine_shred));
         assert!(local[0].deleted);
+    }
+
+    #[test]
+    fn active_defense_lockout_exponential_cooldown() {
+        assert_eq!(compute_cooldown_ms(1), 0);
+        assert_eq!(compute_cooldown_ms(2), 0);
+        assert_eq!(compute_cooldown_ms(3), 10_000);
+        assert_eq!(compute_cooldown_ms(4), 10_000);
+        assert_eq!(compute_cooldown_ms(5), 60_000);
+        assert_eq!(compute_cooldown_ms(7), 300_000);
+        assert_eq!(compute_cooldown_ms(9), 300_000);
+        assert_eq!(build_decoy_services().len(), 3);
     }
 }

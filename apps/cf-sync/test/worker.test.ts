@@ -317,4 +317,162 @@ describe('@aegis/cf-sync Cloudflare Worker + D1 (Unified HMAC-SHA-256 + Approval
     expect(verResp.status).toBe(200);
     ring.wipe();
   });
+
+  it('supports Active Defense: audit radar, honey tripwire, duress auto-revoke, and remote kill-switch', async () => {
+    const env: Env = {
+      DB: createMockD1(),
+      SESSION_SIGNING_SECRET: 'active-defense-test-secret-0123456789abcdef',
+    };
+    const ctx = { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext;
+    const email = 'defense@aegis.dev';
+    const salt = randomBytes(32);
+    const sk = generateSecretKey();
+    const ring = deriveKeyRing('ActiveDefensePass!2026', sk, salt, FAST_KDF);
+    const authVerifier = computeAuthVerifier(ring.authKey, email);
+
+    await worker.fetch(
+      new Request('https://sync.aegis.example/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, saltB64: bytesToBase64(salt), kdfParams: FAST_KDF, authVerifier }),
+      }),
+      env,
+      ctx
+    );
+
+    // Trigger 1 failed login -> logged as login_fail
+    const ch1 = (await (
+      await worker.fetch(
+        new Request('https://sync.aegis.example/api/auth/challenge', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email }),
+        }),
+        env,
+        ctx
+      )
+    ).json()) as { challenge: string };
+
+    const badVer = await worker.fetch(
+      new Request('https://sync.aegis.example/api/auth/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, signature: 'INVALID_SIGNATURE_BASE64_XXXXXXXXXXXXXXXXXXXX' }),
+      }),
+      env,
+      ctx
+    );
+    expect(badVer.status).toBe(401);
+
+    // Login PC + Phone
+    const pcSig = signAuthChallenge(ring.authKey, email, ch1.challenge);
+    const pcToken = (
+      (await (
+        await worker.fetch(
+          new Request('https://sync.aegis.example/api/auth/verify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email, signature: pcSig }),
+          }),
+          env,
+          ctx
+        )
+      ).json()) as { token: string }
+    ).token;
+
+    const ch2 = (await (
+      await worker.fetch(
+        new Request('https://sync.aegis.example/api/auth/challenge', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email }),
+        }),
+        env,
+        ctx
+      )
+    ).json()) as { challenge: string };
+    const phoneToken = (
+      (await (
+        await worker.fetch(
+          new Request('https://sync.aegis.example/api/auth/verify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email, signature: signAuthChallenge(ring.authKey, email, ch2.challenge) }),
+          }),
+          env,
+          ctx
+        )
+      ).json()) as { token: string }
+    ).token;
+
+    // Report honey_tripwire from PC
+    const reportBody = JSON.stringify({
+      eventType: 'honey_tripwire',
+      deviceName: 'Windows-PC',
+      detail: '诱饵条目「核心运维 Root」被尝试查看',
+    });
+    const reportResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/security/report', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/security/report', reportBody, pcToken),
+        body: reportBody,
+      }),
+      env,
+      ctx
+    );
+    expect(reportResp.status).toBe(200);
+
+    // Phone triggers remote kill-switch -> bumps session_version and returns fresh phone token
+    const revokeBody = JSON.stringify({ deviceName: 'Android-Pro' });
+    const revokeResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/security/revoke-all', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/security/revoke-all', revokeBody, phoneToken),
+        body: revokeBody,
+      }),
+      env,
+      ctx
+    );
+    expect(revokeResp.status).toBe(200);
+    const revokeJson = (await revokeResp.json()) as { ok: boolean; sessionVersion: number; token: string };
+    expect(revokeJson.ok).toBe(true);
+    expect(revokeJson.sessionVersion).toBe(2);
+
+    // PC's old token MUST immediately be rejected with 401 + revoked: true
+    const pcPullBody = JSON.stringify({ since: 0 });
+    const pcKickedResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/sync/pull', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/sync/pull', pcPullBody, pcToken),
+        body: pcPullBody,
+      }),
+      env,
+      ctx
+    );
+    expect(pcKickedResp.status).toBe(401);
+    const pcKickedJson = (await pcKickedResp.json()) as { revoked?: boolean };
+    expect(pcKickedJson.revoked).toBe(true);
+
+    // Phone's fresh token works and sees login_fail, login_ok, honey_tripwire, remote_revoke in radar
+    const evBody = JSON.stringify({});
+    const evResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/security/events', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/security/events', evBody, revokeJson.token),
+        body: evBody,
+      }),
+      env,
+      ctx
+    );
+    expect(evResp.status).toBe(200);
+    const evJson = (await evResp.json()) as { sessionVersion: number; events: Array<{ eventType: string }> };
+    expect(evJson.sessionVersion).toBe(2);
+    const types = evJson.events.map((e) => e.eventType);
+    expect(types).toContain('login_fail');
+    expect(types).toContain('login_ok');
+    expect(types).toContain('honey_tripwire');
+    expect(types).toContain('remote_revoke');
+
+    ring.wipe();
+  });
 });

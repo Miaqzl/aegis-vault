@@ -35,6 +35,13 @@ All vault encryption, decryption, KDF derivation, TOTP generation, breach auditi
 - **Byte-for-Byte Cross-Platform Cryptography**: Verified with deterministic cross-platform test vectors across Rust (`apps/native-win`), Kotlin/BouncyCastle (`apps/android-native`), TypeScript (`packages/crypto-core`), and Cloudflare Workers (`apps/cf-sync`).
 - **Zero-Knowledge Phone-Approved PC Passwordless Login (`X25519-REMOTE-LOGIN-V1`)**: Windows never persists vault decryption keys on disk; clicking one button initiates an ephemeral X25519 ECDH key handoff approved via biometric/device-credential verification on Android.
 - **Tamper-Evident Sync & Anti-Rollback**: Strict canonical envelope validation, cross-item transplant rejection, authenticated inner-timestamp rollback protection, fake-delete rejection, and optimistic concurrency conflict protection (never silently overwrites newer edits from another device).
+- **Active Defense Suite (v1.1)**:
+  1. **Remote Kill-Switch & Cloudflare Security Radar**: Android triggers `/api/security/revoke-all` (biometric-gated) to bump D1 `session_version`; Windows detects revocation within 5s, wipes RAM, locks the vault, and destroys `ak.dpapi`. All logins, failures, revokes, honeypots, and duress events stream to Android's Security Radar with Cloudflare edge geo-location.
+  2. **Local Brute-Force Exponential Cooldown & Optional 10-Fail Self-Destruct**: Persistent exponential lockouts (`10s → 60s → 300s`) and optional automatic shredding of local DPAPI keys & cache on 10 consecutive wrong passwords (cloud ciphertext stays intact).
+  3. **Active Runtime Integrity Sentinel**: Computes an executable SHA-256 baseline and loaded-DLL baseline on startup; periodically verifies debugger attachment, newly injected non-system DLLs, and on-disk EXE integrity — auto-locking and alerting Android on tamper.
+  4. **Honey-Entry Tripwire**: Mark any decoy item as a honeypot (zero visible hint in list); attempting to peek or copy it on Windows immediately wipes clipboard & RAM, locks the vault, and alerts Android's radar.
+  5. **Duress Password & Realistic Decoy Vault**: Optional Argon2id-hashed duress password smoothly unlocks a realistic 3-entry decoy vault under coercion while silently shredding local DPAPI keys and revoking all sessions on Cloudflare.
+  6. **Active Clipboard Guard**: Overwrites the clipboard with random noise (marked non-history) before emptying, and monitors Win32 `GetClipboardSequenceNumber()` to detect external writes without clobbering newer user copies.
 
 ### System Architecture & Zero-Knowledge Remote Login Flow
 
@@ -94,9 +101,10 @@ aegis-vault/
 ```powershell
 cd apps/native-win
 
-# Run all 10 cryptographic & security acceptance tests
+# Run all 12 cryptographic, sync & active-defense tests
 # (field tampering, cross-item transplant, truncation/tag-flip, unified error,
-#  malformed fuzzing, server_url MAC tampering, approval-v2 binding, anti-rollback & anti-fake-delete)
+#  malformed fuzzing, server_url MAC tampering, approval-v2 binding, anti-rollback,
+#  duress password Argon2id verification, and brute-force exponential cooldown)
 cargo test -- --nocapture
 
 # Build optimized standalone Release binary (optional: pass your own default sync URL at build time)
@@ -115,6 +123,8 @@ keyPassword=YOUR_STRONG_KEY_PASSWORD
 Then build the signed, R8-minified Release APK:
 ```powershell
 cd apps/android-native
+# Optional: pass your own default sync URL at build time via BuildConfig
+# $env:AEGIS_DEFAULT_SERVER_URL = "https://your-aegis-sync.workers.dev"
 gradle :app:assembleRelease --no-daemon
 # Output: app/build/outputs/apk/release/app-release.apk
 ```
@@ -156,6 +166,13 @@ Enter your deployed `https://<your-worker>.workers.dev` URL in **Settings → Sy
 - **跨平台密码学逐字节兼容**：Rust、Kotlin/BouncyCastle、TypeScript 与 Cloudflare Worker 均通过固定测试向量验证完全一致。
 - **电脑一键免密登录（`X25519-REMOTE-LOGIN-V1` + `aegis-approval-v2`）**：Windows 硬盘不存任何保险库解密密钥（仅用 DPAPI 托管无法解密密文的 `auth_key`）；点击一键登录后由同账号手机端验证生物识别/锁屏密码，通过临时 X25519 ECDH 端到端通道安全传回解密密钥，全程免输主密码且云端零知情。
 - **同步完整性与防回滚保护**：强制校验外层 `record.itemId == envelope.itemId`（防跨条密文移植），合并时以**已认证解密的内层 `updatedAt` / `shreddedAt`** 为准（防旧版本回滚、防服务器伪造 `deleted=true` 隐藏条目），遇到多端版本冲突绝不静默覆盖。
+- **全套 6 项主动防御体系（Active Defense v1.1）**：
+  1. **手机端远程一键熔断 + Cloudflare 安全事件雷达**：手机端在「安全」页通过扫脸/锁屏验证即可一键吊销全网会话版本（`session_version + 1`），Windows 端在 5 秒内自动擦除物理内存、销毁 `ak.dpapi` 并强制锁屏；所有登录、失败尝试、熔断、蜜罐和胁迫事件实时推送至手机雷达并附带 Cloudflare 边缘节点地区信息。
+  2. **本地防暴力破解指数冷却 + 10 次连错自动自毁**：连续输错主密码触发指数退避冷却（`10s → 60s → 5 分钟`）；可选开启满 10 次自动粉碎本机 DPAPI 密钥与离线缓存（云端三层密文安全无损）。
+  3. **运行时反篡改哨兵**：启动时后台建立可执行文件 SHA-256 基线与已加载 DLL 基线，解锁期间周期巡检调试器附加、运行期新注入非受信 DLL 及磁盘 EXE 篡改，触发即 0ms 擦除内存锁屏并上报手机雷达。
+  4. **蜜罐诱饵条目（Honey-Entry Tripwire）**：可将任意伪装条目设为蜜罐（列表与详情界面不暴露任何标记）；电脑端一旦有人尝试查看或复制，即刻清剪贴板、擦内存锁屏并向手机端实时告警。
+  5. **胁迫密码与逼真诱饵库（Duress Mode）**：可选设置 Argon2id 哈希保护的胁迫密码；遭胁迫输入时平滑打开 3 条逼真伪装数据，同时静默粉碎本机 DPAPI 快捷密钥并通知 Cloudflare 吊销全网会话。
+  6. **主动剪贴板防窃听保护**：清空前先以随机噪声字符串覆写剪贴板（对抗第三方剪贴板历史抓取工具），并持续监控 Win32 `GetClipboardSequenceNumber()`，感知外部写入且绝不误删用户新复制内容。
 
 ### 密码学与终端安全加固一览
 
@@ -170,7 +187,7 @@ Enter your deployed `https://<your-worker>.workers.dev` URL in **Settings → Sy
 
 ### 自动化安全测试与本地构建
 
-- **Windows 端（10 项安全验收测试 + 编译）**：
+- **Windows 端（12 项安全与主动防御测试 + 编译）**：
   ```powershell
   cd apps/native-win
   cargo test -- --nocapture

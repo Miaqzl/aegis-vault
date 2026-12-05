@@ -46,7 +46,7 @@ object AndroidSecurity {
     private const val OFFLINE_CACHE_FILE = "vault_cache.json"
 
     private const val UI_PREF_NAME = "aegis_ui_prefs"
-    const val DEFAULT_SERVER_URL = "https://your-aegis-sync.workers.dev"
+    val DEFAULT_SERVER_URL: String = com.aegisvault.android.BuildConfig.DEFAULT_SERVER_URL
 
     /** Blocks screenshots, screen recording, and hides recent-apps thumbnail preview. */
     fun enableFlagSecure(activity: Activity) {

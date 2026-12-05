@@ -39,6 +39,21 @@ data class AuthLoginResult(
     val records: List<CloudVaultRecord>,
 )
 
+data class SecurityEventItem(
+    val id: String,
+    val eventType: String,
+    val deviceName: String,
+    val ipCountry: String,
+    val ipCity: String,
+    val detail: String,
+    val createdAt: Long,
+)
+
+data class SecurityEventsResponse(
+    val sessionVersion: Int,
+    val events: List<SecurityEventItem>,
+)
+
 class UnauthorizedException(message: String) : IllegalStateException(message)
 class SyncConflictException(val serverRevision: Long, message: String) : IllegalStateException(message)
 
@@ -83,7 +98,9 @@ class CloudflareSyncClient(private val baseUrl: String) {
             val text = resp.body?.string() ?: "{}"
             val json = try { JSONObject(text) } catch (_: Exception) { JSONObject() }
             if (resp.code == 401) {
-                throw UnauthorizedException(json.optString("error", "HTTP 401 Unauthorized"))
+                val baseMsg = json.optString("error", "HTTP 401 Unauthorized")
+                val msg = if (json.optBoolean("revoked", false)) "revoked: $baseMsg" else baseMsg
+                throw UnauthorizedException(msg)
             }
             if (!resp.isSuccessful) {
                 throw IllegalStateException(json.optString("error", "HTTP ${resp.code}"))
@@ -291,5 +308,38 @@ class CloudflareSyncClient(private val baseUrl: String) {
             body.put("approverPayload", wrappedPayload)
         }
         postJson("/api/approval/respond", body, token)
+    }
+
+    /** Active Defense: Remote Kill-Switch — revokes all other sessions (Windows PCs) within seconds. */
+    fun revokeAllOtherSessions(token: String, deviceName: String): Pair<Int, String> {
+        val res = postJson(
+            "/api/security/revoke-all",
+            JSONObject().put("deviceName", deviceName),
+            token,
+        )
+        return Pair(res.optInt("sessionVersion", 1), res.getString("token"))
+    }
+
+    /** Active Defense: Fetch recent Cloudflare edge security audit events & current session version. */
+    fun fetchSecurityEvents(token: String): SecurityEventsResponse {
+        val res = postJson("/api/security/events", JSONObject(), token)
+        val sv = res.optInt("sessionVersion", 1)
+        val arr = res.optJSONArray("events") ?: return SecurityEventsResponse(sv, emptyList())
+        val out = mutableListOf<SecurityEventItem>()
+        for (i in 0 until arr.length()) {
+            val e = arr.getJSONObject(i)
+            out.add(
+                SecurityEventItem(
+                    id = e.optString("id", "$i"),
+                    eventType = e.optString("eventType", "login_ok"),
+                    deviceName = e.optString("deviceName", "未知设备"),
+                    ipCountry = e.optString("ipCountry", "Unknown"),
+                    ipCity = e.optString("ipCity", ""),
+                    detail = e.optString("detail", ""),
+                    createdAt = e.optLong("createdAt", 0L),
+                )
+            )
+        }
+        return SecurityEventsResponse(sv, out)
     }
 }
