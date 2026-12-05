@@ -1,0 +1,24 @@
+{
+  "name": "aegis-vault",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AegisVault - Apple-HIG Zero-Knowledge Hardened Password Manager (Tauri v2 Rust + Windows + Android)",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "test:crypto": "npm test -w @aegis/crypto-core",
+    "test:server": "npm test -w @aegis/server",
+    "test:cf": "npm test -w @aegis/cf-sync",
+    "test": "npm run test:crypto && npm run test:server && npm run test:cf",
+    "dev:server": "npm run dev -w @aegis/server",
+    "dev:cf": "npm run dev -w @aegis/cf-sync",
+    "deploy:cf": "npm run deploy -w @aegis/cf-sync",
+    "dev:web": "npm run dev -w @aegis/app",
+    "build:web": "npm run build -w @aegis/app",
+    "tauri:dev": "npx tauri dev --config apps/tauri-app/src-tauri/tauri.conf.json",
+    "tauri:build:win": "npx tauri build --config apps/tauri-app/src-tauri/tauri.conf.json",
+    "tauri:build:android": "npx tauri android build --config apps/tauri-app/src-tauri/tauri.conf.json"
+  }
+}

@@ -1,0 +1,320 @@
+import { describe, expect, it } from 'vitest';
+import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
+import path from 'node:path';
+import { hmac } from '@noble/hashes/hmac';
+import { sha256 } from '@noble/hashes/sha256';
+import {
+  bytesToBase64,
+  computeAuthVerifier,
+  decryptEnvelope,
+  deriveKeyRing,
+  encryptEnvelope,
+  generateSecretKey,
+  randomBytes,
+  signAuthChallenge,
+  utf8ToBytes,
+} from '@aegis/crypto-core';
+import worker, { type Env } from '../src/index.js';
+
+const FAST_KDF = { m: 8192, t: 1, p: 1 };
+
+/** Lightweight D1Database adapter over Node's built-in node:sqlite for deterministic Worker tests */
+function createMockD1(): D1Database {
+  const db = new DatabaseSync(':memory:');
+  const migrationSql = fs.readFileSync(
+    path.resolve(import.meta.dirname, '../migrations/0001_init.sql'),
+    'utf-8'
+  );
+  db.exec(migrationSql);
+
+  return {
+    prepare(query: string) {
+      let bindings: unknown[] = [];
+      const stmt = {
+        bind(...values: unknown[]) {
+          bindings = values;
+          return stmt;
+        },
+        async first<T = Record<string, unknown>>() {
+          const row = db.prepare(query).get(...(bindings as never[])) as T | undefined;
+          return row ?? null;
+        },
+        async all<T = Record<string, unknown>>() {
+          const rows = db.prepare(query).all(...(bindings as never[])) as T[];
+          return { results: rows, success: true, meta: {} };
+        },
+        async run() {
+          db.prepare(query).run(...(bindings as never[]));
+          return { success: true, meta: {} };
+        },
+      };
+      return stmt as unknown as D1PreparedStatement;
+    },
+  } as unknown as D1Database;
+}
+
+/** Matches Windows Rust (net_sync.rs), Android Kotlin (CloudflareSyncClient.kt), and Worker (src/index.ts) */
+function signSyncRequest(method: string, urlPath: string, rawBody: string, token: string) {
+  const ts = String(Date.now());
+  const nonce = bytesToBase64(randomBytes(24));
+  const bodyHash = bytesToBase64(sha256(utf8ToBytes(rawBody)));
+  const sig = bytesToBase64(
+    hmac(sha256, utf8ToBytes(`aegis-req-key:${token}`), utf8ToBytes(`${method}|${urlPath}|${ts}|${nonce}|${bodyHash}`))
+  );
+  return {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+    'X-Aegis-Timestamp': ts,
+    'X-Aegis-Nonce': nonce,
+    'X-Aegis-Signature': sig,
+  };
+}
+
+describe('@aegis/cf-sync Cloudflare Worker + D1 (Unified HMAC-SHA-256 + Approvals)', () => {
+  it('enforces HMAC-SHA-256 zero-knowledge auth, anti-replay, encrypted sync, conflicts, and approval relay', async () => {
+    const env: Env = {
+      DB: createMockD1(),
+      SESSION_SIGNING_SECRET: 'super-secret-cf-worker-signing-key-2026-test',
+    };
+    const ctx = { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext;
+
+    const email = 'cf-user@aegis.dev';
+    const salt = randomBytes(32);
+    const sk = generateSecretKey();
+    const ring = deriveKeyRing('StrongCFMasterPass#2026', sk, salt, FAST_KDF);
+    const authVerifier = computeAuthVerifier(ring.authKey, email);
+
+    // 1. Register
+    const regResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email,
+          saltB64: bytesToBase64(salt),
+          kdfParams: FAST_KDF,
+          authVerifier,
+        }),
+      }),
+      env,
+      ctx
+    );
+    expect(regResp.status).toBe(201);
+
+    // 2. Challenge-response login (unified HMAC-SHA-256)
+    const chResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/auth/challenge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email }),
+      }),
+      env,
+      ctx
+    );
+    const { challenge } = (await chResp.json()) as { challenge: string };
+    const signature = signAuthChallenge(ring.authKey, email, challenge);
+
+    const verResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/auth/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, signature }),
+      }),
+      env,
+      ctx
+    );
+    expect(verResp.status).toBe(200);
+    const { token } = (await verResp.json()) as { token: string };
+
+    // 3. Reject unsigned / plaintext push
+    const badPush = await worker.fetch(
+      new Request('https://sync.aegis.example/api/sync/push', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items: [{ itemId: 'bad', envelope: { plaintext: 'leak' }, baseRevision: 0 }] }),
+      }),
+      env,
+      ctx
+    );
+    expect(badPush.status).toBe(403);
+
+    // 4. Signed 3-layer encrypted push
+    const secretItem = { title: 'Cloudflare', username: 'admin', password: 'CF-Ultra-Password!' };
+    const envelope = encryptEnvelope(secretItem, 'cf-item-1', ring);
+    const pushBody = JSON.stringify({
+      items: [{ itemId: 'cf-item-1', envelope, baseRevision: 0 }],
+    });
+    const signedHeaders = signSyncRequest('POST', '/api/sync/push', pushBody, token);
+
+    const pushResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/sync/push', {
+        method: 'POST',
+        headers: signedHeaders,
+        body: pushBody,
+      }),
+      env,
+      ctx
+    );
+    expect(pushResp.status).toBe(200);
+
+    // 5. Reject cross-item mismatched envelope transplant on push (400)
+    const badTransplantBody = JSON.stringify({
+      items: [{ itemId: 'cf-item-OTHER', envelope, baseRevision: 0 }],
+    });
+    const badTransplantResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/sync/push', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/sync/push', badTransplantBody, token),
+        body: badTransplantBody,
+      }),
+      env,
+      ctx
+    );
+    expect(badTransplantResp.status).toBe(400);
+
+    // 6. Replaying the exact same captured packet MUST be rejected (403)
+    const replayResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/sync/push', {
+        method: 'POST',
+        headers: signedHeaders,
+        body: pushBody,
+      }),
+      env,
+      ctx
+    );
+    expect(replayResp.status).toBe(403);
+
+    // 7. Signed pull & local decrypt
+    const pullBody = JSON.stringify({ since: 0 });
+    const pullResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/sync/pull', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/sync/pull', pullBody, token),
+        body: pullBody,
+      }),
+      env,
+      ctx
+    );
+    expect(pullResp.status).toBe(200);
+    const pullText = await pullResp.text();
+    expect(pullText).not.toContain('CF-Ultra-Password');
+
+    const pulled = (JSON.parse(pullText) as { items: Array<{ envelope: typeof envelope }> }).items[0];
+    expect(decryptEnvelope<typeof secretItem>(pulled.envelope, ring)).toEqual(secretItem);
+
+    // 8. Dual-device X25519 remote login approval create -> pending -> respond -> status
+    const createBody = JSON.stringify({
+      requesterDevice: 'Windows (TEST-PC)',
+      challengeNonce: bytesToBase64(randomBytes(32)),
+      ttlSec: 60,
+      actionEnvelope: {
+        v: 1,
+        alg: 'X25519-REMOTE-LOGIN-V1',
+        winPubKeyB64: 'B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9/AsrhtHHw=',
+        hmacSig: '12345678901234567890123456789012345678901234',
+      },
+    });
+    const createResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/approval/create', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/approval/create', createBody, token),
+        body: createBody,
+      }),
+      env,
+      ctx
+    );
+    expect(createResp.status).toBe(201);
+    const { requestId } = (await createResp.json()) as { requestId: string };
+
+    const pendBody = JSON.stringify({});
+    const pendResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/approval/pending', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/approval/pending', pendBody, token),
+        body: pendBody,
+      }),
+      env,
+      ctx
+    );
+    expect(pendResp.status).toBe(200);
+    const pendJson = (await pendResp.json()) as { requests: Array<{ requestId: string }> };
+    expect(pendJson.requests.some((r) => r.requestId === requestId)).toBe(true);
+
+    const payloadJson = JSON.stringify({ v: 1, andPubKeyB64: 'AAA', nonceB64: 'BBB', wrappedKeysB64: 'CCC' });
+    const respondBody = JSON.stringify({
+      requestId,
+      decision: 'approved',
+      approverSignature: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      approverPayload: payloadJson,
+    });
+    const respondResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/approval/respond', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/approval/respond', respondBody, token),
+        body: respondBody,
+      }),
+      env,
+      ctx
+    );
+    expect(respondResp.status).toBe(200);
+
+    const statusBody = JSON.stringify({ requestId });
+    const statusResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/approval/status', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/approval/status', statusBody, token),
+        body: statusBody,
+      }),
+      env,
+      ctx
+    );
+    expect(statusResp.status).toBe(200);
+    const statusJson = (await statusResp.json()) as { status: string; approverPayload: string };
+    expect(statusJson.status).toBe('approved');
+    expect(statusJson.approverPayload).toBe(payloadJson);
+
+    ring.wipe();
+  });
+
+  it('matches the fixed cross-platform Windows/Android/Worker auth challenge vector', async () => {
+    const salt = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) salt[i] = i + 5;
+    const ring = deriveKeyRing('MyStrongPass123!', 'A3-ABCDEF-123456-GHIJKL-789012-MNOPQR', salt);
+    expect(bytesToBase64(ring.authKey)).toBe('uqkzHTW1WRooaqJlwu0TW+UX3Xgq+xs4i8wV34UKm+E=');
+
+    const env: Env = {
+      DB: createMockD1(),
+      SESSION_SIGNING_SECRET: 'fixed-vector-test-secret-0123456789abcdef',
+    };
+    const ctx = { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext;
+    const email = 'vector@aegis.dev';
+    const authVerifier = computeAuthVerifier(ring.authKey, email);
+    const challenge = 'FIXED_CROSS_PLATFORM_CHALLENGE_2026';
+
+    // Register & seed deterministic challenge
+    await env.DB.prepare(
+      'INSERT INTO users (id, email, salt_b64, kdf_params_json, auth_verifier, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+    )
+      .bind('uid-vec', email, bytesToBase64(salt), '{"m":65536,"t":3,"p":4}', authVerifier, Date.now())
+      .run();
+    await env.DB.prepare('INSERT INTO auth_challenges (email, challenge, expires_at) VALUES (?, ?, ?)')
+      .bind(email, challenge, Date.now() + 60_000)
+      .run();
+
+    const sig = signAuthChallenge(ring.authKey, email, challenge);
+    // Exact byte-for-byte parity with Windows Rust `crypto::tests::audit_8_approval_v2_binds_action_and_payload`
+    expect(sig).toBe('LtkKalLdsZTEU/R3t8sFakSJajJURZHynuDADPgME88=');
+    const verResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/auth/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, signature: sig }),
+      }),
+      env,
+      ctx
+    );
+    expect(verResp.status).toBe(200);
+    ring.wipe();
+  });
+});
