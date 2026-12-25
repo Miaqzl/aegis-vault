@@ -1,34 +1,48 @@
-# AGENTS.md
-
-Repository guidelines and local verification commands for `aegis-vault`.
+# Repository Guidelines for Agents and Contributors
 
 ## Repository Layout
 
-- `apps/native-win`: Pure-Rust Windows desktop client (Iced GPU UI + Win32 security hardening).
-- `apps/android-native`: Pure-Kotlin Android client (Jetpack Compose + AutofillService).
-- `apps/cf-sync`: Cloudflare Workers + D1 sync backend.
-- `packages/crypto-core`: TypeScript v2 cryptography reference implementation and cross-platform test vectors.
+- `packages/crypto-core` (`@aegis/crypto-core`): TypeScript v2 cryptography reference implementation and cross-platform test vectors (Vitest).
+- `apps/cf-sync` (`@aegis/cf-sync`): Cloudflare Workers + D1 sync backend (Vitest, uses Node.js 22 built-in `node:sqlite`).
+- `apps/native-win` (`aegis-vault-native`): Windows pure Rust native client (Iced DX12 GPU UI + Win32 hardening + Windows Hello PIN).
+- `apps/android-native`: Android pure Kotlin + Jetpack Compose native client (+ system AutofillService).
 
-## Rust Checks (`apps/native-win`)
+## Verification Commands (Matching `.github/workflows/ci.yml`)
 
-All changes under `apps/native-win` must pass strict formatting, linting, and unit tests before opening or updating a pull request (enforced by `.github/workflows/rust-ci.yml`):
+Run the following commands locally before opening or updating a pull request.
+
+### 1. TypeScript (`@aegis/crypto-core` and `@aegis/cf-sync`)
+
+Requires **Node.js 22** (needed for `apps/cf-sync` Vitest tests using `node:sqlite`).
+
+```bash
+npm ci
+npm test
+```
+
+### 2. Windows Rust (`apps/native-win`)
+
+Requires the **stable Rust** toolchain with `rustfmt` and `clippy`:
 
 ```bash
 cd apps/native-win
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test --locked
 ```
 
-### Rust Guidelines
+#### Rust Guidelines
 
 - Run `cargo fmt` inside `apps/native-win` to format code with standard `rustfmt` rules.
-- Fix clippy and compiler warnings directly instead of adding `#[allow(...)]` suppressions.
-- Keep Windows-only dependencies (such as `winres`) scoped under `[target.'cfg(windows)'.*]` in `apps/native-win/Cargo.toml` so non-Windows hosts remain warning-free.
-- Verify that `#[cfg(windows)]` and `#[cfg(not(windows))]` code paths stay aligned and warning-free.
+- Fix clippy and compiler warnings directly instead of broadly suppressing warnings.
+- Keep Windows-only dependencies (such as `winres`) scoped under `[target.'cfg(windows)'.*]` in `apps/native-win/Cargo.toml`.
+- Keep `#[cfg(windows)]` and `#[cfg(not(windows))]` code paths aligned and warning-free.
 
-## TypeScript / Worker Checks
+### 3. Android Kotlin (`apps/android-native`)
+
+Requires **JDK 17+** and **Gradle 8.9** (`apps/android-native` does not include a `gradlew` wrapper script).
 
 ```bash
-npm test
+cd apps/android-native
+gradle :app:testDebugUnitTest --no-daemon
 ```
