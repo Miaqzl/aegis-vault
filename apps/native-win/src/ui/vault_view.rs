@@ -9,7 +9,7 @@ use crate::ui::theme::{
     list_tile_btn, panel_bg, pill_danger_btn, pill_ghost_btn, pill_primary_btn, pill_tonal_btn,
     sidebar_border_style, sidebar_item_btn, text_editor_style, Palette,
 };
-use crate::ui::{AegisApp, Message, RailTab, TypeFilter};
+use crate::ui::{view_storage_error_banner, AegisApp, Message, RailTab, TypeFilter};
 use iced::widget::{
     button, checkbox, column, container, row, scrollable, text, text_editor, text_input, Column,
     Row, Space,
@@ -116,7 +116,7 @@ pub fn view_vault_split<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messag
     let filtered = app.filtered_summaries();
 
     // Compact "+ New" button naturally placed right next to the Search bar!
-    let search_bar = row![
+    let mut search_bar = row![
         text_input(t(lang, "vault.search_placeholder"), &app.search_query)
             .padding([8, 12])
             .style(input_style(p, false))
@@ -143,6 +143,14 @@ pub fn view_vault_split<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messag
     ]
     .spacing(6)
     .align_y(Alignment::Center);
+    if app.sync_inflight {
+        search_bar = search_bar.push(
+            button(text(t(lang, "vault.cancel")).size(12))
+                .padding([8, 10])
+                .style(pill_danger_btn(p))
+                .on_press(Message::CancelSync),
+        );
+    }
 
     let filter_chip = |f: TypeFilter, key: &'static str| {
         button(text(t(lang, key)).size(12))
@@ -912,7 +920,6 @@ pub fn view_editor_modal<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
             .style(pill_ghost_btn(p, form.category == c))
             .on_press(Message::EditCategoryChanged(c.into()))
     };
-
     let title_placeholder = if is_card {
         t(lang, "editor.field_title_card")
     } else if is_note {
@@ -921,29 +928,30 @@ pub fn view_editor_modal<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
         t(lang, "editor.field_title")
     };
 
-    let mut form_col = Column::new()
-        .spacing(12)
-        .padding(22)
-        .push(
-            row![
-                text(t(
-                    lang,
-                    if form.service_id.is_some() {
-                        "editor.title_edit"
-                    } else {
-                        "editor.title_new"
-                    }
-                ))
-                .size(18)
-                .color(p.text),
-                Space::with_width(Length::Fill),
-                button(text(t(lang, "editor.cancel")).size(12))
-                    .padding([6, 12])
-                    .style(pill_ghost_btn(p, false))
-                    .on_press(Message::CloseEditor),
-            ]
-            .align_y(Alignment::Center),
-        )
+    let mut form_col = Column::new().spacing(12).padding(22).push(
+        row![
+            text(t(
+                lang,
+                if form.service_id.is_some() {
+                    "editor.title_edit"
+                } else {
+                    "editor.title_new"
+                }
+            ))
+            .size(18)
+            .color(p.text),
+            Space::with_width(Length::Fill),
+            button(text(t(lang, "editor.cancel")).size(12))
+                .padding([6, 12])
+                .style(pill_ghost_btn(p, false))
+                .on_press(Message::CloseEditor),
+        ]
+        .align_y(Alignment::Center),
+    );
+    if let Some(err_banner) = view_storage_error_banner(app, p) {
+        form_col = form_col.push(err_banner);
+    }
+    form_col = form_col
         .push(
             row![
                 cat_btn("login", "editor.cat_login"),
@@ -1116,7 +1124,6 @@ pub fn view_editor_modal<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
             ]
             .spacing(8),
         );
-
     let modal = container(scrollable(form_col))
         .width(560)
         .max_height(640)

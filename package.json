@@ -11,6 +11,9 @@
     "test:crypto": "npm test -w @aegis/crypto-core",
     "test:cf": "npm test -w @aegis/cf-sync",
     "test": "npm run test:crypto && npm run test:cf",
+    "typecheck:crypto": "npm run typecheck -w @aegis/crypto-core",
+    "typecheck:cf": "npm run typecheck -w @aegis/cf-sync",
+    "typecheck": "npm run typecheck:crypto && npm run typecheck:cf",
     "dev:cf": "npm run dev -w @aegis/cf-sync",
     "deploy:cf": "npm run deploy -w @aegis/cf-sync"
   }
