@@ -17,6 +17,7 @@ Requires **Node.js 22** (needed for `apps/cf-sync` Vitest tests using `node:sqli
 
 ```bash
 npm ci
+npm run typecheck
 npm test
 ```
 
