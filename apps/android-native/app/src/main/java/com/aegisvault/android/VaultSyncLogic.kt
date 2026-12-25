@@ -79,6 +79,7 @@ internal fun mergeAuthenticatedRecords(
     remote: List<CloudVaultRecord>,
     ring: DerivedKeyRing,
     decryptor: EnvelopeDecryptor = AegisCrypto::decryptEnvelopeForItem,
+    protectedItemIds: Set<String> = emptySet(),
 ): MergeResult {
     if (remote.isEmpty()) {
         return MergeResult(local, emptySet(), 0L)
@@ -90,6 +91,7 @@ internal fun mergeAuthenticatedRecords(
 
     for (sr in remote) {
         if (sr.itemId != sr.envelope.itemId) continue
+        if (sr.itemId in protectedItemIds) continue
         val existing = map[sr.itemId]
         if (existing != null &&
             sr.envelope == existing.envelope &&
@@ -156,7 +158,7 @@ internal fun parseSummaryRecord(
                 accounts.add(
                     AndroidAccountSummary(
                         id = a.optString("id", UUID.randomUUID().toString()),
-                        label = a.optString("label", "主力号"),
+                        label = a.optString("label", "#${i + 1}"),
                         username = a.optString("username", ""),
                         hasPassword = pw.isNotEmpty(),
                         strengthScore = score,

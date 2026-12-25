@@ -183,20 +183,20 @@ object AegisCrypto {
 
     fun unwrapVaultKey(wrapped: WrappedVaultKey, kek: ByteArray, email: String): ByteArray {
         if (wrapped.v != 2 || wrapped.alg != "XCHACHA20P1305") {
-            throw SecurityException("不支持的 VaultKey 封装格式")
+            throw SecurityException("Unsupported VaultKey wrap format")
         }
         val nonce = b64Decode(wrapped.nonce)
         val ct = b64Decode(wrapped.ciphertext)
         if (nonce.size != 24 || ct.size != 48 ||
             b64Encode(nonce) != wrapped.nonce || b64Encode(ct) != wrapped.ciphertext
         ) {
-            throw SecurityException("VaultKey 封装编码无效")
+            throw SecurityException("Invalid VaultKey wrap encoding")
         }
         val aad = "aegis-vault:v2:wrap-vk|${email.trim().lowercase()}".toByteArray(Charsets.UTF_8)
         val vk = xChaChaDecrypt(kek, nonce, aad, ct)
         if (vk.size != 32) {
             vk.fill(0)
-            throw SecurityException("解包 VaultKey 长度异常")
+            throw SecurityException("Unexpected unwrapped VaultKey length")
         }
         return vk
     }
@@ -384,7 +384,7 @@ object AegisCrypto {
         decryptEnvelopeForItem(env, env.itemId, ring)
 
     fun decryptEnvelopeForItem(env: EncryptedEnvelope, expectedItemId: String, ring: DerivedKeyRing): String {
-        val unifiedErr = "解密认证失败"
+        val unifiedErr = "Decryption authentication failed"
         if (env.v != 2 ||
             env.alg != "XCHACHA20P1305+AES256GCMSIV" ||
             expectedItemId.isEmpty() ||
@@ -502,7 +502,7 @@ object AegisCrypto {
         challengeNonce: String,
     ): String {
         val winPub = b64Decode(winPubB64)
-        if (winPub.size != 32) throw SecurityException("电脑端 X25519 公钥长度无效")
+        if (winPub.size != 32) throw SecurityException("Invalid desktop X25519 public key length")
         val andPriv = ByteArray(32)
         val andPub = ByteArray(32)
         val shared = ByteArray(32)
@@ -511,7 +511,7 @@ object AegisCrypto {
             X25519.generatePrivateKey(rng, andPriv)
             X25519.generatePublicKey(andPriv, 0, andPub, 0)
             X25519.calculateAgreement(andPriv, 0, winPub, 0, shared, 0)
-            if (shared.all { it == 0.toByte() }) throw SecurityException("安全拦截：低阶 X25519 公钥")
+            if (shared.all { it == 0.toByte() }) throw SecurityException("Rejected low-order X25519 public key")
 
             val hkdf = HKDFBytesGenerator(SHA512Digest())
             hkdf.init(
@@ -537,24 +537,94 @@ object AegisCrypto {
         }
     }
 
-    /** Returns Triple(formattedCode "123 456", secondsRemaining, exactRemainingFraction 0f..1f). */
-    fun generateTotpSmooth(secretBase32: String): Triple<String, Int, Float> {
-        val alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    private const val BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+    private fun decodeBase32Strict(secretBase32: String): ByteArray? {
+        val cleaned = secretBase32
+            .filter { !it.isWhitespace() && it != '-' }
+            .trimEnd('=')
+            .uppercase()
+        if (cleaned.isEmpty()) return null
         var bits = 0
         var value = 0
         val keyList = ArrayList<Byte>()
-        for (ch in secretBase32.uppercase()) {
-            val pos = alpha.indexOf(ch)
-            if (pos >= 0) {
-                value = (value shl 5) or pos
-                bits += 5
-                if (bits >= 8) {
-                    keyList.add(((value ushr (bits - 8)) and 0xff).toByte())
-                    bits -= 8
-                }
+        for (ch in cleaned) {
+            val pos = BASE32_ALPHABET.indexOf(ch)
+            if (pos < 0) return null
+            value = (value shl 5) or pos
+            bits += 5
+            if (bits >= 8) {
+                keyList.add(((value ushr (bits - 8)) and 0xff).toByte())
+                bits -= 8
             }
         }
-        if (keyList.isEmpty()) return Triple("------", 30, 1f)
+        return if (keyList.isEmpty()) null else keyList.toByteArray()
+    }
+
+    /**
+     * Parses either a raw Base32 secret or an `otpauth://totp/...` URI into a normalized uppercase
+     * Base32 secret. Blank input succeeds with "".
+     */
+    fun parseTotpSecret(raw: String): Result<String> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return Result.success("")
+
+        val candidate = if (trimmed.startsWith("otpauth://", ignoreCase = true)) {
+            if (!trimmed.startsWith("otpauth://totp/", ignoreCase = true)) {
+                return Result.failure(IllegalArgumentException("仅支持 otpauth://totp/ 格式的 2FA 链接"))
+            }
+            val qIdx = trimmed.indexOf('?')
+            if (qIdx < 0 || qIdx + 1 >= trimmed.length) {
+                return Result.failure(IllegalArgumentException("otpauth:// 链接中缺少 secret 参数"))
+            }
+            val query = trimmed.substring(qIdx + 1).substringBefore('#')
+            var extracted: String? = null
+            for (pair in query.split('&')) {
+                val eq = pair.indexOf('=')
+                if (eq > 0) {
+                    val k = pair.substring(0, eq)
+                    if (k.equals("secret", ignoreCase = true)) {
+                        val v = pair.substring(eq + 1)
+                        extracted = try {
+                            java.net.URLDecoder.decode(v, "UTF-8")
+                        } catch (_: Exception) {
+                            v
+                        }
+                        break
+                    }
+                }
+            }
+            extracted ?: return Result.failure(IllegalArgumentException("otpauth:// 链接中缺少 secret 参数"))
+        } else {
+            trimmed
+        }
+
+        val decoded = decodeBase32Strict(candidate)
+            ?: return Result.failure(IllegalArgumentException("无效的 Base32 密钥（仅允许 A-Z、2-7）"))
+        decoded.fill(0)
+
+        val normalized = candidate
+            .filter { !it.isWhitespace() && it != '-' }
+            .trimEnd('=')
+            .uppercase()
+        return Result.success(normalized)
+    }
+
+    fun isValidTotpSecret(raw: String): Boolean {
+        val parsed = parseTotpSecret(raw).getOrNull() ?: return false
+        return parsed.isNotEmpty()
+    }
+
+    fun validateTotpError(raw: String): String? {
+        if (raw.isBlank()) return null
+        return parseTotpSecret(raw).exceptionOrNull()?.message
+    }
+
+    /** Returns Triple(formattedCode "123 456", secondsRemaining, exactRemainingFraction 0f..1f). */
+    fun generateTotpSmooth(secretBase32: String): Triple<String, Int, Float> {
+        val normalized = parseTotpSecret(secretBase32).getOrNull()
+        if (normalized.isNullOrEmpty()) return Triple("------", 30, 1f)
+        val keyBytes = decodeBase32Strict(normalized) ?: return Triple("------", 30, 1f)
         val ms = System.currentTimeMillis()
         val secs = ms / 1000L
         val counter = secs / 30L
@@ -563,8 +633,9 @@ object AegisCrypto {
         val frac = (remMs.toFloat() / 30_000f).coerceIn(0f, 1f)
         val msg = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).putLong(counter).array()
         val mac = Mac.getInstance("HmacSHA1")
-        mac.init(SecretKeySpec(keyList.toByteArray(), "HmacSHA1"))
+        mac.init(SecretKeySpec(keyBytes, "HmacSHA1"))
         val hash = mac.doFinal(msg)
+        keyBytes.fill(0)
         val offset = hash[hash.size - 1].toInt() and 0x0f
         val bin = ((hash[offset].toInt() and 0x7f) shl 24) or
             ((hash[offset + 1].toInt() and 0xff) shl 16) or
@@ -649,7 +720,7 @@ object AegisCrypto {
 
     /** Pattern-aware password strength evaluation penalizing common dictionary words & sequential runs. */
     fun evaluateStrength(pw: String): Triple<Int, String, Int> {
-        if (pw.isEmpty()) return Triple(0, "极弱", 0)
+        if (pw.isEmpty()) return Triple(0, "Very weak", 0)
         val lower = pw.lowercase()
         val commonPenalty = listOf("password", "123456", "qwerty", "admin", "letmein", "welcome", "aegis")
             .any { it in lower }
@@ -662,20 +733,20 @@ object AegisCrypto {
         var bits = kotlin.math.round(pw.length * kotlin.math.log2(charset.coerceAtLeast(1.0)) * uniqueRatio.coerceIn(0.4, 1.0)).toInt()
         if (commonPenalty) bits = (bits * 0.45).toInt()
         val (score, label) = when {
-            bits < 34 || pw.length < 8 -> 0 to "极弱"
-            bits < 48 -> 1 to "较弱"
-            bits < 66 -> 2 to "一般"
-            bits < 88 -> 3 to "强"
-            else -> 4 to "极强"
+            bits < 34 || pw.length < 8 -> 0 to "Very weak"
+            bits < 48 -> 1 to "Weak"
+            bits < 66 -> 2 to "Fair"
+            bits < 88 -> 3 to "Strong"
+            else -> 4 to "Very strong"
         }
         return Triple(score, label, bits)
     }
 
     fun crackTimeLabel(bits: Int): String = when {
-        bits < 34 -> "数秒内"
-        bits < 48 -> "数小时内"
-        bits < 66 -> "数月至数年"
-        bits < 88 -> "数百年"
-        else -> "数百万年以上"
+        bits < 34 -> "Seconds"
+        bits < 48 -> "Hours"
+        bits < 66 -> "Months to years"
+        bits < 88 -> "Centuries"
+        else -> "Millions of years+"
     }
 }

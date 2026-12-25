@@ -2,20 +2,22 @@ package com.aegisvault.android.ui
 
 import android.content.Context
 import android.os.Build
+import androidx.annotation.StringRes
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.ui.graphics.Color
+import com.aegisvault.android.R
 
-enum class M3Seed(val displayName: String, val swatch: Color) {
-    PURE_WHITE("纯净白", Color(0xFFFFFFFF)),
-    DYNAMIC("系统动态", Color(0xFF5E6AD2)),
-    OCEAN("晴空蓝", Color(0xFF2563EB)),
-    INDIGO("星暮紫", Color(0xFF5E6AD2)),
-    SAGE("青竹绿", Color(0xFF2E7D5B)),
-    TERRACOTTA("暖砂棕", Color(0xFFA85D38)),
+enum class M3Seed(@StringRes val displayNameRes: Int, val swatch: Color) {
+    PURE_WHITE(R.string.theme_seed_pure_white, Color(0xFFFFFFFF)),
+    DYNAMIC(R.string.theme_seed_dynamic, Color(0xFF5E6AD2)),
+    OCEAN(R.string.theme_seed_ocean, Color(0xFF2563EB)),
+    INDIGO(R.string.theme_seed_indigo, Color(0xFF5E6AD2)),
+    SAGE(R.string.theme_seed_sage, Color(0xFF2E7D5B)),
+    TERRACOTTA(R.string.theme_seed_terracotta, Color(0xFFA85D38)),
 }
 
 data class M3Tokens(
@@ -250,8 +252,8 @@ fun m3Tokens(seed: M3Seed, dark: Boolean, context: Context? = null): M3Tokens {
 }
 
 fun brandBadge(title: String, url: String, category: String): Pair<Color, String> {
-    if (category == "card") return Color(0xFFC8102E) to "卡"
-    if (category == "note") return Color(0xFF0D9488) to "记"
+    if (category == "card") return Color(0xFFC8102E) to "C"
+    if (category == "note") return Color(0xFF0D9488) to "N"
     val h = "$title $url".lowercase()
     return when {
         "github" in h -> Color(0xFF24292F) to "G"
@@ -262,8 +264,8 @@ fun brandBadge(title: String, url: String, category: String): Pair<Color, String
         "notion" in h -> Color(0xFF191919) to "N"
         "discord" in h -> Color(0xFF5865F2) to "D"
         "openai" in h || "chatgpt" in h -> Color(0xFF10A37F) to "O"
-        "wechat" in h || "微信" in h -> Color(0xFF07C160) to "微"
-        "alipay" in h || "支付宝" in h -> Color(0xFF1677FF) to "支"
+        "wechat" in h || "微信" in h -> Color(0xFF07C160) to "W"
+        "alipay" in h || "支付宝" in h -> Color(0xFF1677FF) to "A"
         "bilibili" in h || "b站" in h -> Color(0xFFFB7299) to "B"
         else -> {
             val palette = listOf(

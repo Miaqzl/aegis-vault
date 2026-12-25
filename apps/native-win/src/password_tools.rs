@@ -141,25 +141,118 @@ pub fn evaluate_strength(pw: &str, lang: Lang) -> (u8, u32, &'static str) {
     (score, bits, crack)
 }
 
-/// RFC 6238 TOTP returning `(6-digit code, whole seconds left, smooth 0.0..=1.0 remaining fraction)`.
-pub fn generate_totp_smooth(secret_base32: &str) -> (String, u64, f32) {
+/// Decodes an RFC 4648 Base32 secret strictly (ignoring whitespace, hyphens, and trailing `=`).
+/// Returns `Ok(key_bytes)` if valid and non-empty, or `Err` on any invalid Base32 character.
+fn decode_base32_strict(secret_base32: &str) -> Result<Vec<u8>, &'static str> {
     const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let cleaned: String = secret_base32
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    let trimmed = cleaned.trim_end_matches('=');
+    if trimmed.is_empty() {
+        return Err("empty_secret");
+    }
+
     let mut bits: u32 = 0;
     let mut value: u32 = 0;
     let mut key: Vec<u8> = Vec::new();
-    for ch in secret_base32.to_uppercase().bytes() {
-        if let Some(pos) = ALPHA.iter().position(|&b| b == ch) {
-            value = (value << 5) | (pos as u32);
-            bits += 5;
-            if bits >= 8 {
-                key.push(((value >> (bits - 8)) & 0xff) as u8);
-                bits -= 8;
-            }
+    for ch in trimmed.to_ascii_uppercase().bytes() {
+        let Some(pos) = ALPHA.iter().position(|&b| b == ch) else {
+            key.zeroize();
+            return Err("invalid_base32");
+        };
+        value = (value << 5) | (pos as u32);
+        bits += 5;
+        if bits >= 8 {
+            key.push(((value >> (bits - 8)) & 0xff) as u8);
+            bits -= 8;
         }
     }
     if key.is_empty() {
-        return ("------".into(), 30, 1.0);
+        return Err("invalid_base32");
     }
+    Ok(key)
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parses either a raw Base32 secret or an `otpauth://totp/...` URI into a normalized uppercase
+/// Base32 secret. Empty input returns `Ok(String::new())`.
+pub fn parse_totp_input(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+
+    let candidate = if trimmed.to_ascii_lowercase().starts_with("otpauth://") {
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.starts_with("otpauth://totp/") {
+            return Err("invalid_uri");
+        }
+        let Some((_, query)) = trimmed.split_once('?') else {
+            return Err("missing_secret");
+        };
+        let query = query.split('#').next().unwrap_or(query);
+        let mut found: Option<String> = None;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k.eq_ignore_ascii_case("secret") {
+                    found = Some(percent_decode(v));
+                    break;
+                }
+            }
+        }
+        let Some(sec) = found else {
+            return Err("missing_secret");
+        };
+        sec
+    } else {
+        trimmed.to_string()
+    };
+
+    let mut key = decode_base32_strict(&candidate)?;
+    key.zeroize();
+
+    let normalized: String = candidate
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect::<String>()
+        .trim_end_matches('=')
+        .to_ascii_uppercase();
+    Ok(normalized)
+}
+
+/// RFC 6238 TOTP returning `Some((6-digit code, whole seconds left, smooth 0.0..=1.0 remaining fraction))`,
+/// or `None` if the secret is not valid Base32 / `otpauth://totp/...`.
+pub fn try_generate_totp_smooth(secret_input: &str) -> Option<(String, u64, f32)> {
+    let normalized = parse_totp_input(secret_input).ok()?;
+    if normalized.is_empty() {
+        return None;
+    }
+    let mut key = decode_base32_strict(&normalized).ok()?;
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -180,10 +273,48 @@ pub fn generate_totp_smooth(secret_base32: &str) -> (String, u64, f32) {
         | (digest[off + 3] as u32);
     let code = format!("{:06}", bin % 1_000_000);
     key.zeroize();
-    (code, rem_secs, frac)
+    Some((code, rem_secs, frac))
 }
 
-pub fn copy_with_auto_clear(secret: &str, delay_secs: u64) -> Result<u32, String> {
+/// RFC 6238 TOTP returning `(6-digit code, whole seconds left, smooth 0.0..=1.0 remaining fraction)`.
+#[allow(dead_code)]
+pub fn generate_totp_smooth(secret_base32: &str) -> (String, u64, f32) {
+    try_generate_totp_smooth(secret_base32).unwrap_or_else(|| ("------".into(), 30, 1.0))
+}
+
+/// Formats a Unix epoch timestamp in milliseconds as `YYYY-MM-DD HH:MM UTC`.
+pub fn format_timestamp_ms(ts_ms: i64) -> String {
+    if ts_ms <= 0 {
+        return "—".into();
+    }
+    let secs = ts_ms / 1000;
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+
+    // Howard Hinnant's civil_from_days algorithm (UTC proleptic Gregorian calendar)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02} UTC",
+        year, m, d, hour, minute
+    )
+}
+
+pub fn copy_with_auto_clear(
+    secret: &str,
+    delay_secs: u64,
+) -> Result<u32, crate::win_security::SecurityError> {
     platform::copy_secret_protected(secret)?;
     let seq = platform::clipboard_sequence_number();
     std::thread::spawn(move || {
@@ -193,4 +324,46 @@ pub fn copy_with_auto_clear(secret: &str, delay_secs: u64) -> Result<u32, String
         }
     });
     Ok(seq)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_raw_base32_and_otpauth_uri() {
+        assert_eq!(parse_totp_input("").unwrap(), "");
+        assert_eq!(
+            parse_totp_input("jbsw y3dp-ehpk3pxp==").unwrap(),
+            "JBSWY3DPEHPK3PXP"
+        );
+        let uri = "otpauth://totp/GitHub:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=GitHub&digits=6";
+        assert_eq!(parse_totp_input(uri).unwrap(), "JBSWY3DPEHPK3PXP");
+        let uri_encoded = "otpauth://totp/Test?secret=jbsw%20y3dp%3D%3D&period=30";
+        assert_eq!(parse_totp_input(uri_encoded).unwrap(), "JBSWY3DP");
+    }
+
+    #[test]
+    fn rejects_invalid_base32_and_non_totp_uri() {
+        assert!(parse_totp_input("INVALID!1890").is_err());
+        assert!(parse_totp_input("A").is_err());
+        assert!(parse_totp_input("otpauth://hotp/Test?secret=JBSWY3DPEHPK3PXP").is_err());
+        assert!(parse_totp_input("otpauth://totp/Test?issuer=GitHub").is_err());
+        assert!(try_generate_totp_smooth("INVALID!1890").is_none());
+        let (code, rem, frac) = try_generate_totp_smooth("JBSWY3DPEHPK3PXP").unwrap();
+        assert_eq!(code.len(), 6);
+        assert!(code.chars().all(|c| c.is_ascii_digit()));
+        assert!((1..=30).contains(&rem));
+        assert!((0.0..=1.0).contains(&frac));
+    }
+
+    #[test]
+    fn formats_timestamps_in_utc() {
+        assert_eq!(format_timestamp_ms(0), "—");
+        // 2026-01-15 14:30:00 UTC = 1768487400000 ms
+        assert_eq!(
+            format_timestamp_ms(1_768_487_400_000),
+            "2026-01-15 14:30 UTC"
+        );
+    }
 }

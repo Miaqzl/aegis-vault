@@ -18,6 +18,8 @@ pre-commit:
       run: |
         if command -v ktlint >/dev/null 2>&1; then
           ktlint {staged_files}
+        elif [ -x apps/android-native/gradlew ] && [ -n "${ANDROID_HOME:-}${ANDROID_SDK_ROOT:-}" ]; then
+          (cd apps/android-native && ./gradlew :app:testDebugUnitTest --no-daemon)
         elif command -v gradle >/dev/null 2>&1 && [ -n "${ANDROID_HOME:-}${ANDROID_SDK_ROOT:-}" ]; then
           gradle -p apps/android-native :app:testDebugUnitTest --no-daemon
         else

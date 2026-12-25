@@ -26,7 +26,7 @@ npm install
   - `cargo fmt --manifest-path apps/native-win/Cargo.toml --check`
   - `cargo clippy --manifest-path apps/native-win/Cargo.toml -- -D warnings`
 - **Kotlin** (`apps/android-native/**/*.{kt,kts}`):
-  - `ktlint {staged_files}` when `ktlint` is installed, or `gradle -p apps/android-native :app:testDebugUnitTest --no-daemon` when `gradle` and an Android SDK (`ANDROID_HOME`/`ANDROID_SDK_ROOT`) are available locally.
+  - `ktlint {staged_files}` when `ktlint` is installed, or `./gradlew :app:testDebugUnitTest --no-daemon` inside `apps/android-native` when an Android SDK (`ANDROID_HOME`/`ANDROID_SDK_ROOT`) is available locally.
 
 ## Verification Commands (Matching `package.json`, `lefthook.yml`, and `.github/workflows/ci.yml`)
 
@@ -79,14 +79,16 @@ cargo test --manifest-path apps/native-win/Cargo.toml --locked
 
 ### 3. Android Kotlin (`apps/android-native`)
 
-Requires **JDK 17+** and **Gradle 8.9** (`apps/android-native` does not include a `gradlew` wrapper script). If `ktlint` is installed locally, run it on modified Kotlin files before committing:
+Requires **JDK 17+** (uses the committed Gradle **8.9** Wrapper in `apps/android-native`). If `ktlint` is installed locally, run it on modified Kotlin files before committing:
 
 ```bash
 ktlint apps/android-native/app/src/**/*.kt
 ```
 
-Run Android unit tests with Gradle:
+Run Android unit tests and debug build with the Gradle Wrapper:
 
 ```bash
-gradle -p apps/android-native :app:testDebugUnitTest --no-daemon
+cd apps/android-native
+./gradlew :app:testDebugUnitTest --no-daemon
+./gradlew :app:assembleDebug --no-daemon
 ```

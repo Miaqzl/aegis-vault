@@ -15,7 +15,9 @@
     "lint": "biome lint --error-on-warnings packages/crypto-core apps/cf-sync",
     "format": "biome format --write packages/crypto-core apps/cf-sync",
     "format:check": "biome format packages/crypto-core apps/cf-sync",
-    "typecheck": "tsc --noEmit -p packages/crypto-core/tsconfig.json && tsc --noEmit -p apps/cf-sync/tsconfig.json",
+    "typecheck:crypto": "npm run typecheck -w @aegis/crypto-core",
+    "typecheck:cf": "npm run typecheck -w @aegis/cf-sync",
+    "typecheck": "npm run typecheck:crypto && npm run typecheck:cf",
     "check": "biome check --error-on-warnings packages/crypto-core apps/cf-sync && npm run typecheck",
     "dev:cf": "npm run dev -w @aegis/cf-sync",
     "deploy:cf": "npm run deploy -w @aegis/cf-sync"

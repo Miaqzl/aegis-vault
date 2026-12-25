@@ -4,12 +4,12 @@ import com.aegisvault.android.crypto.AegisCrypto
 import com.aegisvault.android.crypto.DerivedKeyRing
 import com.aegisvault.android.crypto.EncryptedEnvelope
 import com.aegisvault.android.crypto.WrappedVaultKey
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
-import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
@@ -57,10 +57,46 @@ data class SecurityEventsResponse(
     val loginLocked: Boolean = false,
 )
 
-class UnauthorizedException(message: String) : IllegalStateException(message)
-class SessionRevokedException(message: String) : IllegalStateException(message)
-class AccountLoginLockedException(message: String, val lockedAt: Long? = null) : IllegalStateException(message)
-class SyncConflictException(val serverRevision: Long, message: String) : IllegalStateException(message)
+data class RekeyResult(
+    val newRing: DerivedKeyRing,
+    val newSaltB64: String,
+    val newWrappedVaultKey: WrappedVaultKey,
+    val freshToken: String?,
+    val sessionVersion: Int,
+    val synced: Boolean,
+)
+
+enum class SyncErrorCode {
+    UNAUTHORIZED,
+    SESSION_REVOKED,
+    ACCOUNT_LOGIN_LOCKED,
+    ACCOUNT_ALREADY_EXISTS,
+    ACCOUNT_NOT_FOUND,
+    INVALID_CREDENTIALS,
+    SYNC_CONFLICT,
+    SYNC_REJECTED,
+    HTTP_ERROR,
+}
+
+open class SyncClientException(
+    val code: SyncErrorCode,
+    val httpStatus: Int? = null,
+    val serverDetail: String? = null,
+    message: String = serverDetail ?: code.name,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
+
+class UnauthorizedException(detail: String? = null) :
+    SyncClientException(SyncErrorCode.UNAUTHORIZED, httpStatus = 401, serverDetail = detail)
+
+class SessionRevokedException(detail: String? = null) :
+    SyncClientException(SyncErrorCode.SESSION_REVOKED, httpStatus = 401, serverDetail = detail)
+
+class AccountLoginLockedException(detail: String? = null, val lockedAt: Long? = null) :
+    SyncClientException(SyncErrorCode.ACCOUNT_LOGIN_LOCKED, httpStatus = 423, serverDetail = detail)
+
+class SyncConflictException(val serverRevision: Long, detail: String? = null) :
+    SyncClientException(SyncErrorCode.SYNC_CONFLICT, serverDetail = detail)
 
 /**
  * Hardened OkHttp client for AegisVault Pro v2:
@@ -74,10 +110,10 @@ class CloudflareSyncClient(private val baseUrl: String) {
         .build()
 
     private fun postJson(path: String, body: JSONObject, token: String? = null): JSONObject {
-        val fullUrl = "${baseUrl.trimEnd('/')}$path"
+        val requestUrl = "${baseUrl.trimEnd('/')}$path".toHttpUrl()
         val rawBody = body.toString()
         val reqBuilder = Request.Builder()
-            .url(fullUrl)
+            .url(requestUrl)
             .post(rawBody.toRequestBody(jsonType))
             .header("User-Agent", "AegisVault-Android/2.5 (PureKotlin-V2)")
 
@@ -87,7 +123,7 @@ class CloudflareSyncClient(private val baseUrl: String) {
             val bodyHash = AegisCrypto.b64Encode(
                 MessageDigest.getInstance("SHA-256").digest(rawBody.toByteArray(Charsets.UTF_8))
             )
-            val urlPath = URL(fullUrl).path
+            val urlPath = requestUrl.encodedPath
             val sig = AegisCrypto.hmacSha256B64(
                 "aegis-req-key:$token",
                 "POST|$urlPath|$ts|$nonce|$bodyHash"
@@ -103,17 +139,18 @@ class CloudflareSyncClient(private val baseUrl: String) {
             val text = resp.body?.string() ?: "{}"
             val json = try { JSONObject(text) } catch (_: Exception) { JSONObject() }
             if (resp.code == 401) {
-                val baseMsg = json.optString("error", "HTTP 401 Unauthorized")
-                if (json.optBoolean("revoked", false)) throw SessionRevokedException(baseMsg)
-                throw UnauthorizedException(baseMsg)
+                val detail = json.optString("error", "").ifBlank { null }
+                if (json.optBoolean("revoked", false)) throw SessionRevokedException(detail)
+                throw UnauthorizedException(detail)
             }
             if (resp.code == 423 && json.optBoolean("locked", false)) {
-                val baseMsg = json.optString("error", "账号已因安全熔断锁定新设备登录")
+                val detail = json.optString("error", "").ifBlank { null }
                 val lockedAt = if (json.has("lockedAt") && !json.isNull("lockedAt")) json.optLong("lockedAt") else null
-                throw AccountLoginLockedException(baseMsg, lockedAt)
+                throw AccountLoginLockedException(detail, lockedAt)
             }
             if (!resp.isSuccessful) {
-                throw IllegalStateException(json.optString("error", "HTTP ${resp.code}"))
+                val detail = json.optString("error", "").ifBlank { null }
+                throw SyncClientException(SyncErrorCode.HTTP_ERROR, httpStatus = resp.code, serverDetail = detail)
             }
             return json
         }
@@ -149,9 +186,9 @@ class CloudflareSyncClient(private val baseUrl: String) {
                         .put("authPubKey", authPubKey)
                         .put("wrappedVaultKey", wrappedVk.toJson())
                 )
-            } catch (e: Exception) {
-                if (e.message?.contains("already", ignoreCase = true) == true || e.message?.contains("409") == true) {
-                    throw IllegalStateException("该邮箱已在云端注册，请切换到「登录已有账号」")
+            } catch (e: SyncClientException) {
+                if (e.httpStatus == 409 || e.serverDetail?.contains("already", ignoreCase = true) == true) {
+                    throw SyncClientException(SyncErrorCode.ACCOUNT_ALREADY_EXISTS, httpStatus = 409, cause = e)
                 }
                 throw e
             }
@@ -168,13 +205,10 @@ class CloudflareSyncClient(private val baseUrl: String) {
         val ch = try {
             postJson("/api/auth/challenge", JSONObject().put("email", cleanEmail))
         } catch (e: AccountLoginLockedException) {
-            throw AccountLoginLockedException(
-                "该账号已因远程熔断或胁迫触发被锁定登录，请先在受信任设备上修改主密码或手动解除锁定",
-                e.lockedAt
-            )
-        } catch (e: Exception) {
-            if (e.message?.contains("not found", ignoreCase = true) == true || e.message?.contains("404") == true) {
-                throw IllegalStateException("云端未找到该账号：请先在电脑端同步，或在此切换到「注册新账号」")
+            throw e
+        } catch (e: SyncClientException) {
+            if (e.httpStatus == 404 || e.serverDetail?.contains("not found", ignoreCase = true) == true) {
+                throw SyncClientException(SyncErrorCode.ACCOUNT_NOT_FOUND, httpStatus = 404, cause = e)
             }
             throw e
         }
@@ -186,7 +220,7 @@ class CloudflareSyncClient(private val baseUrl: String) {
             AegisCrypto.unwrapVaultKey(wrappedVk, master.kek, cleanEmail)
         } catch (e: Exception) {
             master.wipe()
-            throw IllegalStateException("主密码或 Secret Key 验证失败", e)
+            throw SyncClientException(SyncErrorCode.INVALID_CREDENTIALS, cause = e)
         }
         val ring = AegisCrypto.createVaultKeyRing(master, vk)
         master.wipe()
@@ -242,13 +276,13 @@ class CloudflareSyncClient(private val baseUrl: String) {
         val conflicts = res.optJSONArray("conflicts")
         if (conflicts != null && conflicts.length() > 0) {
             val serverRev = conflicts.getJSONObject(0).optLong("serverRevision", baseRevision + 1)
-            throw SyncConflictException(serverRev, "检测到另一台设备刚刚更新了该条目，已自动同步最新版本")
+            throw SyncConflictException(serverRev)
         }
         val accepted = res.optJSONArray("accepted")
         if (accepted != null && accepted.length() > 0) {
             return accepted.getJSONObject(0).optLong("revision", baseRevision + 1)
         }
-        throw IllegalStateException("云端同步未接受该条记录，请重试")
+        throw SyncClientException(SyncErrorCode.SYNC_REJECTED)
     }
 
     fun fetchPendingApprovals(token: String, ring: DerivedKeyRing): List<PendingApprovalItem> {
@@ -270,8 +304,8 @@ class CloudflareSyncClient(private val baseUrl: String) {
                             PendingApprovalItem(
                                 requestId = r.getString("requestId"),
                                 deviceName = r.optString("deviceName", "Windows PC"),
-                                actionTitle = "Windows 电脑请求一键免密登录 (v2)",
-                                actionDetail = "验证扫脸或锁屏密码后，通过 X25519 v2 端到端通道安全传回 32B VaultKey",
+                                actionTitle = "",
+                                actionDetail = "",
                                 challengeNonce = challengeNonce,
                                 actionDigest = AegisCrypto.computeRemoteLoginActionDigest(winPubB64, hmacSig),
                                 expiresAt = r.getLong("expiresAt"),
@@ -288,7 +322,7 @@ class CloudflareSyncClient(private val baseUrl: String) {
                     PendingApprovalItem(
                         requestId = r.getString("requestId"),
                         deviceName = r.optString("deviceName", "Windows PC"),
-                        actionTitle = decrypted.optString("title", "电脑端高敏操作请求"),
+                        actionTitle = decrypted.optString("title", ""),
                         actionDetail = decrypted.optString("detail", ""),
                         challengeNonce = challengeNonce,
                         actionDigest = AegisCrypto.computeEnvelopeActionDigest(env),
@@ -339,6 +373,108 @@ class CloudflareSyncClient(private val baseUrl: String) {
         postJson("/api/security/unlock-login", JSONObject().put("deviceName", deviceName), token)
     }
 
+    /**
+     * Rotates the master password in-place without re-encrypting vault items:
+     * 1. Generates a fresh 32-byte salt and derives new KEK + Ed25519 auth keypair.
+     * 2. Re-wraps the existing 32-byte `vaultKey` DEK under the new KEK.
+     * 3. Signs a fresh `/api/auth/challenge` with the CURRENT Ed25519 private seed.
+     * 4. Calls `/api/auth/rekey` with the Bearer token + HMAC headers, receiving a fresh session token
+     *    and bumped `sessionVersion` (also clears any server-side login lock).
+     */
+    fun rekeyMasterPassword(
+        email: String,
+        currentRing: DerivedKeyRing,
+        currentToken: String,
+        newMasterPassword: String,
+        secretKey: String,
+        deviceName: String = "Android",
+    ): RekeyResult {
+        require(newMasterPassword.length >= 8) { "新主密码至少需要 8 位字符" }
+        require(secretKey.isNotBlank()) { "缺少 Secret Key，无法重新派生主密钥" }
+        val cleanEmail = email.trim().lowercase()
+
+        val ch = postJson("/api/auth/challenge", JSONObject().put("email", cleanEmail))
+        val challenge = ch.getString("challenge")
+        val currentSignature = AegisCrypto.signAuthChallenge(currentRing.authEd25519Seed, cleanEmail, challenge)
+
+        val newSalt = AegisCrypto.randomBytes(32)
+        val newSaltB64 = AegisCrypto.b64Encode(newSalt)
+        val newMaster = try {
+            AegisCrypto.deriveMasterKeys(newMasterPassword, secretKey, newSalt)
+        } finally {
+            newSalt.fill(0)
+        }
+        val newWrappedVk: WrappedVaultKey
+        val newAuthPubKey: String
+        val newRing: DerivedKeyRing
+        try {
+            newWrappedVk = AegisCrypto.wrapVaultKey(currentRing.vaultKey, newMaster.kek, cleanEmail)
+            newAuthPubKey = AegisCrypto.b64Encode(newMaster.authPubKey)
+            newRing = AegisCrypto.createVaultKeyRing(newMaster, currentRing.vaultKey)
+        } finally {
+            newMaster.wipe()
+        }
+
+        try {
+            val res = postJson(
+                "/api/auth/rekey",
+                JSONObject()
+                    .put("currentSignature", currentSignature)
+                    .put("newSaltB64", newSaltB64)
+                    .put("newAuthPubKey", newAuthPubKey)
+                    .put("newWrappedVaultKey", newWrappedVk.toJson())
+                    .put("deviceName", deviceName),
+                currentToken,
+            )
+            val freshToken = res.getString("token")
+            val nextSessionVersion = res.optInt("sessionVersion", 1)
+            return RekeyResult(
+                newRing = newRing,
+                newSaltB64 = newSaltB64,
+                newWrappedVaultKey = newWrappedVk,
+                freshToken = freshToken,
+                sessionVersion = nextSessionVersion,
+                synced = true,
+            )
+        } catch (e: Exception) {
+            newRing.wipe()
+            throw e
+        }
+    }
+
+    /** Offline/local-only master password rotation when no sync server is configured. */
+    fun rekeyLocalOnly(
+        email: String,
+        currentRing: DerivedKeyRing,
+        newMasterPassword: String,
+        secretKey: String,
+    ): RekeyResult {
+        require(newMasterPassword.length >= 8) { "新主密码至少需要 8 位字符" }
+        require(secretKey.isNotBlank()) { "缺少 Secret Key，无法重新派生主密钥" }
+        val cleanEmail = email.trim().lowercase()
+        val newSalt = AegisCrypto.randomBytes(32)
+        val newSaltB64 = AegisCrypto.b64Encode(newSalt)
+        val newMaster = try {
+            AegisCrypto.deriveMasterKeys(newMasterPassword, secretKey, newSalt)
+        } finally {
+            newSalt.fill(0)
+        }
+        try {
+            val newWrappedVk = AegisCrypto.wrapVaultKey(currentRing.vaultKey, newMaster.kek, cleanEmail)
+            val newRing = AegisCrypto.createVaultKeyRing(newMaster, currentRing.vaultKey)
+            return RekeyResult(
+                newRing = newRing,
+                newSaltB64 = newSaltB64,
+                newWrappedVaultKey = newWrappedVk,
+                freshToken = null,
+                sessionVersion = 0,
+                synced = false,
+            )
+        } finally {
+            newMaster.wipe()
+        }
+    }
+
     fun fetchSecurityEvents(token: String): SecurityEventsResponse {
         val res = postJson("/api/security/events", JSONObject(), token)
         val sv = res.optInt("sessionVersion", 1)
@@ -351,7 +487,7 @@ class CloudflareSyncClient(private val baseUrl: String) {
                 SecurityEventItem(
                     id = e.optString("id", "$i"),
                     eventType = e.optString("eventType", "login_ok"),
-                    deviceName = e.optString("deviceName", "未知设备"),
+                    deviceName = e.optString("deviceName", ""),
                     ipCountry = e.optString("ipCountry", "Unknown"),
                     ipCity = e.optString("ipCity", ""),
                     detail = e.optString("detail", ""),

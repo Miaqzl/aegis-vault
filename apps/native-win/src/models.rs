@@ -114,6 +114,7 @@ pub struct AccountSummary {
     pub strength_score: u8,
     pub has_totp: bool,
     pub has_notes: bool,
+    pub has_custom_fields: bool,
     pub history_count: usize,
 }
 
@@ -197,7 +198,6 @@ pub struct ColdBackupBundle {
 
 #[derive(Debug, Clone)]
 pub struct BreachHit {
-    #[allow(dead_code)]
     pub service_id: String,
     pub service_title: String,
     #[allow(dead_code)]

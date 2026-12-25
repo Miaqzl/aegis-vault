@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -32,6 +33,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.aegisvault.android.R
 import com.aegisvault.android.crypto.AegisCrypto
 import kotlinx.coroutines.delay
 
@@ -79,6 +81,20 @@ fun TotpCountdownRing(
     m3: M3Tokens,
     modifier: Modifier = Modifier,
 ) {
+    val validSecret = remember(secretBase32) { AegisCrypto.isValidTotpSecret(secretBase32) }
+    if (!validSecret) {
+        Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("动态 2FA 验证码", fontSize = 11.sp, color = m3.textMuted)
+            Text(
+                text = "无效的 TOTP Base32 密钥，请编辑修正",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                color = m3.error,
+            )
+        }
+        return
+    }
+
     var totpState by remember(secretBase32) { mutableStateOf(AegisCrypto.generateTotpSmooth(secretBase32)) }
     LaunchedEffect(secretBase32) {
         while (true) {
@@ -135,7 +151,7 @@ fun TotpCountdownRing(
             )
         }
         Column {
-            Text("动态 2FA 验证码", fontSize = 11.sp, color = m3.textMuted)
+            Text(stringResource(R.string.totp_code_label), fontSize = 11.sp, color = m3.textMuted)
             Text(
                 text = code,
                 fontSize = 21.sp,
@@ -200,7 +216,7 @@ fun ClipboardProgressBanner(
                 Icon(Icons.Rounded.CheckCircle, null, tint = m3.success, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    "已安全复制 · ${secondsRemaining}s 后校验清空",
+                    stringResource(R.string.clipboard_banner_countdown, secondsRemaining),
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
                     color = m3.success,
@@ -211,7 +227,7 @@ fun ClipboardProgressBanner(
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                     modifier = Modifier.height(26.dp),
                 ) {
-                    Text("立即清空", fontSize = 11.5.sp, color = m3.success)
+                    Text(stringResource(R.string.clipboard_clear_now), fontSize = 11.5.sp, color = m3.success)
                 }
             }
             Spacer(Modifier.height(4.dp))
@@ -247,14 +263,14 @@ fun LargeTypePasswordDialog(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        "大字模式 (Large Type)",
+                        stringResource(R.string.large_type_title),
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,
                         color = m3.text,
                         modifier = Modifier.weight(1f),
                     )
                     IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Rounded.Close, "关闭", tint = m3.textMuted)
+                        Icon(Icons.Rounded.Close, stringResource(R.string.action_close), tint = m3.textMuted)
                     }
                 }
                 Spacer(Modifier.height(12.dp))

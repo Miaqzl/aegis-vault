@@ -1,5 +1,5 @@
 use crate::i18n::{t, Lang};
-use iced::widget::{button, container, text_input};
+use iced::widget::{button, container, text_editor, text_input};
 use iced::{Background, Border, Color, Shadow, Theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -707,6 +707,32 @@ pub fn input_style(
             border: Border {
                 color: border_color,
                 width: if error_flash || matches!(status, text_input::Status::Focused) {
+                    1.5
+                } else {
+                    1.0
+                },
+                radius: 10.0.into(),
+            },
+            icon: p.text_muted,
+            placeholder: p.text_muted,
+            value: p.text,
+            selection: p.primary_container,
+        }
+    }
+}
+
+pub fn text_editor_style(p: Palette) -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style {
+    move |_, status| {
+        let border_color = match status {
+            text_editor::Status::Focused => p.primary,
+            text_editor::Status::Hovered => p.border_strong,
+            _ => p.border_subtle,
+        };
+        text_editor::Style {
+            background: Background::Color(p.surface_input),
+            border: Border {
+                color: border_color,
+                width: if matches!(status, text_editor::Status::Focused) {
                     1.5
                 } else {
                     1.0
