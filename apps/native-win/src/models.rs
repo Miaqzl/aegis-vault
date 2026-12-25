@@ -175,25 +175,15 @@ pub struct VaultMeta {
     pub canary_envelope: EncryptedEnvelope,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LockoutState {
     #[serde(default)]
     pub failed_attempts: u32,
     #[serde(default)]
     pub cooldown_until_ms: i64,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub self_destruct_enabled: bool,
-}
-
-impl Default for LockoutState {
-    fn default() -> Self {
-        Self {
-            failed_attempts: 0,
-            cooldown_until_ms: 0,
-            self_destruct_enabled: true,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
