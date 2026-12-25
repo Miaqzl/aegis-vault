@@ -10,8 +10,8 @@ pub mod vault_view;
 use crate::crypto::AuthOnlyBundle;
 use crate::i18n::{t, Lang};
 use crate::models::{
-    ApprovalRequestHandle, BreachHit, CustomField, LockoutState, PasswordHistoryEntry,
-    StoredEncryptedRecord, VaultMeta, VaultServiceSummary, DEFAULT_SYNC_URL,
+    AccountSummary, ApprovalRequestHandle, BreachHit, CustomField, LockoutState,
+    PasswordHistoryEntry, StoredEncryptedRecord, VaultMeta, VaultServiceSummary, DEFAULT_SYNC_URL,
 };
 use crate::password_tools;
 use crate::ui::components::{icon_svg, Icon};
@@ -253,6 +253,8 @@ pub struct AegisApp {
     pub main_hwnd: isize,
     pub quick_window_id: Option<window::Id>,
     pub quick_input_id: text_input::Id,
+    pub main_search_input_id: text_input::Id,
+    pub quick_unlock_input_id: text_input::Id,
 
     // Theme, i18n & Spring physics
     pub lang: Lang,
@@ -576,6 +578,8 @@ impl AegisApp {
             main_hwnd: 0,
             quick_window_id: None,
             quick_input_id: text_input::Id::unique(),
+            main_search_input_id: text_input::Id::unique(),
+            quick_unlock_input_id: text_input::Id::unique(),
             lang,
             seed,
             dark_mode,
@@ -734,20 +738,36 @@ impl AegisApp {
             .collect()
     }
 
-    pub fn quick_access_matches(&self) -> Vec<&VaultServiceSummary> {
+    pub fn quick_access_matches(&self) -> Vec<(&VaultServiceSummary, &AccountSummary)> {
         let q = self.quick_query.trim().to_lowercase();
-        self.summaries
-            .iter()
-            .filter(|s| {
-                s.trashed_at.is_none()
-                    && (q.is_empty()
-                        || s.title.to_lowercase().contains(&q)
-                        || s.url.to_lowercase().contains(&q)
-                        || s.accounts
-                            .iter()
-                            .any(|a| a.username.to_lowercase().contains(&q)))
-            })
-            .collect()
+        let mut matches = Vec::new();
+        for s in &self.summaries {
+            if s.trashed_at.is_some() {
+                continue;
+            }
+            let svc_match = q.is_empty()
+                || s.title.to_lowercase().contains(&q)
+                || s.url.to_lowercase().contains(&q);
+            for a in &s.accounts {
+                if svc_match
+                    || a.username.to_lowercase().contains(&q)
+                    || a.label.to_lowercase().contains(&q)
+                {
+                    matches.push((s, a));
+                }
+            }
+        }
+        matches
+    }
+
+    pub fn selected_account_ids(&self) -> Option<(String, String, bool)> {
+        let sid = self.selected_service_id.as_deref()?;
+        let svc = self.summaries.iter().find(|s| s.id == sid)?;
+        let acc = svc
+            .accounts
+            .get(self.selected_account_idx)
+            .or_else(|| svc.accounts.first())?;
+        Some((svc.id.clone(), acc.id.clone(), acc.has_totp))
     }
 
     fn needs_anim_tick(&self) -> bool {
@@ -904,4 +924,333 @@ pub fn view_storage_error_banner<'a>(
         .style(badge_box_style(p.danger_bg, 10.0))
         .into(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{AccountSecret, VaultServiceSecret};
+
+    fn key_press(key: keyboard::Key, modifiers: keyboard::Modifiers) -> Message {
+        let modified_key = key.clone();
+        Message::KeyEvent(keyboard::Event::KeyPressed {
+            key,
+            modified_key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+        })
+    }
+
+    fn make_multi_account_unlocked_app() -> (AegisApp, String) {
+        let (mut app, _) = AegisApp::boot(false, false, false);
+        let salt = password_tools::generate_salt_b64();
+        let sk = password_tools::generate_secret_key();
+        let (mut sess, wrapped) =
+            VaultSession::create_new("tester@aegis.local", "CorrectHorse#2026!", &sk, &salt)
+                .expect("create session");
+        let canary = sess.create_canary().expect("canary");
+        let meta = VaultMeta {
+            email: "tester@aegis.local".into(),
+            salt_b64: salt,
+            server_url: "https://sync.example.com".into(),
+            local_only: true,
+            allow_insecure_local: false,
+            wrapped_vault_key: wrapped,
+            auto_sync: false,
+            require_phone_approval: false,
+            meta_policy_mac: String::new(),
+            duress_hash: String::new(),
+            last_pull_since: 0,
+            canary_envelope: canary,
+        };
+
+        let svc1_id = "svc-github".to_string();
+        let svc1 = VaultServiceSecret {
+            id: svc1_id.clone(),
+            category: "login".into(),
+            title: "GitHub".into(),
+            url: "https://github.com".into(),
+            favorite: false,
+            is_honeypot: false,
+            trashed_at: None,
+            accounts: vec![
+                AccountSecret {
+                    id: "acc-work".into(),
+                    label: "Work".into(),
+                    username: "alice@corp.example".into(),
+                    password: "WorkPassword#2026".into(),
+                    totp_secret: String::new(),
+                    notes: String::new(),
+                    custom_fields: Vec::new(),
+                    password_history: Vec::new(),
+                    updated_at: 1000,
+                },
+                AccountSecret {
+                    id: "acc-personal".into(),
+                    label: "Personal".into(),
+                    username: "alice_dev".into(),
+                    password: "PersonalPassword#2026".into(),
+                    totp_secret: "JBSWY3DPEHPK3PXP".into(),
+                    notes: String::new(),
+                    custom_fields: Vec::new(),
+                    password_history: Vec::new(),
+                    updated_at: 1001,
+                },
+            ],
+            updated_at: 1001,
+        };
+
+        let svc2 = VaultServiceSecret {
+            id: "svc-aws".into(),
+            category: "login".into(),
+            title: "AWS".into(),
+            url: "https://console.aws.amazon.com".into(),
+            favorite: false,
+            is_honeypot: false,
+            trashed_at: None,
+            accounts: vec![AccountSecret {
+                id: "acc-aws".into(),
+                label: "Root".into(),
+                username: "root@aws.local".into(),
+                password: "AwsPassword#2026".into(),
+                totp_secret: "JBSWY3DPEHPK3PXP".into(),
+                notes: String::new(),
+                custom_fields: Vec::new(),
+                password_history: Vec::new(),
+                updated_at: 1002,
+            }],
+            updated_at: 1002,
+        };
+
+        let svc3_trashed = VaultServiceSecret {
+            id: "svc-trashed".into(),
+            category: "login".into(),
+            title: "Old Bank".into(),
+            url: "https://oldbank.example".into(),
+            favorite: false,
+            is_honeypot: false,
+            trashed_at: Some(9999),
+            accounts: vec![AccountSecret {
+                id: "acc-trashed".into(),
+                label: "Checking".into(),
+                username: "olduser".into(),
+                password: "OldPassword#2026".into(),
+                totp_secret: String::new(),
+                notes: String::new(),
+                custom_fields: Vec::new(),
+                password_history: Vec::new(),
+                updated_at: 1003,
+            }],
+            updated_at: 1003,
+        };
+
+        let records = vec![svc1, svc2, svc3_trashed]
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| StoredEncryptedRecord {
+                item_id: s.id.clone(),
+                envelope: sess.encrypt_service(&s).expect("encrypt"),
+                revision: (i + 1) as i64,
+                deleted: false,
+                updated_at: s.updated_at,
+                dirty: false,
+            })
+            .collect::<Vec<_>>();
+        let summaries = sess.build_summaries(&records);
+
+        app.meta = Some(meta);
+        app.session = Some(sess);
+        app.records = records;
+        app.summaries = summaries;
+        app.selected_service_id = Some(svc1_id.clone());
+        app.selected_account_idx = 0;
+        app.toast = None;
+        app.clipboard_label = None;
+        app.clipboard_until = None;
+        (app, svc1_id)
+    }
+
+    #[test]
+    fn quick_access_matches_flattens_subaccounts_and_filters_fields() {
+        let (mut app, _) = make_multi_account_unlocked_app();
+
+        // Empty query returns all 3 non-trashed sub-accounts (excluding trashed service).
+        app.quick_query.clear();
+        let all: Vec<&str> = app
+            .quick_access_matches()
+            .into_iter()
+            .map(|(_, a)| a.id.as_str())
+            .collect();
+        assert_eq!(all, vec!["acc-aws", "acc-work", "acc-personal"]);
+
+        // Service title matches both sub-accounts under GitHub.
+        app.quick_query = "github".into();
+        let by_title: Vec<&str> = app
+            .quick_access_matches()
+            .into_iter()
+            .map(|(_, a)| a.id.as_str())
+            .collect();
+        assert_eq!(by_title, vec!["acc-work", "acc-personal"]);
+
+        // Service URL matches AWS.
+        app.quick_query = "aws.amazon".into();
+        let by_url: Vec<&str> = app
+            .quick_access_matches()
+            .into_iter()
+            .map(|(_, a)| a.id.as_str())
+            .collect();
+        assert_eq!(by_url, vec!["acc-aws"]);
+
+        // Account username matches only the specific sub-account.
+        app.quick_query = "alice_dev".into();
+        let by_user: Vec<&str> = app
+            .quick_access_matches()
+            .into_iter()
+            .map(|(_, a)| a.id.as_str())
+            .collect();
+        assert_eq!(by_user, vec!["acc-personal"]);
+
+        // Account label matches only the specific sub-account.
+        app.quick_query = "Personal".into();
+        let by_label: Vec<&str> = app
+            .quick_access_matches()
+            .into_iter()
+            .map(|(_, a)| a.id.as_str())
+            .collect();
+        assert_eq!(by_label, vec!["acc-personal"]);
+
+        // Trashed service accounts are never returned.
+        app.quick_query = "olduser".into();
+        assert!(app.quick_access_matches().is_empty());
+    }
+
+    #[test]
+    fn shortcuts_suppressed_when_locked_and_while_editor_is_open() {
+        let (mut app, _) = make_multi_account_unlocked_app();
+        app.search_query = "keep-me".into();
+        app.tab = RailTab::Settings;
+
+        // Lock vault and verify all main-window shortcuts are suppressed.
+        let _ = app.update(Message::LockVault);
+        assert!(app.session.is_none());
+
+        let ctrl = keyboard::Modifiers::CTRL;
+        let ctrl_shift = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
+
+        let _ = app.update(key_press(keyboard::Key::Character("n".into()), ctrl));
+        let _ = app.update(key_press(keyboard::Key::Character("k".into()), ctrl));
+        let _ = app.update(key_press(keyboard::Key::Character("f".into()), ctrl));
+        let _ = app.update(key_press(keyboard::Key::Character("u".into()), ctrl_shift));
+        let _ = app.update(key_press(keyboard::Key::Character("p".into()), ctrl_shift));
+        let _ = app.update(key_press(keyboard::Key::Character("t".into()), ctrl_shift));
+        let _ = app.update(key_press(
+            keyboard::Key::Named(keyboard::key::Named::Escape),
+            keyboard::Modifiers::empty(),
+        ));
+
+        assert!(app.editor.is_none());
+        assert!(app.clipboard_label.is_none());
+        assert_eq!(app.search_query, "keep-me");
+        assert_eq!(app.tab, RailTab::Settings);
+
+        // Unlocked: Ctrl+N opens editor, and Ctrl+Shift+U/P/T are suppressed while editor is open.
+        let (mut app, _) = make_multi_account_unlocked_app();
+        app.selected_account_idx = 1; // has TOTP
+        let _ = app.update(key_press(keyboard::Key::Character("n".into()), ctrl));
+        assert!(app.editor.is_some());
+
+        let _ = app.update(key_press(keyboard::Key::Character("u".into()), ctrl_shift));
+        let _ = app.update(key_press(keyboard::Key::Character("p".into()), ctrl_shift));
+        let _ = app.update(key_press(keyboard::Key::Character("t".into()), ctrl_shift));
+        assert!(app.clipboard_label.is_none());
+
+        // Escape closes editor.
+        let _ = app.update(key_press(
+            keyboard::Key::Named(keyboard::key::Named::Escape),
+            keyboard::Modifiers::empty(),
+        ));
+        assert!(app.editor.is_none());
+
+        // Ctrl+K from Settings switches back to All tab to focus search.
+        app.tab = RailTab::Settings;
+        let _ = app.update(key_press(keyboard::Key::Character("k".into()), ctrl));
+        assert_eq!(app.tab, RailTab::All);
+
+        // Escape clears non-empty search query.
+        app.search_query = "github".into();
+        let _ = app.update(key_press(
+            keyboard::Key::Named(keyboard::key::Named::Escape),
+            keyboard::Modifiers::empty(),
+        ));
+        assert!(app.search_query.is_empty());
+
+        // Ctrl+L locks the vault.
+        let _ = app.update(key_press(keyboard::Key::Character("l".into()), ctrl));
+        assert!(app.session.is_none());
+    }
+
+    #[test]
+    fn selected_account_idx_resolution_for_copy_shortcuts_and_quick_enter() {
+        let (mut app, svc1_id) = make_multi_account_unlocked_app();
+        let ctrl_shift = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
+
+        // Index 0 -> acc-work (no TOTP)
+        app.selected_account_idx = 0;
+        assert_eq!(
+            app.selected_account_ids(),
+            Some((svc1_id.clone(), "acc-work".into(), false))
+        );
+
+        // Ctrl+Shift+T does nothing when selected account has no TOTP.
+        let _ = app.update(key_press(keyboard::Key::Character("T".into()), ctrl_shift));
+        assert!(app.clipboard_label.is_none());
+
+        // Ctrl+Shift+U copies username.
+        let _ = app.update(key_press(keyboard::Key::Character("U".into()), ctrl_shift));
+        assert_eq!(
+            app.clipboard_label.as_deref(),
+            Some(t(app.lang, "vault.field_username"))
+        );
+
+        // Index 1 -> acc-personal (has TOTP)
+        app.selected_account_idx = 1;
+        app.clipboard_label = None;
+        assert_eq!(
+            app.selected_account_ids(),
+            Some((svc1_id.clone(), "acc-personal".into(), true))
+        );
+
+        // Ctrl+Shift+T copies TOTP for second sub-account.
+        let _ = app.update(key_press(keyboard::Key::Character("t".into()), ctrl_shift));
+        assert_eq!(app.clipboard_label.as_deref(), Some("TOTP"));
+
+        // Ctrl+Shift+P copies password.
+        app.clipboard_label = None;
+        let _ = app.update(key_press(keyboard::Key::Character("p".into()), ctrl_shift));
+        assert_eq!(
+            app.clipboard_label.as_deref(),
+            Some(t(app.lang, "vault.field_password"))
+        );
+
+        // Out-of-bounds selected_account_idx falls back to first account.
+        app.selected_account_idx = 99;
+        assert_eq!(
+            app.selected_account_ids(),
+            Some((svc1_id, "acc-work".into(), false))
+        );
+
+        // QuickCopySelectedPassword copies the selected flattened sub-account (index 1).
+        app.clipboard_label = None;
+        app.quick_query = "github".into();
+        app.quick_selected_idx = 1;
+        let _ = app.update(Message::QuickCopySelectedPassword);
+        assert_eq!(
+            app.clipboard_label.as_deref(),
+            Some(t(app.lang, "vault.field_password"))
+        );
+    }
 }

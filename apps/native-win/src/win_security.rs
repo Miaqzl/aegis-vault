@@ -63,7 +63,8 @@ pub mod platform {
     use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         RegisterHotKey, SendInput, UnregisterHotKey, HOT_KEY_MODIFIERS, INPUT, INPUT_0,
-        INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOD_CONTROL,
+        INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOD_CONTROL, VIRTUAL_KEY,
+        VK_RETURN, VK_TAB,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetMessageW, SetWindowDisplayAffinity, MSG, WDA_EXCLUDEFROMCAPTURE, WM_HOTKEY,
@@ -514,11 +515,8 @@ pub mod platform {
             .ok();
     }
 
-    /// Safe Unicode Auto-Type via Win32 `SendInput` (bypasses clipboard completely).
-    pub fn auto_type_text(text: &str) {
-        let units: Vec<u16> = text.encode_utf16().collect();
-        let mut inputs: Vec<INPUT> = Vec::with_capacity(units.len() * 2);
-        for code in units {
+    fn push_unicode_inputs(inputs: &mut Vec<INPUT>, text: &str) {
+        for code in text.encode_utf16() {
             inputs.push(INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
@@ -544,6 +542,62 @@ pub mod platform {
                 },
             });
         }
+    }
+
+    fn push_vk_inputs(inputs: &mut Vec<INPUT>, vk: VIRTUAL_KEY) {
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: Default::default(),
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+
+    /// Safe Unicode Auto-Type via Win32 `SendInput` (bypasses clipboard completely).
+    #[allow(dead_code)]
+    pub fn auto_type_text(text: &str) {
+        let mut inputs: Vec<INPUT> = Vec::with_capacity(text.len() * 2);
+        push_unicode_inputs(&mut inputs, text);
+        if !inputs.is_empty() {
+            unsafe {
+                let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+            }
+        }
+    }
+
+    /// Full credential Auto-Type via Win32 `SendInput`:
+    /// sends `username -> Tab -> password -> Enter`, or `password -> Enter` when username is empty.
+    pub fn auto_type_credentials(username: &str, password: &str) {
+        if username.is_empty() && password.is_empty() {
+            return;
+        }
+        let mut inputs: Vec<INPUT> = Vec::with_capacity((username.len() + password.len() + 2) * 2);
+        if !username.is_empty() {
+            push_unicode_inputs(&mut inputs, username);
+            push_vk_inputs(&mut inputs, VK_TAB);
+        }
+        if !password.is_empty() {
+            push_unicode_inputs(&mut inputs, password);
+        }
+        push_vk_inputs(&mut inputs, VK_RETURN);
         if !inputs.is_empty() {
             unsafe {
                 let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
@@ -683,7 +737,9 @@ pub mod platform {
         false
     }
     pub fn spawn_global_hotkey_listener(_tx: std::sync::mpsc::Sender<()>) {}
+    #[allow(dead_code)]
     pub fn auto_type_text(_text: &str) {}
+    pub fn auto_type_credentials(_username: &str, _password: &str) {}
     pub fn copy_secret_protected(_secret: &str) -> Result<(), String> {
         Ok(())
     }
