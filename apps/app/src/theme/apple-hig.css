@@ -81,6 +81,18 @@ button, input, textarea, select {
   background: rgba(16, 16, 18, 0.8);
 }
 
+.privacy-curtain .privacy-curtain-btn {
+  width: auto;
+  min-width: 136px;
+  margin-top: 6px;
+  padding: 10px 22px;
+}
+
+.privacy-curtain .privacy-curtain-btn:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+}
+
 /* Auth / Unlock Screen */
 .auth-shell {
   height: 100%;
@@ -192,6 +204,11 @@ button, input, textarea, select {
 .btn-primary:hover { background: var(--accent-hover); }
 .btn-primary:active { transform: scale(0.99); }
 .btn-primary:disabled { opacity: 0.55; cursor: not-allowed; }
+.btn-primary:focus-visible,
+.btn-secondary:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+}
 
 .btn-secondary {
   border: 1px solid var(--border-subtle);
