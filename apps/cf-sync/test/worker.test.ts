@@ -22,11 +22,15 @@ const FAST_KDF = { m: 8192, t: 1, p: 1 };
 /** Lightweight D1Database adapter over Node's built-in node:sqlite for deterministic Worker tests */
 function createMockD1(): D1Database {
   const db = new DatabaseSync(':memory:');
-  const migrationSql = fs.readFileSync(
-    path.resolve(import.meta.dirname, '../migrations/0001_init.sql'),
-    'utf-8'
-  );
-  db.exec(migrationSql);
+  const migrationsDir = path.resolve(import.meta.dirname, '../migrations');
+  const migrationFiles = fs
+    .readdirSync(migrationsDir)
+    .filter((f) => f.endsWith('.sql'))
+    .sort();
+  for (const file of migrationFiles) {
+    const migrationSql = fs.readFileSync(path.join(migrationsDir, file), 'utf-8');
+    db.exec(migrationSql);
+  }
 
   return {
     prepare(query: string) {
@@ -472,6 +476,289 @@ describe('@aegis/cf-sync Cloudflare Worker + D1 (Unified HMAC-SHA-256 + Approval
     expect(types).toContain('login_ok');
     expect(types).toContain('honey_tripwire');
     expect(types).toContain('remote_revoke');
+
+    ring.wipe();
+  });
+
+  it('locks challenge/verify with 423 after revoke-all and unlocks via /api/auth/rekey from surviving trusted session', async () => {
+    const env: Env = {
+      DB: createMockD1(),
+      SESSION_SIGNING_SECRET: 'revoke-lock-rekey-test-secret-0123456789abcdef',
+    };
+    const ctx = { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext;
+    const email = 'revoke-lock@aegis.dev';
+    const salt1 = randomBytes(32);
+    const sk = generateSecretKey();
+    const ring1 = deriveKeyRing('OldMasterPass!2026', sk, salt1, FAST_KDF);
+    const verifier1 = computeAuthVerifier(ring1.authKey, email);
+
+    const postJson = async (urlPath: string, payload: unknown, bearerToken?: string) => {
+      const rawBody = JSON.stringify(payload);
+      const headers = bearerToken
+        ? signSyncRequest('POST', urlPath, rawBody, bearerToken)
+        : { 'Content-Type': 'application/json' };
+      const resp = await worker.fetch(
+        new Request(`https://sync.aegis.example${urlPath}`, {
+          method: 'POST',
+          headers,
+          body: rawBody,
+        }),
+        env,
+        ctx
+      );
+      return { status: resp.status, json: (await resp.json()) as Record<string, unknown> };
+    };
+
+    // Register & obtain two sessions (stolen device token1 + trusted phone token2)
+    const reg = await postJson('/api/auth/register', {
+      email,
+      saltB64: bytesToBase64(salt1),
+      kdfParams: FAST_KDF,
+      authVerifier: verifier1,
+    });
+    expect(reg.status).toBe(201);
+    const token1 = reg.json.token as string;
+
+    const chLogin = await postJson('/api/auth/challenge', { email });
+    expect(chLogin.status).toBe(200);
+    const verLogin = await postJson('/api/auth/verify', {
+      email,
+      signature: signAuthChallenge(ring1.authKey, email, chLogin.json.challenge as string),
+    });
+    expect(verLogin.status).toBe(200);
+    const token2 = verLogin.json.token as string;
+
+    // Pre-fetch a challenge before revoke-all to ensure even pre-issued challenges cannot be used after lock
+    const preCh = await postJson('/api/auth/challenge', { email });
+    expect(preCh.status).toBe(200);
+    const preSig = signAuthChallenge(ring1.authKey, email, preCh.json.challenge as string);
+
+    // Trusted phone triggers remote kill-switch
+    const rev = await postJson('/api/security/revoke-all', { deviceName: 'Trusted-Phone' }, token2);
+    expect(rev.status).toBe(200);
+    expect(rev.json.sessionVersion).toBe(2);
+    expect(rev.json.loginLocked).toBe(true);
+    const survivingToken = rev.json.token as string;
+
+    // Old device token is immediately rejected with 401 + revoked: true
+    const oldPull = await postJson('/api/sync/pull', { since: 0 }, token1);
+    expect(oldPull.status).toBe(401);
+    expect(oldPull.json.revoked).toBe(true);
+
+    // Unchanged auth_verifier cannot request a new challenge (HTTP 423 + locked: true)
+    const lockedCh = await postJson('/api/auth/challenge', { email });
+    expect(lockedCh.status).toBe(423);
+    expect(lockedCh.json.locked).toBe(true);
+    expect(lockedCh.json.token).toBeUndefined();
+
+    // Even a pre-issued challenge cannot be verified while locked (HTTP 423 + locked: true)
+    const lockedVer = await postJson('/api/auth/verify', { email, signature: preSig });
+    expect(lockedVer.status).toBe(423);
+    expect(lockedVer.json.locked).toBe(true);
+    expect(lockedVer.json.token).toBeUndefined();
+
+    // Surviving trusted session requests a rekey challenge (authenticated with survivingToken) and rotates master password via /api/auth/rekey
+    const rekeyCh = await postJson('/api/auth/challenge', { email }, survivingToken);
+    expect(rekeyCh.status).toBe(200);
+    const rekeyCurrentSig = signAuthChallenge(ring1.authKey, email, rekeyCh.json.challenge as string);
+
+    // Even with that challenge present, /api/auth/verify remains 423-locked until rekey completes
+    const lockedVerWithRekeyCh = await postJson('/api/auth/verify', { email, signature: rekeyCurrentSig });
+    expect(lockedVerWithRekeyCh.status).toBe(423);
+    expect(lockedVerWithRekeyCh.json.locked).toBe(true);
+
+    const salt2 = randomBytes(32);
+    const ring2 = deriveKeyRing('NewRotatedMasterPass#2026', sk, salt2, FAST_KDF);
+    const verifier2 = computeAuthVerifier(ring2.authKey, email);
+    const rekeyItemEnv = encryptEnvelope({ title: 'Rotated', password: 'Secret' }, 'rekey-item-1', ring2);
+    const rekeyResp = await postJson(
+      '/api/auth/rekey',
+      {
+        currentSignature: rekeyCurrentSig,
+        newSaltB64: bytesToBase64(salt2),
+        newAuthVerifier: verifier2,
+        items: [{ itemId: 'rekey-item-1', envelope: rekeyItemEnv, deleted: false }],
+        deviceName: 'Trusted-Phone',
+      },
+      survivingToken
+    );
+    expect(rekeyResp.status).toBe(200);
+    expect(rekeyResp.json.ok).toBe(true);
+    expect(rekeyResp.json.sessionVersion).toBe(3);
+    expect(rekeyResp.json.loginLocked).toBe(false);
+    expect(typeof rekeyResp.json.token).toBe('string');
+
+    // Old survivingToken (sv=2) is now superseded by rekey (sv=3)
+    const oldSurvivingPull = await postJson('/api/sync/pull', { since: 0 }, survivingToken);
+    expect(oldSurvivingPull.status).toBe(401);
+    expect(oldSurvivingPull.json.revoked).toBe(true);
+
+    // Login is now unlocked: old verifier fails with 401, new verifier succeeds with sv=3
+    const chAfter = await postJson('/api/auth/challenge', { email });
+    expect(chAfter.status).toBe(200);
+    expect(chAfter.json.saltB64).toBe(bytesToBase64(salt2));
+
+    const oldCredVer = await postJson('/api/auth/verify', {
+      email,
+      signature: signAuthChallenge(ring1.authKey, email, chAfter.json.challenge as string),
+    });
+    expect(oldCredVer.status).toBe(401);
+
+    const newCredVer = await postJson('/api/auth/verify', {
+      email,
+      signature: signAuthChallenge(ring2.authKey, email, chAfter.json.challenge as string),
+    });
+    expect(newCredVer.status).toBe(200);
+    expect(newCredVer.json.sessionVersion).toBe(3);
+
+    const newPull = await postJson('/api/sync/pull', { since: 0 }, newCredVer.json.token as string);
+    expect(newPull.status).toBe(200);
+
+    ring1.wipe();
+    ring2.wipe();
+  });
+
+  it('locks challenge/verify with 423 on duress_triggered and blocks re-auth with unchanged auth_verifier', async () => {
+    const env: Env = {
+      DB: createMockD1(),
+      SESSION_SIGNING_SECRET: 'duress-lock-test-secret-0123456789abcdef',
+    };
+    const ctx = { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext;
+    const email = 'duress-lock@aegis.dev';
+    const salt = randomBytes(32);
+    const sk = generateSecretKey();
+    const ring = deriveKeyRing('DuressAccountPass!2026', sk, salt, FAST_KDF);
+    const authVerifier = computeAuthVerifier(ring.authKey, email);
+
+    const postJson = async (urlPath: string, payload: unknown, bearerToken?: string) => {
+      const rawBody = JSON.stringify(payload);
+      const headers = bearerToken
+        ? signSyncRequest('POST', urlPath, rawBody, bearerToken)
+        : { 'Content-Type': 'application/json' };
+      const resp = await worker.fetch(
+        new Request(`https://sync.aegis.example${urlPath}`, {
+          method: 'POST',
+          headers,
+          body: rawBody,
+        }),
+        env,
+        ctx
+      );
+      return { status: resp.status, json: (await resp.json()) as Record<string, unknown> };
+    };
+
+    const reg = await postJson('/api/auth/register', {
+      email,
+      saltB64: bytesToBase64(salt),
+      kdfParams: FAST_KDF,
+      authVerifier,
+    });
+    expect(reg.status).toBe(201);
+    const token1 = reg.json.token as string;
+
+    // Report duress_triggered
+    const duress = await postJson(
+      '/api/security/report',
+      { eventType: 'duress_triggered', deviceName: 'Coerced-PC', detail: '胁迫密码触发' },
+      token1
+    );
+    expect(duress.status).toBe(200);
+
+    // Active token immediately revoked
+    const oldPull = await postJson('/api/sync/pull', { since: 0 }, token1);
+    expect(oldPull.status).toBe(401);
+    expect(oldPull.json.revoked).toBe(true);
+
+    // Challenge & verify both reject with 423 + locked: true
+    const ch = await postJson('/api/auth/challenge', { email });
+    expect(ch.status).toBe(423);
+    expect(ch.json.locked).toBe(true);
+
+    const ver = await postJson('/api/auth/verify', {
+      email,
+      signature: signAuthChallenge(ring.authKey, email, 'stale-challenge'),
+    });
+    expect(ver.status).toBe(423);
+    expect(ver.json.locked).toBe(true);
+    expect(ver.json.token).toBeUndefined();
+
+    ring.wipe();
+  });
+
+  it('allows surviving trusted session to explicitly unlock login via /api/security/unlock-login with audit log', async () => {
+    const env: Env = {
+      DB: createMockD1(),
+      SESSION_SIGNING_SECRET: 'trusted-unlock-test-secret-0123456789abcdef',
+    };
+    const ctx = { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext;
+    const email = 'unlock-recovery@aegis.dev';
+    const salt = randomBytes(32);
+    const sk = generateSecretKey();
+    const ring = deriveKeyRing('RecoveryPass!2026', sk, salt, FAST_KDF);
+    const authVerifier = computeAuthVerifier(ring.authKey, email);
+
+    const postJson = async (urlPath: string, payload: unknown, bearerToken?: string) => {
+      const rawBody = JSON.stringify(payload);
+      const headers = bearerToken
+        ? signSyncRequest('POST', urlPath, rawBody, bearerToken)
+        : { 'Content-Type': 'application/json' };
+      const resp = await worker.fetch(
+        new Request(`https://sync.aegis.example${urlPath}`, {
+          method: 'POST',
+          headers,
+          body: rawBody,
+        }),
+        env,
+        ctx
+      );
+      return { status: resp.status, json: (await resp.json()) as Record<string, unknown> };
+    };
+
+    const reg = await postJson('/api/auth/register', {
+      email,
+      saltB64: bytesToBase64(salt),
+      kdfParams: FAST_KDF,
+      authVerifier,
+    });
+    expect(reg.status).toBe(201);
+    const oldToken = reg.json.token as string;
+
+    const rev = await postJson('/api/security/revoke-all', { deviceName: 'Owner-Android' }, oldToken);
+    expect(rev.status).toBe(200);
+    const trustedToken = rev.json.token as string;
+
+    // Revoked token cannot unlock login
+    const badUnlock = await postJson('/api/security/unlock-login', { deviceName: 'Attacker' }, oldToken);
+    expect(badUnlock.status).toBe(401);
+    expect(badUnlock.json.revoked).toBe(true);
+
+    // Events endpoint reports loginLocked: true before unlock
+    const evBefore = await postJson('/api/security/events', {}, trustedToken);
+    expect(evBefore.status).toBe(200);
+    expect(evBefore.json.loginLocked).toBe(true);
+
+    // Trusted session explicitly unlocks login
+    const unlock = await postJson('/api/security/unlock-login', { deviceName: 'Owner-Android' }, trustedToken);
+    expect(unlock.status).toBe(200);
+    expect(unlock.json.ok).toBe(true);
+    expect(unlock.json.loginLocked).toBe(false);
+
+    // Events endpoint reports loginLocked: false and includes login_unlocked audit event
+    const evAfter = await postJson('/api/security/events', {}, trustedToken);
+    expect(evAfter.status).toBe(200);
+    expect(evAfter.json.loginLocked).toBe(false);
+    const eventTypes = (evAfter.json.events as Array<{ eventType: string }>).map((e) => e.eventType);
+    expect(eventTypes).toContain('login_unlocked');
+
+    // New login now succeeds
+    const ch = await postJson('/api/auth/challenge', { email });
+    expect(ch.status).toBe(200);
+    const ver = await postJson('/api/auth/verify', {
+      email,
+      signature: signAuthChallenge(ring.authKey, email, ch.json.challenge as string),
+    });
+    expect(ver.status).toBe(200);
+    expect(typeof ver.json.token).toBe('string');
 
     ring.wipe();
   });

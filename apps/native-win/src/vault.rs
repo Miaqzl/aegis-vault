@@ -1014,7 +1014,7 @@ impl VaultSession {
             let email = meta.email.trim().to_lowercase();
             let ch = net_sync::hardened_post_json(
                 &format!("{}/api/auth/challenge", base),
-                None,
+                Some(&tok),
                 &json!({ "email": email }),
             )?;
             let challenge = ch

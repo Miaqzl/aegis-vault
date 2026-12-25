@@ -465,7 +465,7 @@ export async function changeMasterPasswordAndSync(
   let currentSignature: string | null = null;
   try {
     oldToken = await authenticateServerSession(meta);
-    const ch = await hardenedPostJson<{ challenge: string }>(`${baseUrl}/api/auth/challenge`, { email });
+    const ch = await hardenedPostJson<{ challenge: string }>(`${baseUrl}/api/auth/challenge`, { email }, oldToken);
     currentSignature = await signAuthChallengeSession(email, ch.challenge);
   } catch {
     oldToken = null;
