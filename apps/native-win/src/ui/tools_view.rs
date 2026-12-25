@@ -659,6 +659,10 @@ pub fn view_settings<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> 
                 .padding([8, 14])
                 .style(pill_tonal_btn(p))
                 .on_press(Message::GenerateShamir),
+            button(text(t(lang, "settings.shamir_recover_toggle")).size(12))
+                .padding([8, 14])
+                .style(pill_ghost_btn(p, app.show_shamir_recovery))
+                .on_press(Message::ToggleShamirRecovery),
             button(
                 text(t(
                     lang,
@@ -677,6 +681,10 @@ pub fn view_settings<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> 
             } else {
                 Some(Message::ExportColdBackup)
             }),
+            button(text(t(lang, "settings.import_btn")).size(12))
+                .padding([8, 14])
+                .style(pill_ghost_btn(p, app.pending_backup_import.is_some()))
+                .on_press(Message::PickSettingsImportBackup),
             button(text(t(lang, "settings.purge_btn")).size(12))
                 .padding([8, 14])
                 .style(pill_ghost_btn(p, false))
@@ -705,6 +713,160 @@ pub fn view_settings<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> 
             ]
             .spacing(8)
             .align_y(Alignment::Center),
+        );
+    }
+
+    if app.show_shamir_recovery {
+        let mut rec_col = Column::new()
+            .spacing(8)
+            .push(
+                text_input(
+                    t(lang, "auth.shamir_shard1_placeholder"),
+                    &app.shamir_shard1_input,
+                )
+                .padding([8, 12])
+                .style(input_style(p, false))
+                .on_input(Message::ShamirShard1Changed),
+            )
+            .push(
+                text_input(
+                    t(lang, "auth.shamir_shard2_placeholder"),
+                    &app.shamir_shard2_input,
+                )
+                .padding([8, 12])
+                .style(input_style(p, false))
+                .on_input(Message::ShamirShard2Changed)
+                .on_submit(Message::SubmitShamirRecovery),
+            )
+            .push(
+                button(text(t(lang, "auth.shamir_recover_btn")).size(12))
+                    .padding([8, 14])
+                    .style(pill_primary_btn(p))
+                    .on_press(Message::SubmitShamirRecovery),
+            );
+        if let Some(ref err) = app.shamir_recovery_error {
+            rec_col = rec_col.push(
+                container(text(err).size(12).color(p.danger))
+                    .width(Length::Fill)
+                    .padding([8, 10])
+                    .style(badge_box_style(p.danger_bg, 8.0)),
+            );
+        }
+        if let Some(ref sk) = app.shamir_recovered_sk {
+            rec_col = rec_col.push(
+                container(
+                    column![
+                        text(t(lang, "settings.shamir_recovered_label"))
+                            .size(11)
+                            .color(p.text_muted),
+                        row![
+                            text(sk).size(13).color(p.success).width(Length::Fill),
+                            button(text(t(lang, "vault.copy")).size(12))
+                                .padding([5, 10])
+                                .style(pill_tonal_btn(p))
+                                .on_press(Message::CopyRawSecret("Secret Key".into(), sk.clone())),
+                            button(text(t(lang, "settings.shamir_wipe_btn")).size(12))
+                                .padding([5, 10])
+                                .style(pill_danger_btn(p))
+                                .on_press(Message::WipeRecoveredSecretKey),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(6),
+                )
+                .width(Length::Fill)
+                .padding(10)
+                .style(badge_box_style(p.success_bg, 10.0)),
+            );
+        }
+        shamir_col = shamir_col.push(
+            container(rec_col)
+                .width(Length::Fill)
+                .padding(12)
+                .style(badge_box_style(p.surface_rail, 10.0)),
+        );
+    }
+
+    if let Some(ref pending) = app.pending_backup_import {
+        let mut imp_col = Column::new()
+            .spacing(8)
+            .push(
+                text(t(lang, "settings.import_confirm_title"))
+                    .size(13)
+                    .color(p.text),
+            )
+            .push(
+                text(tf(
+                    lang,
+                    "settings.import_confirm_info",
+                    &[
+                        &pending.file_name,
+                        &pending.bundle.meta.email,
+                        &pending.bundle.records.len().to_string(),
+                    ],
+                ))
+                .size(12)
+                .color(p.text_muted),
+            );
+        if !pending.same_vault_key {
+            imp_col = imp_col
+                .push(
+                    text(t(lang, "settings.import_need_creds"))
+                        .size(12)
+                        .color(p.warning),
+                )
+                .push(
+                    text_input(
+                        t(lang, "auth.secret_key_placeholder"),
+                        &pending.secret_key_input,
+                    )
+                    .secure(true)
+                    .padding([8, 12])
+                    .style(input_style(p, false))
+                    .on_input(Message::ImportBackupSkChanged),
+                )
+                .push(
+                    text_input(
+                        t(lang, "auth.master_pw_unlock_placeholder"),
+                        &pending.master_pw_input,
+                    )
+                    .secure(true)
+                    .padding([8, 12])
+                    .style(input_style(p, false))
+                    .on_input(Message::ImportBackupPwChanged),
+                );
+        }
+        if let Some(ref err) = pending.error {
+            imp_col = imp_col.push(
+                container(text(err).size(12).color(p.danger))
+                    .width(Length::Fill)
+                    .padding([8, 10])
+                    .style(badge_box_style(p.danger_bg, 8.0)),
+            );
+        }
+        imp_col = imp_col.push(
+            row![
+                button(text(t(lang, "settings.import_merge_btn")).size(12))
+                    .padding([8, 14])
+                    .style(pill_primary_btn(p))
+                    .on_press(Message::ConfirmImportColdBackupMerge),
+                button(text(t(lang, "settings.import_replace_btn")).size(12))
+                    .padding([8, 14])
+                    .style(pill_danger_btn(p))
+                    .on_press(Message::ConfirmImportColdBackupReplace),
+                button(text(t(lang, "settings.import_cancel_btn")).size(12))
+                    .padding([8, 14])
+                    .style(pill_ghost_btn(p, false))
+                    .on_press(Message::CancelImportColdBackup),
+            ]
+            .spacing(8),
+        );
+        shamir_col = shamir_col.push(
+            container(imp_col)
+                .width(Length::Fill)
+                .padding(12)
+                .style(badge_box_style(p.surface_rail, 10.0)),
         );
     }
 

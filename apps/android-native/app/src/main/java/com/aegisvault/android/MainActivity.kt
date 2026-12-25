@@ -3,8 +3,10 @@ package com.aegisvault.android
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -37,6 +39,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -54,6 +57,8 @@ import com.aegisvault.android.net.SessionRevokedException
 import com.aegisvault.android.net.SyncConflictException
 import com.aegisvault.android.net.UnauthorizedException
 import com.aegisvault.android.security.AndroidSecurity
+import com.aegisvault.android.security.ColdBackupBundle
+import com.aegisvault.android.security.ColdBackupCodec
 import com.aegisvault.android.ui.ClipboardProgressBanner
 import com.aegisvault.android.ui.ColorCodedPasswordText
 import com.aegisvault.android.ui.LargeTypePasswordDialog
@@ -355,6 +360,67 @@ fun AegisAndroidM3App(
     var genCapitalize by remember { mutableStateOf(true) }
     var genPreview by remember { mutableStateOf(AegisCrypto.generatePassword(18, true, true, true, true)) }
 
+    // Cold Backup SAF export/import & Master Password Rotation state
+    var pendingExportJson by remember { mutableStateOf<String?>(null) }
+    var pendingBackupBundle by remember { mutableStateOf<ColdBackupBundle?>(null) }
+    var pendingBackupForAuth by remember { mutableStateOf(false) }
+    var backupMasterPw by remember { mutableStateOf("") }
+    var backupSecretKey by remember { mutableStateOf("") }
+    var showBackupMasterPw by remember { mutableStateOf(false) }
+    var showBackupSecretKey by remember { mutableStateOf(false) }
+    var backupImportBusy by remember { mutableStateOf(false) }
+
+    var newMasterPw by remember { mutableStateOf("") }
+    var confirmMasterPw by remember { mutableStateOf("") }
+    var showNewMasterPw by remember { mutableStateOf(false) }
+    var showConfirmMasterPw by remember { mutableStateOf(false) }
+    var rekeySecretKeyInput by remember { mutableStateOf("") }
+    var rekeyBusy by remember { mutableStateOf(false) }
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri: Uri? ->
+        val payload = pendingExportJson
+        pendingExportJson = null
+        if (uri == null || payload == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    activity.contentResolver.openOutputStream(uri)?.use { os ->
+                        os.write(payload.toByteArray(Charsets.UTF_8))
+                        os.flush()
+                    } ?: throw IllegalStateException("无法写入所选文件")
+                }
+                toastMsg = "已导出 v2 加密冷备份（无明文，与 Windows 端完全互通）"
+            } catch (e: Exception) {
+                toastMsg = "导出失败：${e.message ?: "无法保存文件"}"
+            }
+        }
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            try {
+                val raw = withContext(Dispatchers.IO) {
+                    activity.contentResolver.openInputStream(uri)?.use { ins ->
+                        ins.bufferedReader(Charsets.UTF_8).readText()
+                    } ?: throw IllegalStateException("无法读取所选备份文件")
+                }
+                val parsed = ColdBackupCodec.parseBundleJson(raw)
+                backupMasterPw = ""
+                backupSecretKey = AndroidSecurity.loadSecretKeyHardware(activity) ?: secretKey
+                showBackupMasterPw = false
+                showBackupSecretKey = false
+                pendingBackupBundle = parsed
+            } catch (e: Exception) {
+                toastMsg = "读取冷备份失败：${e.message ?: "文件格式无效"}"
+            }
+        }
+    }
+
     fun unlockWithKeyRing(unlockedRing: DerivedKeyRing, initialToken: String?, initialRecords: List<CloudVaultRecord>?) {
         val localCache = AndroidSecurity.loadOfflineCache(activity)
         val sameAccount = localCache != null && localCache.email.equals(email.trim(), ignoreCase = true)
@@ -400,6 +466,13 @@ fun AegisAndroidM3App(
             token = null
             detailSheetId = null
             editorTarget = null
+            pendingExportJson = null
+            pendingBackupBundle = null
+            backupMasterPw = ""
+            backupSecretKey = ""
+            newMasterPw = ""
+            confirmMasterPw = ""
+            rekeySecretKeyInput = ""
             pendingConfirm = null
             undoTrashState = null
             usePasswordFallback = false
@@ -435,6 +508,13 @@ fun AegisAndroidM3App(
         pendingApprovals = emptyList()
         detailSheetId = null
         editorTarget = null
+        pendingExportJson = null
+        pendingBackupBundle = null
+        backupMasterPw = ""
+        backupSecretKey = ""
+        newMasterPw = ""
+        confirmMasterPw = ""
+        rekeySecretKeyInput = ""
         pendingConfirm = null
         undoTrashState = null
         offlineMode = false
@@ -1017,6 +1097,21 @@ fun AegisAndroidM3App(
                         Text(txt, fontWeight = FontWeight.SemiBold)
                     }
 
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = {
+                            pendingBackupForAuth = true
+                            importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                        },
+                        enabled = !busy,
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.fillMaxWidth().height(44.dp),
+                    ) {
+                        Icon(Icons.Rounded.Restore, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("从本地冷备份恢复 (.json)", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+
                     if (!isRegisterMode && (email.isNotBlank() || secretKey.isNotBlank())) {
                         Spacer(Modifier.height(4.dp))
                         TextButton(onClick = {
@@ -1062,6 +1157,137 @@ fun AegisAndroidM3App(
                     }
                 }
             }
+            }
+
+            // Offline Cold Backup Restore Dialog (Auth screen / clean install)
+            val authBackup = pendingBackupBundle
+            if (authBackup != null && pendingBackupForAuth) {
+                AlertDialog(
+                    onDismissRequest = {
+                        if (!backupImportBusy) {
+                            pendingBackupBundle = null
+                            backupMasterPw = ""
+                            backupSecretKey = ""
+                        }
+                    },
+                    title = { Text("从本地冷备份离线恢复", fontWeight = FontWeight.Bold) },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                "备份账号：${authBackup.meta.email}\n包含 ${authBackup.records.size} 条加密记录（aegis-cold-backup-v2）",
+                                fontSize = 12.sp,
+                                color = m3.textMuted,
+                            )
+                            OutlinedTextField(
+                                value = backupSecretKey,
+                                onValueChange = { backupSecretKey = it },
+                                label = { Text("256-bit Secret Key") },
+                                singleLine = true,
+                                visualTransformation = if (showBackupSecretKey) VisualTransformation.None else PasswordVisualTransformation(),
+                                trailingIcon = {
+                                    IconButton(onClick = { showBackupSecretKey = !showBackupSecretKey }) {
+                                        Icon(
+                                            if (showBackupSecretKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                            contentDescription = null,
+                                        )
+                                    }
+                                },
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedTextField(
+                                value = backupMasterPw,
+                                onValueChange = { backupMasterPw = it },
+                                label = { Text("主密码") },
+                                singleLine = true,
+                                visualTransformation = if (showBackupMasterPw) VisualTransformation.None else PasswordVisualTransformation(),
+                                trailingIcon = {
+                                    IconButton(onClick = { showBackupMasterPw = !showBackupMasterPw }) {
+                                        Icon(
+                                            if (showBackupMasterPw) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                            contentDescription = null,
+                                        )
+                                    }
+                                },
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        Button(
+                            enabled = !backupImportBusy && backupMasterPw.isNotEmpty() && backupSecretKey.isNotBlank(),
+                            onClick = {
+                                backupImportBusy = true
+                                val pwInput = backupMasterPw
+                                val skInput = backupSecretKey.trim()
+                                scope.launch {
+                                    try {
+                                        val restored = withContext(Dispatchers.IO) {
+                                            ColdBackupCodec.unlockBundle(authBackup, pwInput, skInput)
+                                        }
+                                        email = restored.email
+                                        secretKey = skInput
+                                        saltB64 = restored.saltB64
+                                        wrappedVaultKey = restored.wrappedVaultKey
+                                        if (authBackup.meta.serverUrl.isNotBlank()) {
+                                            serverUrl = authBackup.meta.serverUrl
+                                            AndroidSecurity.saveServerUrl(activity, authBackup.meta.serverUrl)
+                                        }
+                                        AndroidSecurity.saveEmail(activity, restored.email)
+                                        AndroidSecurity.saveSecretKeyHardware(activity, skInput)
+                                        if (persistentLogin) {
+                                            AndroidSecurity.saveKeyRingHardware(activity, restored.ring)
+                                            hasSavedKeyRing = true
+                                        }
+                                        AndroidSecurity.saveOfflineCache(
+                                            activity,
+                                            restored.email,
+                                            restored.saltB64,
+                                            restored.wrappedVaultKey,
+                                            restored.canaryEnvelope,
+                                            restored.records,
+                                            0L,
+                                        )
+                                        backupMasterPw = ""
+                                        backupSecretKey = ""
+                                        masterPassword = ""
+                                        pendingBackupBundle = null
+                                        usePasswordFallback = false
+                                        lastPullSince = 0L
+                                        cachedRecords = restored.records
+                                        services = parseSummaries(restored.records, restored.ring)
+                                        ring = restored.ring
+                                        token = null
+                                        offlineMode = true
+                                        onKeyRingChanged(restored.ring)
+                                        toastMsg = "已从冷备份离线恢复 ${services.size} 条记录"
+                                    } catch (e: Exception) {
+                                        authShakeCounter++
+                                        toastMsg = e.message ?: "冷备份解密失败，请检查主密码与 Secret Key"
+                                    } finally {
+                                        backupMasterPw = ""
+                                        backupImportBusy = false
+                                    }
+                                }
+                            },
+                        ) {
+                            Text(if (backupImportBusy) "正在解密..." else "离线恢复并解锁")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            enabled = !backupImportBusy,
+                            onClick = {
+                                pendingBackupBundle = null
+                                backupMasterPw = ""
+                                backupSecretKey = ""
+                            },
+                        ) {
+                            Text("取消")
+                        }
+                    },
+                )
             }
         }
         val authConfirm = pendingConfirm
@@ -2248,6 +2474,239 @@ fun AegisAndroidM3App(
                                 }
                             }
 
+                            // Master Password Rotation Card (v2 instant VaultKey re-wrap)
+                            Surface(shape = RoundedCornerShape(22.dp), color = m3.surfaceLow, modifier = Modifier.fillMaxWidth()) {
+                                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text("修改主密码（v2 原位密钥轮换）", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = m3.text)
+                                    Text(
+                                        "生成全新随机盐值并重封 256-bit VaultKey，无需重加密密码库条目；轮换后立即刷新当前会话并吊销其他设备的旧会话",
+                                        fontSize = 11.5.sp,
+                                        color = m3.textMuted,
+                                    )
+                                    val cachedHwSk = remember(ring, email) { AndroidSecurity.loadSecretKeyHardware(activity) }
+                                    if (cachedHwSk.isNullOrBlank()) {
+                                        OutlinedTextField(
+                                            value = rekeySecretKeyInput,
+                                            onValueChange = { rekeySecretKeyInput = it },
+                                            label = { Text("当前 256-bit Secret Key") },
+                                            singleLine = true,
+                                            visualTransformation = PasswordVisualTransformation(),
+                                            shape = RoundedCornerShape(14.dp),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
+                                    OutlinedTextField(
+                                        value = newMasterPw,
+                                        onValueChange = { newMasterPw = it },
+                                        label = { Text("新主密码（至少 8 位）") },
+                                        singleLine = true,
+                                        visualTransformation = if (showNewMasterPw) VisualTransformation.None else PasswordVisualTransformation(),
+                                        trailingIcon = {
+                                            IconButton(onClick = { showNewMasterPw = !showNewMasterPw }) {
+                                                Icon(
+                                                    if (showNewMasterPw) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                                    contentDescription = null,
+                                                )
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    if (newMasterPw.isNotEmpty()) {
+                                        val (score, label, bits) = AegisCrypto.evaluateStrength(newMasterPw)
+                                        val barColor = when (score) {
+                                            0, 1 -> m3.error
+                                            2 -> Color(0xFFF59E0B)
+                                            else -> m3.success
+                                        }
+                                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            LinearProgressIndicator(
+                                                progress = { ((score + 1) / 5f).coerceIn(0.15f, 1f) },
+                                                color = barColor,
+                                                trackColor = m3.surfaceContainer,
+                                                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(999.dp)),
+                                            )
+                                            Text(
+                                                "密码强度：$label（约 $bits bit · 预计破解：${AegisCrypto.crackTimeLabel(bits)}）",
+                                                fontSize = 11.sp,
+                                                color = barColor,
+                                            )
+                                        }
+                                    }
+                                    OutlinedTextField(
+                                        value = confirmMasterPw,
+                                        onValueChange = { confirmMasterPw = it },
+                                        label = { Text("确认新主密码") },
+                                        singleLine = true,
+                                        visualTransformation = if (showConfirmMasterPw) VisualTransformation.None else PasswordVisualTransformation(),
+                                        trailingIcon = {
+                                            IconButton(onClick = { showConfirmMasterPw = !showConfirmMasterPw }) {
+                                                Icon(
+                                                    if (showConfirmMasterPw) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                                    contentDescription = null,
+                                                )
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    val pwMismatch = confirmMasterPw.isNotEmpty() && newMasterPw != confirmMasterPw
+                                    if (pwMismatch) {
+                                        Text("两次输入的新主密码不一致", fontSize = 11.5.sp, color = m3.error)
+                                    }
+                                    Button(
+                                        enabled = !rekeyBusy && newMasterPw.length >= 8 && newMasterPw == confirmMasterPw,
+                                        onClick = {
+                                            val currentRing = ring ?: return@Button
+                                            val resolvedSk = AndroidSecurity.loadSecretKeyHardware(activity)?.takeIf { it.isNotBlank() }
+                                                ?: rekeySecretKeyInput.trim()
+                                            if (resolvedSk.isBlank()) {
+                                                toastMsg = "缺少 Secret Key，请填写后重试"
+                                                return@Button
+                                            }
+                                            val pwToApply = newMasterPw
+                                            AndroidSecurity.authenticateBiometric(
+                                                activity = activity,
+                                                title = "验证身份以轮换主密码",
+                                                subtitle = "将重新派生主密钥并同步更新云端认证公钥",
+                                                requireHardwareStrong = false,
+                                                onSuccess = {
+                                                    rekeyBusy = true
+                                                    scope.launch {
+                                                        try {
+                                                            val res = if (serverUrl.isNotBlank()) {
+                                                                withValidToken(currentRing) { client, tok ->
+                                                                    client.rekeyMasterPassword(
+                                                                        email = email,
+                                                                        currentRing = currentRing,
+                                                                        currentToken = tok,
+                                                                        newMasterPassword = pwToApply,
+                                                                        secretKey = resolvedSk,
+                                                                        deviceName = "Android",
+                                                                    )
+                                                                }
+                                                            } else {
+                                                                withContext(Dispatchers.IO) {
+                                                                    CloudflareSyncClient(AndroidSecurity.DEFAULT_SERVER_URL)
+                                                                        .rekeyLocalOnly(email, currentRing, pwToApply, resolvedSk)
+                                                                }
+                                                            }
+                                                            val oldRing = ring
+                                                            ring = res.newRing
+                                                            saltB64 = res.newSaltB64
+                                                            wrappedVaultKey = res.newWrappedVaultKey
+                                                            token = res.freshToken
+                                                            offlineMode = (res.freshToken == null)
+                                                            if (res.sessionVersion > 0) sessionVersion = res.sessionVersion
+                                                            loginLocked = false
+                                                            onKeyRingChanged(res.newRing)
+                                                            if (persistentLogin) {
+                                                                val hwGated = AndroidSecurity.isKeyRingHardwareAuthGated(activity)
+                                                                AndroidSecurity.saveKeyRingHardware(activity, res.newRing, requireHardwareAuth = hwGated)
+                                                                hasSavedKeyRing = true
+                                                            }
+                                                            AndroidSecurity.saveOfflineCache(
+                                                                activity,
+                                                                email,
+                                                                res.newSaltB64,
+                                                                res.newWrappedVaultKey,
+                                                                AegisCrypto.createCanary(res.newRing),
+                                                                cachedRecords,
+                                                                lastPullSince,
+                                                            )
+                                                            oldRing?.wipe()
+                                                            newMasterPw = ""
+                                                            confirmMasterPw = ""
+                                                            rekeySecretKeyInput = ""
+                                                            toastMsg = if (res.synced) {
+                                                                "主密码已轮换并同步云端，旧会话已自动失效"
+                                                            } else {
+                                                                "主密码已在本地轮换并更新硬件缓存"
+                                                            }
+                                                        } catch (e: Exception) {
+                                                            toastMsg = "主密码轮换失败：${e.message ?: "请检查网络后重试"}"
+                                                        } finally {
+                                                            rekeyBusy = false
+                                                        }
+                                                    }
+                                                },
+                                                onError = { err -> toastMsg = "身份验证未通过：$err" },
+                                            )
+                                        },
+                                        shape = RoundedCornerShape(999.dp),
+                                        modifier = Modifier.fillMaxWidth().height(44.dp),
+                                    ) {
+                                        Text(
+                                            if (rekeyBusy) "正在 Argon2id 派生并同步..." else "验证身份并轮换主密码",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Encrypted Cold Backup Export & Import Card (v2, SAF)
+                            Surface(shape = RoundedCornerShape(22.dp), color = m3.surfaceLow, modifier = Modifier.fillMaxWidth()) {
+                                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text("加密冷备份导出与导入 (v2)", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = m3.text)
+                                    Text(
+                                        "采用系统存储访问框架（SAF）导出或导入 aegis-cold-backup-v2 密文文件，不含任何明文密码，与 Windows 桌面端完全互通",
+                                        fontSize = 11.5.sp,
+                                        color = m3.textMuted,
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Button(
+                                            onClick = {
+                                                val currentRing = ring ?: return@Button
+                                                val wvk = wrappedVaultKey
+                                                if (wvk == null || saltB64.isBlank()) {
+                                                    toastMsg = "当前缺少 VaultKey 封装元数据，请先完成一次联网同步"
+                                                    return@Button
+                                                }
+                                                AndroidSecurity.authenticateBiometric(
+                                                    activity = activity,
+                                                    title = "验证身份以导出加密冷备份",
+                                                    subtitle = "仅导出 v2 双层加密密文，不包含任何明文密码",
+                                                    requireHardwareStrong = false,
+                                                    onSuccess = {
+                                                        pendingExportJson = ColdBackupCodec.exportBundleJson(
+                                                            email = email,
+                                                            saltB64 = saltB64,
+                                                            serverUrl = serverUrl,
+                                                            wrappedVaultKey = wvk,
+                                                            canaryEnvelope = AegisCrypto.createCanary(currentRing),
+                                                            records = cachedRecords,
+                                                            lastPullSince = lastPullSince,
+                                                            localOnly = offlineMode,
+                                                        )
+                                                        exportBackupLauncher.launch("aegis-vault-v2-backup.json")
+                                                    },
+                                                    onError = { err -> toastMsg = "身份验证未通过：$err" },
+                                                )
+                                            },
+                                            shape = RoundedCornerShape(999.dp),
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Icon(Icons.Rounded.Download, null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("导出冷备份", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                pendingBackupForAuth = false
+                                                importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                                            },
+                                            shape = RoundedCornerShape(999.dp),
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Icon(Icons.Rounded.Upload, null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("导入冷备份", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                }
+                            }
+
                             // Shield Status Card
                             Surface(shape = RoundedCornerShape(22.dp), color = m3.surfaceLow, modifier = Modifier.fillMaxWidth()) {
                                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2301,6 +2760,238 @@ fun AegisAndroidM3App(
                     }
                 }
                 }
+            }
+
+            // Settings Cold Backup Import Merge vs Replace Confirmation Dialog
+            val settingsBackup = pendingBackupBundle
+            val currentUnlockedRing = ring
+            if (settingsBackup != null && !pendingBackupForAuth && currentUnlockedRing != null) {
+                val sameVaultKey = remember(settingsBackup, currentUnlockedRing) {
+                    settingsBackup.meta.canaryEnvelope?.let { AegisCrypto.verifyCanary(it, currentUnlockedRing) } == true
+                }
+                AlertDialog(
+                    onDismissRequest = {
+                        if (!backupImportBusy) {
+                            pendingBackupBundle = null
+                            backupMasterPw = ""
+                            backupSecretKey = ""
+                        }
+                    },
+                    title = { Text("确认导入加密冷备份", fontWeight = FontWeight.Bold) },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                "备份账号：${settingsBackup.meta.email}\n包含 ${settingsBackup.records.size} 条加密记录。\n请选择「合并」以保留现有条目，或选择「替换」以覆盖本地密码库。",
+                                fontSize = 12.sp,
+                                color = m3.textMuted,
+                            )
+                            if (sameVaultKey) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = m3.primaryContainer,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        "已验证与当前密码库密钥一致，可直接安全导入",
+                                        fontSize = 11.5.sp,
+                                        color = m3.onPrimaryContainer,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    "该备份来自不同的密钥或账号，请输入备份对应的主密码与 Secret Key 以解包校验：",
+                                    fontSize = 11.5.sp,
+                                    color = m3.error,
+                                )
+                                OutlinedTextField(
+                                    value = backupSecretKey,
+                                    onValueChange = { backupSecretKey = it },
+                                    label = { Text("备份 Secret Key") },
+                                    singleLine = true,
+                                    visualTransformation = if (showBackupSecretKey) VisualTransformation.None else PasswordVisualTransformation(),
+                                    trailingIcon = {
+                                        IconButton(onClick = { showBackupSecretKey = !showBackupSecretKey }) {
+                                            Icon(
+                                                if (showBackupSecretKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                                contentDescription = null,
+                                            )
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                OutlinedTextField(
+                                    value = backupMasterPw,
+                                    onValueChange = { backupMasterPw = it },
+                                    label = { Text("备份主密码") },
+                                    singleLine = true,
+                                    visualTransformation = if (showBackupMasterPw) VisualTransformation.None else PasswordVisualTransformation(),
+                                    trailingIcon = {
+                                        IconButton(onClick = { showBackupMasterPw = !showBackupMasterPw }) {
+                                            Icon(
+                                                if (showBackupMasterPw) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                                contentDescription = null,
+                                            )
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        val credsReady = sameVaultKey || (backupMasterPw.isNotEmpty() && backupSecretKey.isNotBlank())
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                enabled = !backupImportBusy && credsReady,
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = m3.error),
+                                onClick = {
+                                    backupImportBusy = true
+                                    val pwInput = backupMasterPw
+                                    val skInput = backupSecretKey.trim()
+                                    scope.launch {
+                                        try {
+                                            if (sameVaultKey) {
+                                                val verified = withContext(Dispatchers.IO) {
+                                                    settingsBackup.records.mapNotNull { rec ->
+                                                        val ins = inspectAuthenticatedRecord(rec, currentUnlockedRing) ?: return@mapNotNull null
+                                                        if (ins.first) rec.copy(deleted = true) else rec
+                                                    }
+                                                }
+                                                cachedRecords = verified
+                                                services = parseSummaries(verified, currentUnlockedRing)
+                                                lastPullSince = 0L
+                                                AndroidSecurity.saveOfflineCache(
+                                                    activity,
+                                                    email,
+                                                    saltB64,
+                                                    wrappedVaultKey,
+                                                    AegisCrypto.createCanary(currentUnlockedRing),
+                                                    verified,
+                                                    0L,
+                                                )
+                                                toastMsg = "已替换本地密码库（共 ${services.size} 条有效记录）"
+                                            } else {
+                                                val restored = withContext(Dispatchers.IO) {
+                                                    ColdBackupCodec.unlockBundle(settingsBackup, pwInput, skInput)
+                                                }
+                                                val oldRing = ring
+                                                email = restored.email
+                                                secretKey = skInput
+                                                saltB64 = restored.saltB64
+                                                wrappedVaultKey = restored.wrappedVaultKey
+                                                if (settingsBackup.meta.serverUrl.isNotBlank()) {
+                                                    serverUrl = settingsBackup.meta.serverUrl
+                                                    AndroidSecurity.saveServerUrl(activity, settingsBackup.meta.serverUrl)
+                                                }
+                                                AndroidSecurity.saveEmail(activity, restored.email)
+                                                AndroidSecurity.saveSecretKeyHardware(activity, skInput)
+                                                if (persistentLogin) {
+                                                    val hwGated = AndroidSecurity.isKeyRingHardwareAuthGated(activity)
+                                                    AndroidSecurity.saveKeyRingHardware(activity, restored.ring, requireHardwareAuth = hwGated)
+                                                    hasSavedKeyRing = true
+                                                }
+                                                AndroidSecurity.saveOfflineCache(
+                                                    activity,
+                                                    restored.email,
+                                                    restored.saltB64,
+                                                    restored.wrappedVaultKey,
+                                                    restored.canaryEnvelope,
+                                                    restored.records,
+                                                    0L,
+                                                )
+                                                ring = restored.ring
+                                                token = null
+                                                offlineMode = true
+                                                lastPullSince = 0L
+                                                cachedRecords = restored.records
+                                                services = parseSummaries(restored.records, restored.ring)
+                                                onKeyRingChanged(restored.ring)
+                                                oldRing?.wipe()
+                                                toastMsg = "已切换并替换为冷备份密码库（${services.size} 条有效记录）"
+                                            }
+                                            pendingBackupBundle = null
+                                            backupMasterPw = ""
+                                            backupSecretKey = ""
+                                        } catch (e: Exception) {
+                                            toastMsg = "替换导入失败：${e.message ?: "请检查主密码与 Secret Key"}"
+                                        } finally {
+                                            backupMasterPw = ""
+                                            backupImportBusy = false
+                                        }
+                                    }
+                                },
+                            ) {
+                                Text("替换")
+                            }
+                            Button(
+                                enabled = !backupImportBusy && credsReady,
+                                onClick = {
+                                    backupImportBusy = true
+                                    val pwInput = backupMasterPw
+                                    val skInput = backupSecretKey.trim()
+                                    scope.launch {
+                                        try {
+                                            val incoming = withContext(Dispatchers.IO) {
+                                                if (sameVaultKey) {
+                                                    settingsBackup.records
+                                                } else {
+                                                    val src = ColdBackupCodec.unlockBundle(settingsBackup, pwInput, skInput)
+                                                    try {
+                                                        ColdBackupCodec.reencryptLiveRecordsForTarget(
+                                                            src.records,
+                                                            src.ring,
+                                                            currentUnlockedRing,
+                                                        )
+                                                    } finally {
+                                                        src.ring.wipe()
+                                                    }
+                                                }
+                                            }
+                                            val mergeRes = mergeAuthenticatedRecords(cachedRecords, incoming, currentUnlockedRing)
+                                            cachedRecords = mergeRes.records
+                                            services = parseSummaries(mergeRes.records, currentUnlockedRing)
+                                            AndroidSecurity.saveOfflineCache(
+                                                activity,
+                                                email,
+                                                saltB64,
+                                                wrappedVaultKey,
+                                                AegisCrypto.createCanary(currentUnlockedRing),
+                                                mergeRes.records,
+                                                lastPullSince,
+                                            )
+                                            pendingBackupBundle = null
+                                            backupMasterPw = ""
+                                            backupSecretKey = ""
+                                            toastMsg = "已合并冷备份：新增/更新 ${mergeRes.changedItemIds.size} 条记录"
+                                        } catch (e: Exception) {
+                                            toastMsg = "合并导入失败：${e.message ?: "请检查主密码与 Secret Key"}"
+                                        } finally {
+                                            backupMasterPw = ""
+                                            backupImportBusy = false
+                                        }
+                                    }
+                                },
+                            ) {
+                                Text(if (backupImportBusy) "处理中..." else "合并")
+                            }
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            enabled = !backupImportBusy,
+                            onClick = {
+                                pendingBackupBundle = null
+                                backupMasterPw = ""
+                                backupSecretKey = ""
+                            },
+                        ) {
+                            Text("取消")
+                        }
+                    },
+                )
             }
 
             // Large Type Password Dialog

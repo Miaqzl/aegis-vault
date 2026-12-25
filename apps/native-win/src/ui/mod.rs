@@ -10,8 +10,8 @@ pub mod vault_view;
 use crate::crypto::AuthOnlyBundle;
 use crate::i18n::{t, tf, Lang};
 use crate::models::{
-    ApprovalRequestHandle, BreachHit, CustomField, LockoutState, PasswordHistoryEntry,
-    StoredEncryptedRecord, VaultMeta, VaultServiceSummary, DEFAULT_SYNC_URL,
+    ApprovalRequestHandle, BreachHit, ColdBackupBundle, CustomField, LockoutState,
+    PasswordHistoryEntry, StoredEncryptedRecord, VaultMeta, VaultServiceSummary, DEFAULT_SYNC_URL,
 };
 use crate::password_tools;
 use crate::ui::components::{icon_svg, Icon};
@@ -98,6 +98,28 @@ fn bg_sentinel_stream() -> impl iced::futures::Stream<Item = Message> {
 pub enum AuthMode {
     Create,
     Restore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreSource {
+    Server,
+    LocalBackup,
+}
+
+pub struct PendingBackupImport {
+    pub file_name: String,
+    pub bundle: ColdBackupBundle,
+    pub same_vault_key: bool,
+    pub master_pw_input: String,
+    pub secret_key_input: String,
+    pub error: Option<String>,
+}
+
+impl Drop for PendingBackupImport {
+    fn drop(&mut self) {
+        self.master_pw_input.zeroize();
+        self.secret_key_input.zeroize();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -310,9 +332,15 @@ pub struct AegisApp {
 
     // Auth inputs
     pub auth_mode: AuthMode,
+    pub restore_source: RestoreSource,
+    pub restore_backup_name: Option<String>,
+    pub restore_backup_bundle: Option<ColdBackupBundle>,
     pub email_input: String,
     pub secret_key_input: String,
     pub master_pw_input: String,
+    pub master_pw_confirm_input: String,
+    pub show_master_pw: bool,
+    pub show_master_pw_confirm: bool,
     pub server_url_input: String,
     pub local_only_opt: bool,
     pub allow_insecure_local_opt: bool,
@@ -321,6 +349,13 @@ pub struct AegisApp {
     pub busy: bool,
     pub show_vkb: bool,
     pub vkb_keys: Vec<char>,
+
+    // Shamir 2-of-3 recovery (Auth + Settings)
+    pub show_shamir_recovery: bool,
+    pub shamir_shard1_input: String,
+    pub shamir_shard2_input: String,
+    pub shamir_recovery_error: Option<String>,
+    pub shamir_recovered_sk: Option<String>,
 
     // Remote phone login (X25519 v2)
     pub remote_login_pending: bool,
@@ -370,6 +405,7 @@ pub struct AegisApp {
     pub rekey_new_pw: String,
     pub duress_pw_input: String,
     pub shamir_shares: Vec<String>,
+    pub pending_backup_import: Option<PendingBackupImport>,
 }
 
 #[derive(Debug, Clone)]
@@ -383,9 +419,21 @@ pub enum Message {
 
     // Auth
     SetAuthMode(AuthMode),
+    SetRestoreSource(RestoreSource),
+    PickRestoreBackupFile,
     EmailChanged(String),
     SecretKeyChanged(String),
     MasterPwChanged(String),
+    MasterPwConfirmChanged(String),
+    ToggleShowMasterPw,
+    ToggleShowMasterPwConfirm,
+    CopyAuthSecretKey,
+    DownloadEmergencyKit,
+    ToggleShamirRecovery,
+    ShamirShard1Changed(String),
+    ShamirShard2Changed(String),
+    SubmitShamirRecovery,
+    WipeRecoveredSecretKey,
     ServerUrlChanged(String),
     ToggleLocalOnlyOpt(bool),
     ToggleAllowInsecureOpt(bool),
@@ -521,6 +569,12 @@ pub enum Message {
     SubmitDuressPassword,
     GenerateShamir,
     ExportColdBackup,
+    PickSettingsImportBackup,
+    ImportBackupPwChanged(String),
+    ImportBackupSkChanged(String),
+    ConfirmImportColdBackupMerge,
+    ConfirmImportColdBackupReplace,
+    CancelImportColdBackup,
     ColdBackupFinished {
         epoch: u64,
         outcome: ColdBackupOutcome,
@@ -629,9 +683,15 @@ impl AegisApp {
             remote_login_poll_inflight: false,
             storage_error: None,
             auth_mode: AuthMode::Create,
+            restore_source: RestoreSource::Server,
+            restore_backup_name: None,
+            restore_backup_bundle: None,
             email_input: meta.as_ref().map(|m| m.email.clone()).unwrap_or_default(),
             secret_key_input: password_tools::generate_secret_key(),
             master_pw_input: String::new(),
+            master_pw_confirm_input: String::new(),
+            show_master_pw: false,
+            show_master_pw_confirm: false,
             server_url_input: server_url.clone(),
             local_only_opt: local_only,
             allow_insecure_local_opt: allow_insecure,
@@ -640,6 +700,11 @@ impl AegisApp {
             busy: false,
             show_vkb: false,
             vkb_keys: shuffled_keypad(),
+            show_shamir_recovery: false,
+            shamir_shard1_input: String::new(),
+            shamir_shard2_input: String::new(),
+            shamir_recovery_error: None,
+            shamir_recovered_sk: None,
             remote_login_pending: false,
             remote_login_handle: None,
             remote_login_priv: None,
@@ -687,6 +752,7 @@ impl AegisApp {
             rekey_new_pw: String::new(),
             duress_pw_input: String::new(),
             shamir_shares: Vec::new(),
+            pending_backup_import: None,
         };
 
         (app, open_task.then(move |id| extract_hwnd_task(id, false)))

@@ -1,11 +1,12 @@
 use crate::i18n::{t, tf};
-use crate::ui::components::{icon_svg, status_pill, Icon};
+use crate::password_tools;
+use crate::ui::components::{icon_svg, progress_bar, status_pill, Icon};
 use crate::ui::spring::error_shake_offset;
 use crate::ui::theme::{
     badge_box_style, card_style, input_style, panel_bg, pill_ghost_btn, pill_primary_btn,
     pill_tonal_btn, sidebar_border_style, swatch_dot_style, M3Seed, Palette,
 };
-use crate::ui::{AegisApp, AuthMode, Message};
+use crate::ui::{AegisApp, AuthMode, Message, RestoreSource};
 use iced::widget::{
     button, checkbox, column, container, row, scrollable, text, text_input, Column, Row, Space,
 };
@@ -245,6 +246,7 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
                 ]
                 .spacing(5),
             );
+            col = col.push(view_shamir_recovery_panel(app, p));
         }
 
         // Strict OPSEC: zero hint about duress passcode on lock screen!
@@ -253,15 +255,31 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
                 text(t(lang, "auth.master_pw_label"))
                     .size(12)
                     .color(p.text_muted),
-                text_input(
-                    t(lang, "auth.master_pw_unlock_placeholder"),
-                    &app.master_pw_input
-                )
-                .secure(true)
-                .padding([10, 14])
-                .style(input_style(p, err_flash))
-                .on_input(Message::MasterPwChanged)
-                .on_submit(Message::SubmitUnlock),
+                row![
+                    text_input(
+                        t(lang, "auth.master_pw_unlock_placeholder"),
+                        &app.master_pw_input
+                    )
+                    .secure(!app.show_master_pw)
+                    .padding([10, 14])
+                    .style(input_style(p, err_flash))
+                    .on_input(Message::MasterPwChanged)
+                    .on_submit(Message::SubmitUnlock),
+                    button(icon_svg(
+                        if app.show_master_pw {
+                            Icon::EyeOff
+                        } else {
+                            Icon::Eye
+                        },
+                        15.0,
+                        p.text_muted
+                    ))
+                    .padding([10, 11])
+                    .style(pill_ghost_btn(p, app.show_master_pw))
+                    .on_press(Message::ToggleShowMasterPw),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
             ]
             .spacing(5),
         );
@@ -356,18 +374,86 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
         );
         col = col.push(tabs);
 
-        col = col.push(
-            column![
-                text(t(lang, "auth.email_label"))
-                    .size(12)
-                    .color(p.text_muted),
-                text_input(t(lang, "auth.email_placeholder"), &app.email_input)
-                    .padding([10, 14])
-                    .style(input_style(p, false))
-                    .on_input(Message::EmailChanged),
-            ]
-            .spacing(4),
-        );
+        if app.auth_mode == AuthMode::Restore {
+            let source_tabs = container(
+                row![
+                    button(text(t(lang, "auth.restore_source_server")).size(12))
+                        .width(Length::Fill)
+                        .padding([7, 10])
+                        .style(pill_ghost_btn(
+                            p,
+                            app.restore_source == RestoreSource::Server
+                        ))
+                        .on_press(Message::SetRestoreSource(RestoreSource::Server)),
+                    button(text(t(lang, "auth.restore_source_backup")).size(12))
+                        .width(Length::Fill)
+                        .padding([7, 10])
+                        .style(pill_ghost_btn(
+                            p,
+                            app.restore_source == RestoreSource::LocalBackup
+                        ))
+                        .on_press(Message::SetRestoreSource(RestoreSource::LocalBackup)),
+                ]
+                .spacing(6),
+            )
+            .padding(4)
+            .style(badge_box_style(p.surface_rail, 10.0));
+            col = col.push(source_tabs);
+
+            if app.restore_source == RestoreSource::LocalBackup {
+                let selected_info: Element<'a, Message> = if let (Some(name), Some(bundle)) =
+                    (&app.restore_backup_name, &app.restore_backup_bundle)
+                {
+                    status_pill(
+                        tf(
+                            lang,
+                            "auth.backup_selected",
+                            &[name, &bundle.records.len().to_string()],
+                        ),
+                        p.success,
+                        p.success_bg,
+                    )
+                } else {
+                    text(t(lang, "auth.backup_file_label"))
+                        .size(12)
+                        .color(p.text_muted)
+                        .into()
+                };
+                col = col.push(
+                    column![
+                        selected_info,
+                        button(
+                            row![
+                                icon_svg(Icon::Upload, 15.0, p.on_primary_container),
+                                text(t(lang, "auth.backup_pick_btn")).size(13),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        )
+                        .width(Length::Fill)
+                        .padding([10, 14])
+                        .style(pill_tonal_btn(p))
+                        .on_press(Message::PickRestoreBackupFile),
+                    ]
+                    .spacing(6),
+                );
+            }
+        }
+
+        if app.auth_mode == AuthMode::Create || app.restore_source == RestoreSource::Server {
+            col = col.push(
+                column![
+                    text(t(lang, "auth.email_label"))
+                        .size(12)
+                        .color(p.text_muted),
+                    text_input(t(lang, "auth.email_placeholder"), &app.email_input)
+                        .padding([10, 14])
+                        .style(input_style(p, false))
+                        .on_input(Message::EmailChanged),
+                ]
+                .spacing(4),
+            );
+        }
 
         if app.auth_mode == AuthMode::Create {
             col = col.push(
@@ -389,8 +475,33 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
                             .on_press(Message::RegenerateSecretKey),
                     ]
                     .spacing(8),
+                    row![
+                        button(
+                            row![
+                                icon_svg(Icon::Copy, 14.0, p.on_primary_container),
+                                text(t(lang, "auth.secret_key_copy")).size(12),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([7, 12])
+                        .style(pill_tonal_btn(p))
+                        .on_press(Message::CopyAuthSecretKey),
+                        button(
+                            row![
+                                icon_svg(Icon::Download, 14.0, p.text),
+                                text(t(lang, "auth.emergency_kit_btn")).size(12),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([7, 12])
+                        .style(pill_ghost_btn(p, false))
+                        .on_press(Message::DownloadEmergencyKit),
+                    ]
+                    .spacing(8),
                 ]
-                .spacing(4),
+                .spacing(6),
             );
         } else {
             col = col.push(
@@ -409,6 +520,7 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
                 ]
                 .spacing(4),
             );
+            col = col.push(view_shamir_recovery_panel(app, p));
         }
 
         col = col.push(
@@ -416,20 +528,125 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
                 text(t(lang, "auth.master_pw_setup_label"))
                     .size(12)
                     .color(p.text_muted),
-                text_input(
-                    t(lang, "auth.master_pw_setup_placeholder"),
-                    &app.master_pw_input
-                )
-                .secure(true)
-                .padding([10, 14])
-                .style(input_style(p, err_flash))
-                .on_input(Message::MasterPwChanged)
-                .on_submit(Message::SubmitAuthSetup),
+                row![
+                    text_input(
+                        t(lang, "auth.master_pw_setup_placeholder"),
+                        &app.master_pw_input
+                    )
+                    .secure(!app.show_master_pw)
+                    .padding([10, 14])
+                    .style(input_style(p, err_flash))
+                    .on_input(Message::MasterPwChanged)
+                    .on_submit(Message::SubmitAuthSetup),
+                    button(icon_svg(
+                        if app.show_master_pw {
+                            Icon::EyeOff
+                        } else {
+                            Icon::Eye
+                        },
+                        15.0,
+                        p.text_muted
+                    ))
+                    .padding([10, 11])
+                    .style(pill_ghost_btn(p, app.show_master_pw))
+                    .on_press(Message::ToggleShowMasterPw),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
             ]
             .spacing(4),
         );
 
         if app.auth_mode == AuthMode::Create {
+            if !app.master_pw_input.is_empty() {
+                let (score, bits, crack) =
+                    password_tools::evaluate_strength(&app.master_pw_input, lang);
+                let (strength_col, score_key) = match score {
+                    0..=1 => (p.danger, "vault.strength_weak"),
+                    2 => (p.warning, "vault.strength_fair"),
+                    3 => (p.success, "vault.strength_strong"),
+                    _ => (p.success, "vault.strength_very_strong"),
+                };
+                let frac = (score as f32 + 1.0) / 5.0;
+                col = col.push(
+                    column![
+                        row![
+                            status_pill(
+                                tf(
+                                    lang,
+                                    "gen.strength_meta",
+                                    &[t(lang, score_key), &bits.to_string(), crack]
+                                ),
+                                strength_col,
+                                p.surface_rail,
+                            ),
+                            Space::with_width(Length::Fill),
+                            if app.master_pw_input.len() < 8 {
+                                text(t(lang, "auth.pw_min_len_hint"))
+                                    .size(11)
+                                    .color(p.danger)
+                            } else {
+                                text("").size(11)
+                            },
+                        ]
+                        .align_y(Alignment::Center),
+                        progress_bar(frac, strength_col, p.border_subtle, 5.0),
+                    ]
+                    .spacing(5),
+                );
+            }
+
+            let pw_mismatch = !app.master_pw_confirm_input.is_empty()
+                && app.master_pw_confirm_input != app.master_pw_input;
+            let pw_matched = !app.master_pw_confirm_input.is_empty()
+                && app.master_pw_confirm_input == app.master_pw_input;
+            col = col.push(
+                column![
+                    row![
+                        text(t(lang, "auth.master_pw_confirm_label"))
+                            .size(12)
+                            .color(p.text_muted),
+                        Space::with_width(Length::Fill),
+                        if pw_mismatch {
+                            text(t(lang, "auth.err_pw_mismatch"))
+                                .size(11)
+                                .color(p.danger)
+                        } else if pw_matched {
+                            text(t(lang, "auth.pw_match_ok")).size(11).color(p.success)
+                        } else {
+                            text("").size(11)
+                        },
+                    ]
+                    .align_y(Alignment::Center),
+                    row![
+                        text_input(
+                            t(lang, "auth.master_pw_confirm_placeholder"),
+                            &app.master_pw_confirm_input
+                        )
+                        .secure(!app.show_master_pw_confirm)
+                        .padding([10, 14])
+                        .style(input_style(p, pw_mismatch || err_flash))
+                        .on_input(Message::MasterPwConfirmChanged)
+                        .on_submit(Message::SubmitAuthSetup),
+                        button(icon_svg(
+                            if app.show_master_pw_confirm {
+                                Icon::EyeOff
+                            } else {
+                                Icon::Eye
+                            },
+                            15.0,
+                            p.text_muted
+                        ))
+                        .padding([10, 11])
+                        .style(pill_ghost_btn(p, app.show_master_pw_confirm))
+                        .on_press(Message::ToggleShowMasterPwConfirm),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(4),
+            );
+
             col = col.push(
                 checkbox(t(lang, "auth.local_only_opt"), app.local_only_opt)
                     .size(16)
@@ -438,7 +655,9 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
             );
         }
 
-        if !app.local_only_opt || app.auth_mode == AuthMode::Restore {
+        if (app.auth_mode == AuthMode::Create && !app.local_only_opt)
+            || (app.auth_mode == AuthMode::Restore && app.restore_source == RestoreSource::Server)
+        {
             col = col.push(
                 column![
                     text(t(lang, "auth.server_label"))
@@ -471,15 +690,20 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
             "auth.setup_busy"
         } else if app.auth_mode == AuthMode::Create {
             "auth.create_submit"
+        } else if app.restore_source == RestoreSource::LocalBackup {
+            "auth.backup_restore_submit"
         } else {
             "auth.restore_submit"
         };
+        let create_blocked = app.auth_mode == AuthMode::Create
+            && (app.master_pw_input.len() < 8
+                || app.master_pw_input != app.master_pw_confirm_input);
         col = col.push(
             button(text(t(lang, submit_key)).size(14))
                 .width(Length::Fill)
                 .padding([11, 18])
                 .style(pill_primary_btn(p))
-                .on_press_maybe(if app.busy {
+                .on_press_maybe(if app.busy || create_blocked {
                     None
                 } else {
                     Some(Message::SubmitAuthSetup)
@@ -567,6 +791,78 @@ fn view_virtual_keypad<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message
     ]);
     container(rows)
         .padding(8)
+        .style(badge_box_style(p.surface_rail, 10.0))
+        .into()
+}
+
+fn view_shamir_recovery_panel<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
+    let lang = app.lang;
+    let toggle_btn = button(
+        row![
+            icon_svg(Icon::Key, 13.0, p.primary),
+            text(t(
+                lang,
+                if app.show_shamir_recovery {
+                    "auth.shamir_hide"
+                } else {
+                    "auth.shamir_toggle"
+                }
+            ))
+            .size(12)
+            .color(p.primary),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    )
+    .padding([5, 8])
+    .style(pill_ghost_btn(p, app.show_shamir_recovery))
+    .on_press(Message::ToggleShamirRecovery);
+
+    if !app.show_shamir_recovery {
+        return toggle_btn.into();
+    }
+
+    let mut panel = Column::new()
+        .spacing(8)
+        .push(toggle_btn)
+        .push(
+            text_input(
+                t(lang, "auth.shamir_shard1_placeholder"),
+                &app.shamir_shard1_input,
+            )
+            .padding([8, 12])
+            .style(input_style(p, false))
+            .on_input(Message::ShamirShard1Changed),
+        )
+        .push(
+            text_input(
+                t(lang, "auth.shamir_shard2_placeholder"),
+                &app.shamir_shard2_input,
+            )
+            .padding([8, 12])
+            .style(input_style(p, false))
+            .on_input(Message::ShamirShard2Changed)
+            .on_submit(Message::SubmitShamirRecovery),
+        )
+        .push(
+            button(text(t(lang, "auth.shamir_recover_btn")).size(12))
+                .padding([8, 14])
+                .style(pill_tonal_btn(p))
+                .on_press(Message::SubmitShamirRecovery),
+        );
+
+    if let Some(ref err) = app.shamir_recovery_error {
+        panel = panel.push(
+            container(text(err).size(11).color(p.danger))
+                .width(Length::Fill)
+                .padding([7, 10])
+                .style(badge_box_style(p.danger_bg, 8.0)),
+        );
+    }
+
+    container(panel)
+        .width(Length::Fill)
+        .padding(10)
         .style(badge_box_style(p.surface_rail, 10.0))
         .into()
 }
