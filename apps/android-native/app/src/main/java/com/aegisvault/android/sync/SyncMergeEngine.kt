@@ -42,6 +42,7 @@ object SyncMergeEngine {
         local: List<CloudVaultRecord>,
         remote: List<CloudVaultRecord>,
         ring: DerivedKeyRing,
+        protectedItemIds: Set<String> = emptySet(),
     ): MergeRecordsResult {
         if (remote.isEmpty()) {
             return MergeRecordsResult(records = local, changed = false, maxAcceptedUpdatedAt = 0L)
@@ -54,6 +55,7 @@ object SyncMergeEngine {
         var maxAcceptedUpdatedAt = 0L
 
         for (sr in remote) {
+            if (sr.itemId in protectedItemIds) continue
             val (srShred, srInnerTs) = inspectAuthenticatedRecord(sr, ring) ?: continue
             val normalized = if (srShred) sr.copy(deleted = true) else sr
             val existing = map[sr.itemId]

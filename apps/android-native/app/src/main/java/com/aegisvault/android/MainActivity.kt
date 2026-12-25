@@ -1,6 +1,10 @@
 package com.aegisvault.android
 
+import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.compose.setContent
@@ -53,7 +57,11 @@ import com.aegisvault.android.net.SessionRevokedException
 import com.aegisvault.android.net.SyncConflictException
 import com.aegisvault.android.net.UnauthorizedException
 import com.aegisvault.android.security.AndroidSecurity
+import com.aegisvault.android.sync.OutboxEntry
+import com.aegisvault.android.sync.SyncBannerKind
+import com.aegisvault.android.sync.SyncConflictNotice
 import com.aegisvault.android.sync.SyncMergeEngine
+import com.aegisvault.android.sync.WriteOutbox
 import com.aegisvault.android.ui.ClipboardProgressBanner
 import com.aegisvault.android.ui.ColorCodedPasswordText
 import com.aegisvault.android.ui.LargeTypePasswordDialog
@@ -64,9 +72,13 @@ import com.aegisvault.android.ui.TotpCountdownRing
 import com.aegisvault.android.ui.brandBadge
 import com.aegisvault.android.ui.m3Tokens
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -223,6 +235,10 @@ fun AegisAndroidM3App(
     var token by remember { mutableStateOf<String?>(null) }
     var cachedRecords by remember { mutableStateOf<List<CloudVaultRecord>>(emptyList()) }
     var services by remember { mutableStateOf<List<AndroidServiceSummary>>(emptyList()) }
+    var pendingOutbox by remember { mutableStateOf<List<OutboxEntry>>(emptyList()) }
+    var recentlySyncedCount by remember { mutableIntStateOf(0) }
+    val syncMutex = remember { Mutex() }
+    val reconnectTrigger = remember { Channel<Unit>(Channel.CONFLATED) }
     var pendingApprovals by remember { mutableStateOf<List<PendingApprovalItem>>(emptyList()) }
     var securityEvents by remember { mutableStateOf<List<SecurityEventItem>>(emptyList()) }
     var sessionVersion by remember { mutableIntStateOf(1) }
@@ -252,16 +268,31 @@ fun AegisAndroidM3App(
         val localCache = AndroidSecurity.loadOfflineCache(activity)
         val sameAccount = localCache != null && localCache.email.equals(email.trim(), ignoreCase = true)
         val localCached = if (sameAccount) localCache!!.records else emptyList()
+        val outboxData = AndroidSecurity.loadWriteOutbox(activity)
+        val loadedOutbox = if (outboxData != null && outboxData.email.equals(email.trim(), ignoreCase = true)) {
+            outboxData.entries
+        } else {
+            emptyList()
+        }
+        val reconciledLocal = WriteOutbox.reconcileRecordsWithOutbox(localCached, loadedOutbox)
+        val protectedIds = loadedOutbox.mapTo(HashSet()) { it.itemId }
         val nextCursor: Long
         val recs = if (initialRecords != null) {
-            val mergeRes = mergeAuthenticatedRecords(localCached, initialRecords, unlockedRing)
+            val mergeRes = mergeAuthenticatedRecords(
+                reconciledLocal,
+                initialRecords,
+                unlockedRing,
+                protectedItemIds = protectedIds,
+            )
             nextCursor = mergeRes.maxAcceptedUpdatedAt
             mergeRes.records
         } else {
             nextCursor = if (sameAccount) localCache!!.lastPullSince else 0L
-            localCached
+            reconciledLocal
         }
         lastPullSince = nextCursor
+        pendingOutbox = loadedOutbox
+        recentlySyncedCount = 0
         cachedRecords = recs
         services = parseSummaries(recs, unlockedRing)
         ring = unlockedRing
@@ -387,6 +418,283 @@ fun AegisAndroidM3App(
         }
     }
 
+    // Auto-clear "synced" banner after 4s
+    LaunchedEffect(recentlySyncedCount) {
+        if (recentlySyncedCount > 0) {
+            delay(4000)
+            recentlySyncedCount = 0
+        }
+    }
+
+    fun showConflictToast(conflicts: List<SyncConflictNotice>) {
+        if (conflicts.isEmpty()) return
+        val firstWithCopy = conflicts.firstOrNull { !it.conflictCopyTitle.isNullOrBlank() }
+        toastMsg = when {
+            conflicts.size == 1 && firstWithCopy != null ->
+                "检测到多端冲突：已保留云端最新版本，离线修改已另存为「${firstWithCopy.conflictCopyTitle}」"
+            conflicts.size > 1 && firstWithCopy != null ->
+                "检测到 ${conflicts.size} 项多端冲突：已保留云端最新版本，并将离线修改另存为冲突副本"
+            else ->
+                "检测到多端冲突：云端已有更新版本，已保留云端最新记录"
+        }
+    }
+
+    /**
+     * Replays all queued encrypted outbox entries BEFORE pulling remote deltas.
+     * Guarded by `syncMutex` so background loop, manual sync, and network callbacks never double-push.
+     * Returns synced service count on success, or null if stopped by a network error.
+     */
+    suspend fun replayOutboxAndPull(
+        r: DerivedKeyRing,
+        fullPull: Boolean = false,
+        showSyncedBannerOnFlush: Boolean = true,
+    ): Int? = syncMutex.withLock {
+        val hadOfflineBanner = offlineMode
+        val startingOutbox = pendingOutbox
+        val replayRes = WriteOutbox.replayOutbox(
+            initialOutbox = startingOutbox,
+            initialRecords = cachedRecords,
+            ring = r,
+            pushEntry = { entry ->
+                withValidToken(r) { client, t ->
+                    client.pushEnvelope(t, entry.itemId, entry.envelope, entry.baseRevision, entry.deleted)
+                }
+            },
+            pullLatestForConflict = { conflictId ->
+                val cursor = lastPullSince
+                withValidToken(r) { client, t ->
+                    val delta = client.pullAllRecords(t, cursor)
+                    if (cursor > 0L && (delta.isEmpty() || delta.none { it.itemId == conflictId })) {
+                        client.pullAllRecords(t, 0L)
+                    } else {
+                        delta
+                    }
+                }
+            },
+            onEntryAcknowledged = { pushed, acceptedRev ->
+                val updated = WriteOutbox.acknowledgePushedEntry(pendingOutbox, pushed, acceptedRev)
+                pendingOutbox = updated
+                AndroidSecurity.saveWriteOutbox(activity, email, updated)
+            },
+            onEntryConflicted = { conflicted, conflictCopy ->
+                var updated = WriteOutbox.removeByItemId(pendingOutbox, conflicted.itemId)
+                if (conflictCopy != null) {
+                    updated = WriteOutbox.coalesce(updated, conflictCopy)
+                }
+                pendingOutbox = updated
+                AndroidSecurity.saveWriteOutbox(activity, email, updated)
+            },
+        )
+
+        if (replayRes.conflicts.isNotEmpty()) {
+            showConflictToast(replayRes.conflicts)
+        }
+
+        if (replayRes.stoppedByNetworkError) {
+            offlineMode = true
+            if (replayRes.changedItemIds.isNotEmpty() || replayRes.pulledServerRecords.isNotEmpty()) {
+                val protectedIds = pendingOutbox.mapTo(HashSet()) { it.itemId }
+                val currentServices = services
+                val currentCursor = lastPullSince
+                val computed = withContext(Dispatchers.Default) {
+                    val mr = mergeAuthenticatedRecords(
+                        replayRes.updatedRecords,
+                        replayRes.pulledServerRecords,
+                        r,
+                        protectedItemIds = protectedIds,
+                    )
+                    val allChanged = LinkedHashSet<String>().apply {
+                        addAll(replayRes.changedItemIds)
+                        addAll(mr.changedItemIds)
+                    }
+                    val nextC = maxOf(currentCursor, mr.maxAcceptedUpdatedAt)
+                    val parsed = if (allChanged.isNotEmpty()) {
+                        patchSummaries(currentServices, mr.records, allChanged, r)
+                    } else {
+                        currentServices
+                    }
+                    AndroidSecurity.saveOfflineCache(
+                        activity,
+                        email,
+                        saltB64,
+                        wrappedVaultKey,
+                        AegisCrypto.createCanary(r),
+                        mr.records,
+                        nextC,
+                    )
+                    Triple(mr.records, parsed, nextC)
+                }
+                lastPullSince = computed.third
+                cachedRecords = computed.first
+                services = computed.second
+            }
+            return@withLock null
+        }
+
+        val pullCursor = if (fullPull) 0L else lastPullSince
+        val remoteRecs = withValidToken(r) { client, t ->
+            client.pullAllRecords(t, pullCursor)
+        }
+        offlineMode = false
+        lastSyncAtMs = System.currentTimeMillis()
+
+        val combinedRemote = if (replayRes.pulledServerRecords.isEmpty()) {
+            remoteRecs
+        } else {
+            val map = LinkedHashMap<String, CloudVaultRecord>()
+            for (sr in replayRes.pulledServerRecords) map[sr.itemId] = sr
+            for (sr in remoteRecs) map[sr.itemId] = sr
+            map.values.toList()
+        }
+
+        val protectedIds = pendingOutbox.mapTo(HashSet()) { it.itemId }
+        val currentServices = services
+        val baseCursor = if (fullPull) 0L else lastPullSince
+        val computed = withContext(Dispatchers.Default) {
+            val mr = mergeAuthenticatedRecords(
+                replayRes.updatedRecords,
+                combinedRemote,
+                r,
+                protectedItemIds = protectedIds,
+            )
+            val allChanged = LinkedHashSet<String>().apply {
+                addAll(replayRes.changedItemIds)
+                addAll(mr.changedItemIds)
+            }
+            val nextC = if (fullPull) mr.maxAcceptedUpdatedAt else maxOf(baseCursor, mr.maxAcceptedUpdatedAt)
+            val parsed = if (allChanged.isNotEmpty()) {
+                patchSummaries(currentServices, mr.records, allChanged, r)
+            } else {
+                null
+            }
+            if (allChanged.isNotEmpty() || nextC > baseCursor || (fullPull && nextC > 0L)) {
+                AndroidSecurity.saveOfflineCache(
+                    activity,
+                    email,
+                    saltB64,
+                    wrappedVaultKey,
+                    AegisCrypto.createCanary(r),
+                    mr.records,
+                    nextC,
+                )
+            }
+            Triple(mr.records, parsed, nextC)
+        }
+        lastPullSince = computed.third
+        if (computed.second != null) {
+            cachedRecords = computed.first
+            services = computed.second!!
+        }
+        if (showSyncedBannerOnFlush && replayRes.syncedCount > 0 && pendingOutbox.isEmpty() && (hadOfflineBanner || startingOutbox.isNotEmpty())) {
+            recentlySyncedCount = replayRes.syncedCount
+        }
+        services.size
+    }
+
+    /**
+     * Unified local-first mutation path for editor save, favorite, delete, restore, and shred.
+     * Immediately encrypts and persists changes locally, then syncs online or keeps queued for reconnect.
+     */
+    suspend fun commitLocalFirstMutation(
+        r: DerivedKeyRing,
+        itemId: String,
+        payloadJson: String,
+        baseRevision: Long,
+        deleted: Boolean,
+        onlineSuccessToast: String,
+        offlineQueuedToast: String,
+        onAfterLocalApply: () -> Unit = {},
+    ) {
+        val now = System.currentTimeMillis()
+        val encrypted = withContext(Dispatchers.Default) {
+            AegisCrypto.encryptEnvelope(payloadJson, itemId, r)
+        }
+        val entry = OutboxEntry(
+            itemId = itemId,
+            envelope = encrypted,
+            baseRevision = baseRevision,
+            deleted = deleted,
+            updatedAt = now,
+        )
+        val nextOutbox = WriteOutbox.coalesce(pendingOutbox, entry)
+        val nextRecords = WriteOutbox.applyEntryToRecords(cachedRecords, entry)
+        val nextServices = withContext(Dispatchers.Default) {
+            patchSummaries(services, nextRecords, setOf(itemId), r)
+        }
+        pendingOutbox = nextOutbox
+        cachedRecords = nextRecords
+        services = nextServices
+        onAfterLocalApply()
+
+        val cursorSnapshot = lastPullSince
+        withContext(Dispatchers.IO) {
+            AndroidSecurity.saveWriteOutbox(activity, email, nextOutbox)
+            AndroidSecurity.saveOfflineCache(
+                activity,
+                email,
+                saltB64,
+                wrappedVaultKey,
+                AegisCrypto.createCanary(r),
+                nextRecords,
+                cursorSnapshot,
+            )
+        }
+
+        if (offlineMode) {
+            toastMsg = offlineQueuedToast
+            return
+        }
+
+        try {
+            val count = replayOutboxAndPull(r, fullPull = false, showSyncedBannerOnFlush = false)
+            if (count == null) {
+                toastMsg = offlineQueuedToast
+            } else if (toastMsg == null || !toastMsg!!.startsWith("检测到多端冲突")) {
+                toastMsg = onlineSuccessToast
+            }
+        } catch (_: SessionRevokedException) {
+            // Vault already locked by withValidToken
+        } catch (_: AccountLoginLockedException) {
+            // Vault already locked by withValidToken
+        } catch (_: Exception) {
+            offlineMode = true
+            toastMsg = offlineQueuedToast
+        }
+    }
+
+    // Register Android ConnectivityManager callback while unlocked to trigger prompt outbox replay on reconnect
+    DisposableEffect(ring, serverUrl) {
+        if (ring == null) {
+            onDispose { }
+        } else {
+            val cm = activity.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    reconnectTrigger.trySend(Unit)
+                }
+
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                        reconnectTrigger.trySend(Unit)
+                    }
+                }
+            }
+            val registered = try {
+                cm?.registerDefaultNetworkCallback(callback)
+                cm != null
+            } catch (_: Exception) {
+                false
+            }
+            onDispose {
+                if (registered) {
+                    try {
+                        cm?.unregisterNetworkCallback(callback)
+                    } catch (_: Exception) {}
+                }
+            }
+        }
+    }
+
     fun copyTracked(label: String, secret: String) {
         AndroidSecurity.copySensitiveClipboard(activity, label, secret, 20)
         clipboardSeconds = 20
@@ -411,7 +719,7 @@ fun AegisAndroidM3App(
                 return@LaunchedEffect
             } catch (_: Exception) {
                 offlineMode = true
-                delay(3000)
+                withTimeoutOrNull(3000L) { reconnectTrigger.receive() }
                 continue
             }
 
@@ -434,42 +742,17 @@ fun AegisAndroidM3App(
                 // Non-fatal: custom sync servers without approval routes still sync vault normally
             }
 
-            // 2. Independent authenticated incremental vault pull (short-circuits on empty delta!)
+            // 2. Replay queued encrypted outbox entries BEFORE pulling remote deltas
             try {
-                val currentCursor = lastPullSince
-                val remoteRecs = withContext(Dispatchers.IO) { client.pullAllRecords(activeTok, currentCursor) }
-                offlineMode = false
-                lastSyncAtMs = System.currentTimeMillis()
-                if (remoteRecs.isNotEmpty()) {
-                    val currentLocal = cachedRecords
-                    val currentServices = services
-                    val computed = withContext(Dispatchers.Default) {
-                        val mergeResult = mergeAuthenticatedRecords(currentLocal, remoteRecs, r)
-                        val nextCursor = maxOf(currentCursor, mergeResult.maxAcceptedUpdatedAt)
-                        val parsed = if (mergeResult.hasChanges) {
-                            patchSummaries(
-                                currentServices,
-                                mergeResult.records,
-                                mergeResult.changedItemIds,
-                                r,
-                            )
-                        } else {
-                            null
-                        }
-                        if (mergeResult.hasChanges || nextCursor > currentCursor) {
-                            val canary = AegisCrypto.createCanary(r)
-                            AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, canary, mergeResult.records, nextCursor)
-                        }
-                        Triple(mergeResult.records, parsed, nextCursor)
-                    }
-                    lastPullSince = computed.third
-                    if (computed.second != null) {
-                        cachedRecords = computed.first
-                        services = computed.second!!
-                    }
+                val synced = replayOutboxAndPull(r, fullPull = false, showSyncedBannerOnFlush = true)
+                if (synced == null) {
+                    offlineMode = true
                 }
             } catch (_: SessionRevokedException) {
                 lockVaultOnRevocation()
+                return@LaunchedEffect
+            } catch (_: AccountLoginLockedException) {
+                lockVaultOnRevocation("账号已处于安全锁定状态，已停止后台同步并锁定密码库")
                 return@LaunchedEffect
             } catch (_: UnauthorizedException) {
                 token = null
@@ -496,7 +779,7 @@ fun AegisAndroidM3App(
                 // Non-fatal if older Worker does not support /api/security/events yet
             }
 
-            delay(3000)
+            withTimeoutOrNull(3000L) { reconnectTrigger.receive() }
         }
     }
 
@@ -868,6 +1151,8 @@ fun AegisAndroidM3App(
                         TextButton(onClick = {
                             AndroidSecurity.clearAccountData(activity)
                             lastPullSince = 0L
+                            pendingOutbox = emptyList()
+                            recentlySyncedCount = 0
                             hasSavedKeyRing = false
                             email = ""
                             secretKey = ""
@@ -1060,16 +1345,31 @@ fun AegisAndroidM3App(
                 .statusBarsPadding(),
         ) {
             Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 10.dp)) {
-                // Offline Encrypted Cache Indicator Banner
-                if (offlineMode) {
+                // Offline Encrypted Cache & Pending Sync Indicator Banner
+                val syncBanner = WriteOutbox.formatSyncBanner(
+                    offlineMode = offlineMode,
+                    pendingCount = pendingOutbox.size,
+                    recentlySyncedCount = recentlySyncedCount,
+                )
+                if (syncBanner != null) {
+                    val bannerBg = when (syncBanner.kind) {
+                        SyncBannerKind.OFFLINE -> m3.secondaryContainer
+                        SyncBannerKind.SYNCING -> m3.tertiaryContainer
+                        SyncBannerKind.SYNCED -> m3.primaryContainer
+                    }
+                    val bannerFg = when (syncBanner.kind) {
+                        SyncBannerKind.OFFLINE -> m3.onSecondaryContainer
+                        SyncBannerKind.SYNCING -> m3.onTertiaryContainer
+                        SyncBannerKind.SYNCED -> m3.onPrimaryContainer
+                    }
                     Surface(
                         shape = RoundedCornerShape(999.dp),
-                        color = m3.secondaryContainer,
+                        color = bannerBg,
                         modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 8.dp),
                     ) {
                         Text(
-                            "离线加密缓存模式 · 联网后自动双向同步",
-                            color = m3.onSecondaryContainer,
+                            syncBanner.text,
+                            color = bannerFg,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
@@ -1132,27 +1432,18 @@ fun AegisAndroidM3App(
                                         val r = ring ?: return@IconButton
                                         scope.launch {
                                             try {
-                                                lastPullSince = 0L
-                                                val recs = withValidToken(r) { client, t ->
-                                                    client.pullAllRecords(t, 0L)
-                                                }
-                                                offlineMode = false
-                                                lastSyncAtMs = System.currentTimeMillis()
-                                                val currentLocal = cachedRecords
-                                                val currentServices = services
-                                                val (merged, parsed, nextCursor) = withContext(Dispatchers.Default) {
-                                                    val mr = mergeAuthenticatedRecords(currentLocal, recs, r)
-                                                    val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, r)
-                                                    val cursor = mr.maxAcceptedUpdatedAt
-                                                    if (mr.hasChanges || cursor > 0L) {
-                                                        AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(r), mr.records, cursor)
+                                                val syncedSize = replayOutboxAndPull(r, fullPull = true, showSyncedBannerOnFlush = true)
+                                                if (syncedSize != null) {
+                                                    if (toastMsg == null || !toastMsg!!.startsWith("检测到多端冲突")) {
+                                                        toastMsg = "已从服务器同步 $syncedSize 条加密记录"
                                                     }
-                                                    Triple(mr.records, p, cursor)
+                                                } else {
+                                                    toastMsg = "同步失败（当前显示离线加密缓存，待同步 ${pendingOutbox.size} 项）"
                                                 }
-                                                lastPullSince = nextCursor
-                                                cachedRecords = merged
-                                                services = parsed
-                                                toastMsg = "已从服务器同步 ${parsed.size} 条加密记录"
+                                            } catch (_: SessionRevokedException) {
+                                                // Already locked
+                                            } catch (_: AccountLoginLockedException) {
+                                                // Already locked
                                             } catch (e: Exception) {
                                                 offlineMode = true
                                                 toastMsg = "同步失败（当前显示离线加密缓存）：${e.message}"
@@ -1907,6 +2198,12 @@ fun AegisAndroidM3App(
                                         Text("上次成功同步", fontSize = 12.sp, color = m3.textMuted)
                                         Text(syncAgeLbl, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = m3.primary)
                                     }
+                                    if (pendingOutbox.isNotEmpty()) {
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                            Text("待同步离线修改", fontSize = 12.sp, color = m3.textMuted)
+                                            Text("${pendingOutbox.size} 项加密队列中", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = m3.onTertiaryContainer)
+                                        }
+                                    }
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                         Text("加密协议校验", fontSize = 12.sp, color = m3.textMuted)
                                         Text("严格 AAD · 防跨条移植已启用", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = m3.success)
@@ -2127,6 +2424,8 @@ fun AegisAndroidM3App(
                                     masterPassword = ""
                                     AndroidSecurity.clearAccountData(activity)
                                     lastPullSince = 0L
+                                    pendingOutbox = emptyList()
+                                    recentlySyncedCount = 0
                                     hasSavedKeyRing = false
                                     usePasswordFallback = true
                                     onKeyRingChanged(null)
@@ -2262,36 +2561,16 @@ fun AegisAndroidM3App(
                             put("favorite", nextFav)
                             put("updatedAt", System.currentTimeMillis())
                         }.toString()
-                        val prevServices = services
-                        // 0ms Optimistic UI update!
-                        services = services.map { if (it.id == svcId) it.copy(favorite = nextFav) else it }
-                        toastMsg = if (nextFav) "已加入星标" else "已取消星标"
                         scope.launch {
-                            try {
-                                val currentCursor = lastPullSince
-                                val recs = withValidToken(currentRing) { client, t ->
-                                    val env = AegisCrypto.encryptEnvelope(payloadStr, svcId, currentRing)
-                                    client.pushEnvelope(t, svcId, env, baseRev, false)
-                                    client.pullAllRecords(t, currentCursor)
-                                }
-                                val currentLocal = cachedRecords
-                                val currentServices = services
-                                val (merged, parsed, nextCursor) = withContext(Dispatchers.Default) {
-                                    val mr = mergeAuthenticatedRecords(currentLocal, recs, currentRing)
-                                    val nextC = maxOf(currentCursor, mr.maxAcceptedUpdatedAt)
-                                    val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, currentRing)
-                                    if (mr.hasChanges || nextC > currentCursor) {
-                                        AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(currentRing), mr.records, nextC)
-                                    }
-                                    Triple(mr.records, p, nextC)
-                                }
-                                lastPullSince = nextCursor
-                                cachedRecords = merged
-                                services = parsed
-                            } catch (e: Exception) {
-                                services = prevServices
-                                toastMsg = "同步失败：${e.message}"
-                            }
+                            commitLocalFirstMutation(
+                                r = currentRing,
+                                itemId = svcId,
+                                payloadJson = payloadStr,
+                                baseRevision = baseRev,
+                                deleted = false,
+                                onlineSuccessToast = if (nextFav) "已加入星标" else "已取消星标",
+                                offlineQueuedToast = if (nextFav) "已离线加入星标，联网后自动同步" else "已离线取消星标，联网后自动同步",
+                            )
                         }
                     }) {
                         Icon(
@@ -2322,47 +2601,24 @@ fun AegisAndroidM3App(
                             }
                             nextObj.put("updatedAt", now)
                             val payloadStr = nextObj.toString()
-                            val prevServices = services
-
-                            // 0ms Optimistic UI update — closes sheet & hides deleted item INSTANTLY!
-                            if (deletingSingleSub) {
-                                selAccIdx = 0
-                                services = services.map {
-                                    if (it.id == svcId) it.copy(accounts = it.accounts.filterNot { a -> a.id == delId }) else it
-                                }
-                                toastMsg = "已删除该子账号"
-                            } else {
-                                detailSheetId = null
-                                services = services.map { if (it.id == svcId) it.copy(trashedAt = now) else it }
-                                toastMsg = "已移入回收站"
-                            }
 
                             scope.launch {
-                                try {
-                                    val currentCursor = lastPullSince
-                                    val recs = withValidToken(currentRing) { client, t ->
-                                        val env = AegisCrypto.encryptEnvelope(payloadStr, svcId, currentRing)
-                                        client.pushEnvelope(t, svcId, env, baseRev, false)
-                                        client.pullAllRecords(t, currentCursor)
-                                    }
-                                    val currentLocal = cachedRecords
-                                    val currentServices = services
-                                    val (merged, parsed, nextCursor) = withContext(Dispatchers.Default) {
-                                        val mr = mergeAuthenticatedRecords(currentLocal, recs, currentRing)
-                                        val nextC = maxOf(currentCursor, mr.maxAcceptedUpdatedAt)
-                                        val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, currentRing)
-                                        if (mr.hasChanges || nextC > currentCursor) {
-                                            AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(currentRing), mr.records, nextC)
+                                commitLocalFirstMutation(
+                                    r = currentRing,
+                                    itemId = svcId,
+                                    payloadJson = payloadStr,
+                                    baseRevision = baseRev,
+                                    deleted = false,
+                                    onlineSuccessToast = if (deletingSingleSub) "已删除该子账号" else "已移入回收站",
+                                    offlineQueuedToast = if (deletingSingleSub) "已离线删除该子账号，联网后自动同步" else "已离线移入回收站，联网后自动同步",
+                                    onAfterLocalApply = {
+                                        if (deletingSingleSub) {
+                                            selAccIdx = 0
+                                        } else {
+                                            detailSheetId = null
                                         }
-                                        Triple(mr.records, p, nextC)
-                                    }
-                                    lastPullSince = nextCursor
-                                    cachedRecords = merged
-                                    services = parsed
-                                } catch (e: Exception) {
-                                    services = prevServices
-                                    toastMsg = "删除同步失败：${e.message}"
-                                }
+                                    },
+                                )
                             }
                         }) {
                             Icon(Icons.Rounded.DeleteOutline, "删除", tint = m3.error)
@@ -2394,37 +2650,17 @@ fun AegisAndroidM3App(
                                             put("trashedAt", JSONObject.NULL)
                                             put("updatedAt", System.currentTimeMillis())
                                         }.toString()
-                                        val prevServices = services
-                                        // 0ms Optimistic UI update!
-                                        detailSheetId = null
-                                        services = services.map { if (it.id == svcId) it.copy(trashedAt = null) else it }
-                                        toastMsg = "已从回收站还原"
                                         scope.launch {
-                                            try {
-                                                val currentCursor = lastPullSince
-                                                val recs = withValidToken(currentRing) { client, t ->
-                                                    val env = AegisCrypto.encryptEnvelope(payloadStr, svcId, currentRing)
-                                                    client.pushEnvelope(t, svcId, env, baseRev, false)
-                                                    client.pullAllRecords(t, currentCursor)
-                                                }
-                                                val currentLocal = cachedRecords
-                                                val currentServices = services
-                                                val (merged, parsed, nextCursor) = withContext(Dispatchers.Default) {
-                                                    val mr = mergeAuthenticatedRecords(currentLocal, recs, currentRing)
-                                                    val nextC = maxOf(currentCursor, mr.maxAcceptedUpdatedAt)
-                                                    val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, currentRing)
-                                                    if (mr.hasChanges || nextC > currentCursor) {
-                                                        AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(currentRing), mr.records, nextC)
-                                                    }
-                                                    Triple(mr.records, p, nextC)
-                                                }
-                                                lastPullSince = nextCursor
-                                                cachedRecords = merged
-                                                services = parsed
-                                            } catch (e: Exception) {
-                                                services = prevServices
-                                                toastMsg = "还原同步失败：${e.message}"
-                                            }
+                                            commitLocalFirstMutation(
+                                                r = currentRing,
+                                                itemId = svcId,
+                                                payloadJson = payloadStr,
+                                                baseRevision = baseRev,
+                                                deleted = false,
+                                                onlineSuccessToast = "已从回收站还原",
+                                                offlineQueuedToast = "已离线还原，联网后自动同步",
+                                                onAfterLocalApply = { detailSheetId = null },
+                                            )
                                         }
                                     },
                                     shape = RoundedCornerShape(999.dp),
@@ -2436,38 +2672,18 @@ fun AegisAndroidM3App(
                                     onClick = {
                                         val svcId = activeDetailSvc.id
                                         val baseRev = activeDetailSvc.revision
-                                        val prevServices = services
-                                        // 0ms Optimistic UI update!
-                                        detailSheetId = null
-                                        services = services.filterNot { it.id == svcId }
-                                        toastMsg = "已彻底粉碎销毁该条目"
+                                        val shredPayload = """{"deleted":true,"shreddedAt":${System.currentTimeMillis()}}"""
                                         scope.launch {
-                                            try {
-                                                val currentCursor = lastPullSince
-                                                val recs = withValidToken(currentRing) { client, t ->
-                                                    val shredPayload = """{"deleted":true,"shreddedAt":${System.currentTimeMillis()}}"""
-                                                    val shredEnv = AegisCrypto.encryptEnvelope(shredPayload, svcId, currentRing)
-                                                    client.pushEnvelope(t, svcId, shredEnv, baseRev, true)
-                                                    client.pullAllRecords(t, currentCursor)
-                                                }
-                                                val currentLocal = cachedRecords
-                                                val currentServices = services
-                                                val (merged, parsed, nextCursor) = withContext(Dispatchers.Default) {
-                                                    val mr = mergeAuthenticatedRecords(currentLocal, recs, currentRing)
-                                                    val nextC = maxOf(currentCursor, mr.maxAcceptedUpdatedAt)
-                                                    val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, currentRing)
-                                                    if (mr.hasChanges || nextC > currentCursor) {
-                                                        AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(currentRing), mr.records, nextC)
-                                                    }
-                                                    Triple(mr.records, p, nextC)
-                                                }
-                                                lastPullSince = nextCursor
-                                                cachedRecords = merged
-                                                services = parsed
-                                            } catch (e: Exception) {
-                                                services = prevServices
-                                                toastMsg = "粉碎同步失败：${e.message}"
-                                            }
+                                            commitLocalFirstMutation(
+                                                r = currentRing,
+                                                itemId = svcId,
+                                                payloadJson = shredPayload,
+                                                baseRevision = baseRev,
+                                                deleted = true,
+                                                onlineSuccessToast = "已彻底粉碎销毁该条目",
+                                                offlineQueuedToast = "已离线粉碎销毁，联网后自动同步",
+                                                onAfterLocalApply = { detailSheetId = null },
+                                            )
                                         }
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = m3.error, contentColor = Color.White),
@@ -2975,58 +3191,16 @@ fun AegisAndroidM3App(
                                     .put("accounts", nextAccounts)
                                     .put("updatedAt", now)
 
-                                val currentCursor = lastPullSince
-                                val recs = withValidToken(currentRing) { client, t ->
-                                    val encrypted = AegisCrypto.encryptEnvelope(svcJson.toString(), svcId, currentRing)
-                                    client.pushEnvelope(t, svcId, encrypted, baseRev, false)
-                                    client.pullAllRecords(t, currentCursor)
-                                }
-                                val currentLocal = cachedRecords
-                                val currentServices = services
-                                val (merged, parsed, nextCursor) = withContext(Dispatchers.Default) {
-                                    val mr = mergeAuthenticatedRecords(currentLocal, recs, currentRing)
-                                    val nextC = maxOf(currentCursor, mr.maxAcceptedUpdatedAt)
-                                    val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, currentRing)
-                                    if (mr.hasChanges || nextC > currentCursor) {
-                                        AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(currentRing), mr.records, nextC)
-                                    }
-                                    Triple(mr.records, p, nextC)
-                                }
-                                lastPullSince = nextCursor
-                                cachedRecords = merged
-                                services = parsed
-                                editorTarget = null
-                                toastMsg = "已三层加密保存并同步至双端！"
-                            } catch (ce: SyncConflictException) {
-                                // Never silently overwrite newer edits from PC! Refresh latest cloud version and alert user.
-                                try {
-                                    val currentCursor = lastPullSince
-                                    val latest = withValidToken(currentRing) { client, t ->
-                                        val delta = client.pullAllRecords(t, currentCursor)
-                                        val conflictedId = existingSvc?.id
-                                        if (currentCursor > 0L && (delta.isEmpty() || (conflictedId != null && delta.none { it.itemId == conflictedId }))) {
-                                            client.pullAllRecords(t, 0L)
-                                        } else {
-                                            delta
-                                        }
-                                    }
-                                    val currentLocal = cachedRecords
-                                    val currentServices = services
-                                    val (merged, parsed, nextCursor) = withContext(Dispatchers.Default) {
-                                        val mr = mergeAuthenticatedRecords(currentLocal, latest, currentRing)
-                                        val nextC = maxOf(currentCursor, mr.maxAcceptedUpdatedAt)
-                                        val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, currentRing)
-                                        if (mr.hasChanges || nextC > currentCursor) {
-                                            AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(currentRing), mr.records, nextC)
-                                        }
-                                        Triple(mr.records, p, nextC)
-                                    }
-                                    lastPullSince = nextCursor
-                                    cachedRecords = merged
-                                    services = parsed
-                                } catch (_: Exception) {}
-                                editorTarget = null
-                                toastMsg = ce.message ?: "检测到其他设备刚刚修改了该条目，已为您刷新最新版本，请核对后再保存"
+                                commitLocalFirstMutation(
+                                    r = currentRing,
+                                    itemId = svcId,
+                                    payloadJson = svcJson.toString(),
+                                    baseRevision = baseRev,
+                                    deleted = false,
+                                    onlineSuccessToast = "已三层加密保存并同步至双端！",
+                                    offlineQueuedToast = "已离线三层加密保存，联网后自动同步",
+                                    onAfterLocalApply = { editorTarget = null },
+                                )
                             } catch (e: Exception) {
                                 toastMsg = "保存失败：${e.message}"
                             } finally {
