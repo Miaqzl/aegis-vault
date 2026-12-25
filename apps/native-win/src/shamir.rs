@@ -1,6 +1,48 @@
+use crate::i18n::{t, Lang};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine as _};
 use rand::RngCore;
+use std::fmt;
 use zeroize::Zeroize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShamirError {
+    EmptyInput,
+    InvalidFormat,
+    CorruptedStructure,
+    InvalidIndex,
+    DecodeFailed,
+    DuplicateShard,
+    LengthMismatch,
+    InvalidUtf8,
+}
+
+impl ShamirError {
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            ShamirError::EmptyInput => "shamir.err_empty",
+            ShamirError::InvalidFormat => "shamir.err_format",
+            ShamirError::CorruptedStructure => "shamir.err_structure",
+            ShamirError::InvalidIndex => "shamir.err_index",
+            ShamirError::DecodeFailed => "shamir.err_decode",
+            ShamirError::DuplicateShard => "shamir.err_duplicate",
+            ShamirError::LengthMismatch => "shamir.err_length",
+            ShamirError::InvalidUtf8 => "shamir.err_utf8",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn localized(&self, lang: Lang) -> String {
+        t(lang, self.i18n_key()).to_string()
+    }
+}
+
+impl fmt::Display for ShamirError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.localized(Lang::EnUs))
+    }
+}
+
+impl std::error::Error for ShamirError {}
 
 /// GF(256) Shamir's Secret Sharing (AES polynomial 0x11B) — 100% compatible with @aegis/crypto-core.
 struct Gf256 {
@@ -38,33 +80,6 @@ impl Gf256 {
             return 0;
         }
         self.exp[self.log[a as usize] as usize + 255 - self.log[b as usize] as usize]
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShamirError {
-    EmptyInput,
-    InvalidFormat,
-    CorruptedStructure,
-    InvalidIndex,
-    DecodeFailed,
-    DuplicateShard,
-    LengthMismatch,
-    InvalidUtf8,
-}
-
-impl ShamirError {
-    pub fn i18n_key(self) -> &'static str {
-        match self {
-            ShamirError::EmptyInput => "shamir.err_empty",
-            ShamirError::InvalidFormat => "shamir.err_format",
-            ShamirError::CorruptedStructure => "shamir.err_structure",
-            ShamirError::InvalidIndex => "shamir.err_index",
-            ShamirError::DecodeFailed => "shamir.err_decode",
-            ShamirError::DuplicateShard => "shamir.err_duplicate",
-            ShamirError::LengthMismatch => "shamir.err_length",
-            ShamirError::InvalidUtf8 => "shamir.err_utf8",
-        }
     }
 }
 

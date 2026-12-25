@@ -49,6 +49,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -69,7 +70,9 @@ import com.aegisvault.android.net.CloudflareSyncClient
 import com.aegisvault.android.net.PendingApprovalItem
 import com.aegisvault.android.net.SecurityEventItem
 import com.aegisvault.android.net.SessionRevokedException
+import com.aegisvault.android.net.SyncClientException
 import com.aegisvault.android.net.SyncConflictException
+import com.aegisvault.android.net.SyncErrorCode
 import com.aegisvault.android.net.UnauthorizedException
 import com.aegisvault.android.security.AndroidSecurity
 import com.aegisvault.android.security.ColdBackupBundle
@@ -198,15 +201,56 @@ private fun formatCardNumber(raw: String): String {
     }
 }
 
-private fun relativeSyncLabel(lastSyncMs: Long): String {
-    if (lastSyncMs <= 0L) return "尚未同步"
+private fun relativeSyncLabel(context: Context, lastSyncMs: Long): String {
+    if (lastSyncMs <= 0L) return context.getString(R.string.time_not_synced)
     val secs = ((System.currentTimeMillis() - lastSyncMs) / 1000L).coerceAtLeast(0L)
     return when {
-        secs < 5 -> "刚刚"
-        secs < 60 -> "${secs} 秒前"
-        secs < 3600 -> "${secs / 60} 分钟前"
-        else -> "${secs / 3600} 小时前"
+        secs < 5 -> context.getString(R.string.time_just_now)
+        secs < 60 -> context.getString(R.string.time_seconds_ago, secs)
+        secs < 3600 -> context.getString(R.string.time_minutes_ago, secs / 60)
+        else -> context.getString(R.string.time_hours_ago, secs / 3600)
     }
+}
+
+private fun localizedStrengthLabel(context: Context, score: Int): String = when (score) {
+    0 -> context.getString(R.string.strength_very_weak)
+    1 -> context.getString(R.string.strength_weak)
+    2 -> context.getString(R.string.strength_fair)
+    3 -> context.getString(R.string.strength_strong)
+    else -> context.getString(R.string.strength_very_strong)
+}
+
+private fun localizedCrackTimeLabel(context: Context, bits: Int): String = when {
+    bits < 34 -> context.getString(R.string.crack_time_seconds)
+    bits < 48 -> context.getString(R.string.crack_time_hours)
+    bits < 66 -> context.getString(R.string.crack_time_months_years)
+    bits < 88 -> context.getString(R.string.crack_time_centuries)
+    else -> context.getString(R.string.crack_time_millions_years)
+}
+
+private fun formatSyncError(context: Context, e: Throwable): String {
+    if (e is SyncClientException) {
+        return when (e.code) {
+            SyncErrorCode.UNAUTHORIZED -> context.getString(R.string.err_sync_unauthorized)
+            SyncErrorCode.SESSION_REVOKED -> context.getString(R.string.err_sync_session_revoked)
+            SyncErrorCode.ACCOUNT_LOGIN_LOCKED -> context.getString(R.string.err_sync_account_locked)
+            SyncErrorCode.ACCOUNT_ALREADY_EXISTS -> context.getString(R.string.err_sync_account_exists)
+            SyncErrorCode.ACCOUNT_NOT_FOUND -> context.getString(R.string.err_sync_account_not_found)
+            SyncErrorCode.INVALID_CREDENTIALS -> context.getString(R.string.err_sync_invalid_credentials)
+            SyncErrorCode.SYNC_CONFLICT -> context.getString(R.string.err_sync_conflict)
+            SyncErrorCode.SYNC_REJECTED -> context.getString(R.string.err_sync_rejected)
+            SyncErrorCode.HTTP_ERROR -> {
+                val status = e.httpStatus ?: 0
+                val detail = e.serverDetail
+                if (detail.isNullOrBlank()) {
+                    context.getString(R.string.err_sync_http_plain, status)
+                } else {
+                    context.getString(R.string.err_sync_http, status, detail)
+                }
+            }
+        }
+    }
+    return e.message?.takeIf { it.isNotBlank() } ?: context.getString(R.string.err_network_generic)
 }
 
 internal const val PLACEHOLDER_SERVER_HOST = "your-aegis-sync.workers.dev"
@@ -513,7 +557,7 @@ fun AegisAndroidM3App(
         if (saved == null) {
             hasSavedKeyRing = false
             usePasswordFallback = true
-            toastMsg = "本地硬件凭证不可用，请使用主密码登录"
+            toastMsg = activity.getString(R.string.auth_err_local_cred_unavailable)
             return
         }
         unlockWithKeyRing(saved, null, null)
@@ -550,8 +594,8 @@ fun AegisAndroidM3App(
                 val hwGated = AndroidSecurity.isKeyRingHardwareAuthGated(activity)
                 AndroidSecurity.authenticateBiometric(
                     activity = activity,
-                    title = if (hwGated) "硬件 Keystore 身份验证解锁" else "扫脸 / 锁屏密码解锁 AegisVault",
-                    subtitle = email.ifBlank { "验证后由系统硬件解封会话密钥" },
+                    title = if (hwGated) activity.getString(R.string.quick_unlock_prompt_title_hw) else activity.getString(R.string.quick_unlock_prompt_title_bio),
+                    subtitle = email.ifBlank { activity.getString(R.string.quick_unlock_prompt_subtitle) },
                     requireHardwareStrong = hwGated,
                     onSuccess = { triggerHardwareUnlock() },
                     onError = { err -> toastMsg = "验证未通过：$err" },
@@ -582,7 +626,7 @@ fun AegisAndroidM3App(
         offlineMode = false
         usePasswordFallback = true
         onKeyRingChanged(null)
-        toastMsg = reason ?: "当前会话已被远程熔断吊销，已擦除内存密钥并锁定密码库"
+        toastMsg = reason ?: activity.getString(R.string.auth_session_revoked_default)
     }
 
     /** Executes an authenticated Cloudflare API action with automatic 12h 401 token renewal (never on revocation!). */
@@ -596,7 +640,7 @@ fun AegisAndroidM3App(
                 offlineMode = false
             }
         } catch (e: AccountLoginLockedException) {
-            lockVaultOnRevocation("账号已处于安全锁定状态，无法自动续期，请先在受信任设备解除锁定或修改主密码")
+            lockVaultOnRevocation(activity.getString(R.string.auth_account_locked_renew))
             throw e
         }
         return try {
@@ -608,7 +652,7 @@ fun AegisAndroidM3App(
             val freshTok = try {
                 withContext(Dispatchers.IO) { client.authenticateWithRing(email, r) }
             } catch (e: AccountLoginLockedException) {
-                lockVaultOnRevocation("账号已处于安全锁定状态，无法自动续期，请先在受信任设备解除锁定或修改主密码")
+                lockVaultOnRevocation(activity.getString(R.string.auth_account_locked_renew))
                 throw e
             }
             token = freshTok
@@ -944,7 +988,7 @@ fun AegisAndroidM3App(
     fun copyTracked(label: String, secret: String) {
         AndroidSecurity.copySensitiveClipboard(activity, label, secret, 20)
         clipboardSeconds = 20
-        toastMsg = "已复制 $label（20s 后自动清空）"
+        toastMsg = activity.getString(R.string.clipboard_copied_toast, label)
     }
 
     // Seamless 3-second silent bidirectional background sync + 12h auto-renewal + PC approval listener!
@@ -961,7 +1005,7 @@ fun AegisAndroidM3App(
                     offlineMode = false
                 }
             } catch (_: AccountLoginLockedException) {
-                lockVaultOnRevocation("账号已处于安全锁定状态，已停止后台同步并锁定密码库")
+                lockVaultOnRevocation(activity.getString(R.string.auth_account_locked_bg))
                 return@LaunchedEffect
             } catch (_: Exception) {
                 offlineMode = true
@@ -1062,10 +1106,10 @@ fun AegisAndroidM3App(
                             Icon(Icons.Rounded.Face, null, tint = m3.onPrimaryContainer, modifier = Modifier.size(34.dp))
                         }
                         Spacer(Modifier.height(14.dp))
-                        Text("AegisVault Pro", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = m3.text)
+                        Text(stringResource(R.string.app_name), fontSize = 22.sp, fontWeight = FontWeight.Bold, color = m3.text)
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            email.ifBlank { "硬件加密持久化会话已就绪" },
+                            email.ifBlank { stringResource(R.string.quick_unlock_ready) },
                             fontSize = 12.5.sp,
                             color = m3.textMuted,
                         )
@@ -1078,11 +1122,11 @@ fun AegisAndroidM3App(
                                     val hwGated = AndroidSecurity.isKeyRingHardwareAuthGated(activity)
                                     AndroidSecurity.authenticateBiometric(
                                         activity = activity,
-                                        title = if (hwGated) "硬件 Keystore 身份验证解锁" else "扫脸 / 锁屏密码解锁 AegisVault",
-                                        subtitle = "验证后立即解封本地硬件托管密钥",
+                                        title = if (hwGated) activity.getString(R.string.quick_unlock_prompt_title_hw) else activity.getString(R.string.quick_unlock_prompt_title_bio),
+                                        subtitle = activity.getString(R.string.quick_unlock_prompt_subtitle),
                                         requireHardwareStrong = hwGated,
                                         onSuccess = { triggerHardwareUnlock() },
-                                        onError = { err -> toastMsg = "验证未通过：$err" },
+                                        onError = { err -> toastMsg = activity.getString(R.string.auth_err_verify_failed, err) },
                                     )
                                 }
                             },
@@ -1092,7 +1136,7 @@ fun AegisAndroidM3App(
                             Icon(Icons.Rounded.Face, null, modifier = Modifier.size(20.dp))
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                if (requireBiometricOnOpen) "扫脸 / 锁屏密码解锁" else "一键进入密码库",
+                                if (requireBiometricOnOpen) stringResource(R.string.quick_unlock_btn_bio) else stringResource(R.string.quick_unlock_btn_direct),
                                 fontWeight = FontWeight.SemiBold,
                             )
                         }
@@ -1113,7 +1157,7 @@ fun AegisAndroidM3App(
                         }
                         Spacer(Modifier.height(10.dp))
                         TextButton(onClick = { usePasswordFallback = true }) {
-                            Text("改用主密码登录 / 切换账号", color = m3.textMuted, fontSize = 12.5.sp)
+                            Text(stringResource(R.string.quick_unlock_switch_account), color = m3.textMuted, fontSize = 12.5.sp)
                         }
                     }
                 }
@@ -1157,8 +1201,8 @@ fun AegisAndroidM3App(
                         Icon(Icons.Rounded.VerifiedUser, null, tint = m3.onPrimaryContainer, modifier = Modifier.size(30.dp))
                     }
                     Spacer(Modifier.height(12.dp))
-                    Text("AegisVault Pro", fontSize = 23.sp, fontWeight = FontWeight.Bold, color = m3.text)
-                    Text("Material Design 3 · 纯原生零知识密码库", fontSize = 12.sp, color = m3.textMuted)
+                    Text(stringResource(R.string.app_name), fontSize = 23.sp, fontWeight = FontWeight.Bold, color = m3.text)
+                    Text(stringResource(R.string.auth_subtitle), fontSize = 12.sp, color = m3.textMuted)
 
                     Spacer(Modifier.height(16.dp))
                     // M3 Segmented Pill Switch
@@ -1169,7 +1213,10 @@ fun AegisAndroidM3App(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Row(Modifier.padding(3.dp)) {
-                            listOf(false to "登录已有账号", true to "注册新账号").forEach { (reg, lbl) ->
+                            listOf(
+                                false to stringResource(R.string.auth_tab_signin),
+                                true to stringResource(R.string.auth_tab_register),
+                            ).forEach { (reg, lbl) ->
                                 val active = isRegisterMode == reg
                                 Box(
                                     modifier = Modifier
@@ -1199,7 +1246,7 @@ fun AegisAndroidM3App(
                     OutlinedTextField(
                         value = email,
                         onValueChange = { email = it },
-                        label = { Text("账号邮箱") },
+                        label = { Text(stringResource(R.string.auth_email_label)) },
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth(),
@@ -1209,13 +1256,13 @@ fun AegisAndroidM3App(
                         OutlinedTextField(
                             value = secretKey,
                             onValueChange = { secretKey = it },
-                            label = { Text("256-bit Secret Key（请务必备份）") },
+                            label = { Text(stringResource(R.string.auth_secret_key_label)) },
                             singleLine = true,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth(),
                             trailingIcon = {
                                 TextButton(onClick = { copyTracked("Secret Key", secretKey) }) {
-                                    Text("复制", fontSize = 12.sp)
+                                    Text(stringResource(R.string.action_copy), fontSize = 12.sp)
                                 }
                             },
                         )
@@ -1223,7 +1270,7 @@ fun AegisAndroidM3App(
                         OutlinedTextField(
                             value = secretKey,
                             onValueChange = { secretKey = it },
-                            label = { Text("256-bit Secret Key") },
+                            label = { Text("Secret Key") },
                             visualTransformation = PasswordVisualTransformation(),
                             singleLine = true,
                             shape = RoundedCornerShape(14.dp),
@@ -1234,7 +1281,7 @@ fun AegisAndroidM3App(
                     OutlinedTextField(
                         value = masterPassword,
                         onValueChange = { masterPassword = it },
-                        label = { Text("主密码（至少 8 位）") },
+                        label = { Text(stringResource(R.string.auth_master_password_label)) },
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp),
@@ -1247,7 +1294,7 @@ fun AegisAndroidM3App(
                     ) {
                         TextButton(onClick = { showServerFieldOnAuth = !showServerFieldOnAuth }) {
                             Text(
-                                if (showServerFieldOnAuth) "收起自定义数据库地址" else "自定义同步数据库地址",
+                                if (showServerFieldOnAuth) stringResource(R.string.auth_server_toggle_hide) else stringResource(R.string.auth_server_toggle_show),
                                 fontSize = 11.5.sp,
                                 color = m3.primary,
                             )
@@ -1264,7 +1311,7 @@ fun AegisAndroidM3App(
                                 serverUrl = it
                                 AndroidSecurity.saveServerUrl(activity, it)
                             },
-                            label = { Text("自定义同步服务器地址（支持自托管 / CF）") },
+                            label = { Text(stringResource(R.string.auth_server_label)) },
                             isError = isPlaceholderUrl,
                             supportingText = if (isPlaceholderUrl) {
                                 {
@@ -1308,7 +1355,7 @@ fun AegisAndroidM3App(
                                 return@Button
                             }
                             if (email.isBlank() || secretKey.isBlank() || masterPassword.length < 8) {
-                                toastMsg = "请填写邮箱、Secret Key 与至少 8 位主密码"
+                                toastMsg = activity.getString(R.string.auth_validation_missing)
                                 return@Button
                             }
                             busy = true
@@ -1331,7 +1378,7 @@ fun AegisAndroidM3App(
                                         masterPassword = ""
                                         usePasswordFallback = false
                                         unlockWithKeyRing(res.ring, res.token, res.records)
-                                        toastMsg = "云端 v2 Ed25519 零知识账号注册成功！"
+                                        toastMsg = activity.getString(R.string.auth_register_success)
                                     } else {
                                         try {
                                             val res = withContext(Dispatchers.IO) {
@@ -1356,13 +1403,18 @@ fun AegisAndroidM3App(
                                             // Offline Encrypted Cache Fallback (v2 VaultKey DEK)!
                                             val cache = AndroidSecurity.loadOfflineCache(activity)
                                             val cleanEmail = email.trim().lowercase()
+                                            val isAuthRejection = cloudErr is SyncClientException && (
+                                                cloudErr.code == SyncErrorCode.INVALID_CREDENTIALS ||
+                                                    cloudErr.code == SyncErrorCode.ACCOUNT_NOT_FOUND ||
+                                                    cloudErr.code == SyncErrorCode.ACCOUNT_LOGIN_LOCKED ||
+                                                    cloudErr.code == SyncErrorCode.SESSION_REVOKED
+                                                )
                                             if (cache != null &&
                                                 cache.email == cleanEmail &&
                                                 cache.saltB64.isNotBlank() &&
                                                 cache.wrappedVaultKey != null &&
                                                 cache.canaryEnvelope != null &&
-                                                cloudErr.message?.contains("Invalid", ignoreCase = true) != true &&
-                                                cloudErr.message?.contains("未找到") != true
+                                                !isAuthRejection
                                             ) {
                                                 val localRing = withContext(Dispatchers.IO) {
                                                     val mk = AegisCrypto.deriveMasterKeys(
@@ -1393,10 +1445,10 @@ fun AegisAndroidM3App(
                                                     masterPassword = ""
                                                     usePasswordFallback = false
                                                     unlockWithKeyRing(localRing, null, null)
-                                                    toastMsg = "当前离线，已验证并解密本地 v2 加密缓存（联网自动同步）"
+                                                    toastMsg = activity.getString(R.string.auth_offline_unlocked)
                                                 } else {
                                                     localRing.wipe()
-                                                    throw IllegalStateException("主密码或 Secret Key 不正确（离线校验失败）")
+                                                    throw IllegalStateException(activity.getString(R.string.auth_offline_invalid_credentials))
                                                 }
                                             } else {
                                                 throw cloudErr
@@ -1405,7 +1457,7 @@ fun AegisAndroidM3App(
                                     }
                                 } catch (e: Exception) {
                                     authShakeCounter++
-                                    toastMsg = e.message ?: "网络连接失败（请检查代理或网络）"
+                                    toastMsg = formatSyncError(activity, e)
                                 } finally {
                                     busy = false
                                 }
@@ -1416,10 +1468,10 @@ fun AegisAndroidM3App(
                         modifier = Modifier.fillMaxWidth().height(48.dp),
                     ) {
                         val txt = when {
-                            busy && isRegisterMode -> "正在注册并本地派生密钥..."
-                            busy -> "正在 Argon2id 本地解密..."
-                            isRegisterMode -> "注册零知识账号并进入"
-                            else -> "登录并同步密码库"
+                            busy && isRegisterMode -> stringResource(R.string.auth_btn_registering)
+                            busy -> stringResource(R.string.auth_btn_unlocking)
+                            isRegisterMode -> stringResource(R.string.auth_btn_register)
+                            else -> stringResource(R.string.auth_btn_signin)
                         }
                         Text(txt, fontWeight = FontWeight.SemiBold)
                     }
@@ -1447,7 +1499,7 @@ fun AegisAndroidM3App(
                                 isLocalOnly = serverUrl.isBlank(),
                             )
                         }) {
-                            Text("清除本机已存账号 / 切换账号", color = m3.error, fontSize = 12.sp)
+                            Text(stringResource(R.string.auth_clear_local_btn), color = m3.error, fontSize = 12.sp)
                         }
                     }
 
@@ -1669,7 +1721,7 @@ fun AegisAndroidM3App(
                     contentColor = m3.onPrimaryContainer,
                     shape = RoundedCornerShape(18.dp),
                 ) {
-                    Icon(Icons.Rounded.Add, "新建条目")
+                    Icon(Icons.Rounded.Add, stringResource(R.string.action_add_item))
                 }
             }
         },
@@ -1682,7 +1734,7 @@ fun AegisAndroidM3App(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
                     icon = { Icon(Icons.Rounded.Key, null) },
-                    label = { Text("密码库", fontSize = 11.sp) },
+                    label = { Text(stringResource(R.string.nav_vault), fontSize = 11.sp) },
                     colors = NavigationBarItemDefaults.colors(
                         indicatorColor = m3.secondaryContainer,
                         selectedIconColor = m3.onSecondaryContainer,
@@ -1707,7 +1759,7 @@ fun AegisAndroidM3App(
                                 Icon(Icons.Rounded.Face, null)
                             }
                         },
-                        label = { Text("批准", fontSize = 11.sp) },
+                        label = { Text(stringResource(R.string.nav_approve), fontSize = 11.sp) },
                     colors = NavigationBarItemDefaults.colors(
                         indicatorColor = m3.secondaryContainer,
                         selectedIconColor = m3.onSecondaryContainer,
@@ -1739,7 +1791,7 @@ fun AegisAndroidM3App(
                             Icon(Icons.Rounded.Shield, null)
                         }
                     },
-                    label = { Text("安全", fontSize = 11.sp) },
+                    label = { Text(stringResource(R.string.nav_security), fontSize = 11.sp) },
                     colors = NavigationBarItemDefaults.colors(
                         indicatorColor = m3.secondaryContainer,
                         selectedIconColor = m3.onSecondaryContainer,
@@ -1752,7 +1804,7 @@ fun AegisAndroidM3App(
                     selected = selectedTab == 3,
                     onClick = { selectedTab = 3 },
                     icon = { Icon(Icons.Rounded.Tune, null) },
-                    label = { Text("生成", fontSize = 11.sp) },
+                    label = { Text(stringResource(R.string.nav_generator), fontSize = 11.sp) },
                     colors = NavigationBarItemDefaults.colors(
                         indicatorColor = m3.secondaryContainer,
                         selectedIconColor = m3.onSecondaryContainer,
@@ -1765,7 +1817,7 @@ fun AegisAndroidM3App(
                     selected = selectedTab == 4,
                     onClick = { selectedTab = 4 },
                     icon = { Icon(Icons.Rounded.Settings, null) },
-                    label = { Text("设置", fontSize = 11.sp) },
+                    label = { Text(stringResource(R.string.nav_settings), fontSize = 11.sp) },
                     colors = NavigationBarItemDefaults.colors(
                         indicatorColor = m3.secondaryContainer,
                         selectedIconColor = m3.onSecondaryContainer,
@@ -1887,7 +1939,7 @@ fun AegisAndroidM3App(
                         onClearNow = {
                             AndroidSecurity.clearClipboardNow(activity)
                             clipboardSeconds = 0
-                            toastMsg = "已立即清空剪贴板"
+                            toastMsg = activity.getString(R.string.clipboard_cleared_toast)
                         },
                     )
                 }
@@ -1915,7 +1967,7 @@ fun AegisAndroidM3App(
                                 TextField(
                                     value = searchQuery,
                                     onValueChange = { searchQuery = it },
-                                    placeholder = { Text("搜索密码、银行卡、安全笔记...", fontSize = 13.sp, color = m3.textMuted) },
+                                    placeholder = { Text(stringResource(R.string.vault_search_placeholder), fontSize = 13.sp, color = m3.textMuted) },
                                     singleLine = true,
                                     colors = TextFieldDefaults.colors(
                                         focusedContainerColor = Color.Transparent,
@@ -1944,12 +1996,12 @@ fun AegisAndroidM3App(
                                                 // Already locked
                                             } catch (e: Exception) {
                                                 offlineMode = true
-                                                toastMsg = "同步失败（当前显示离线加密缓存）：${e.message}"
+                                                toastMsg = activity.getString(R.string.vault_sync_failed_offline, formatSyncError(activity, e))
                                             }
                                         }
                                     },
                                 ) {
-                                    Icon(Icons.Rounded.Sync, "同步", tint = m3.primary)
+                                    Icon(Icons.Rounded.Sync, stringResource(R.string.action_sync), tint = m3.primary)
                                 }
                             }
                         }
@@ -1961,12 +2013,16 @@ fun AegisAndroidM3App(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             listOf(
-                                "all" to "全部",
-                                "login" to "登录",
-                                "card" to "银行卡",
-                                "note" to "笔记",
-                                "fav" to "星标",
-                                "trash" to if (trashedServices.isNotEmpty()) "回收站 (${trashedServices.size})" else "回收站",
+                                "all" to stringResource(R.string.vault_cat_all),
+                                "login" to stringResource(R.string.vault_cat_login),
+                                "card" to stringResource(R.string.vault_cat_card),
+                                "note" to stringResource(R.string.vault_cat_note),
+                                "fav" to stringResource(R.string.vault_cat_fav),
+                                "trash" to if (trashedServices.isNotEmpty()) {
+                                    stringResource(R.string.vault_cat_trash_count, trashedServices.size)
+                                } else {
+                                    stringResource(R.string.vault_cat_trash)
+                                },
                             ).forEach { (key, lbl) ->
                                 val active = typeFilter == key
                                 Surface(
@@ -2006,9 +2062,9 @@ fun AegisAndroidM3App(
                         if (filtered.isEmpty()) {
                             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Text("暂无匹配条目", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = m3.textMuted)
+                                    Text(stringResource(R.string.vault_empty_title), fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = m3.textMuted)
                                     Spacer(Modifier.height(4.dp))
-                                    Text("点击右下角「+」新建或点右上角同步云端", fontSize = 12.sp, color = m3.textMuted)
+                                    Text(stringResource(R.string.vault_empty_hint), fontSize = 12.sp, color = m3.textMuted)
                                 }
                             }
                         } else {
@@ -2021,9 +2077,13 @@ fun AegisAndroidM3App(
                                     val isWeak = svc.category == "login" && svc.accounts.any { it.hasPassword && it.strengthScore <= 1 }
                                     val sub = svc.accounts.joinToString(" · ") { it.username.ifBlank { it.label } }
                                     val typeTag = when (svc.category) {
-                                        "card" -> "银行卡"
-                                        "note" -> "笔记"
-                                        else -> if (svc.accounts.size > 1) "${svc.accounts.size}号" else "登录"
+                                        "card" -> stringResource(R.string.vault_badge_card)
+                                        "note" -> stringResource(R.string.vault_badge_note)
+                                        else -> if (svc.accounts.size > 1) {
+                                            stringResource(R.string.vault_badge_accounts_count, svc.accounts.size)
+                                        } else {
+                                            stringResource(R.string.vault_badge_login)
+                                        }
                                     }
 
                                     Surface(
@@ -2061,7 +2121,7 @@ fun AegisAndroidM3App(
                                                     }
                                                 }
                                                 Text(
-                                                    sub.ifBlank { svc.url.ifBlank { "加密条目" } },
+                                                    sub.ifBlank { svc.url.ifBlank { stringResource(R.string.vault_item_encrypted_fallback) } },
                                                     fontSize = 12.sp,
                                                     color = m3.textMuted,
                                                     maxLines = 1,
@@ -2090,8 +2150,8 @@ fun AegisAndroidM3App(
 
                     // ===== TAB 1: WINDOWS PC BIOMETRIC APPROVAL CENTER =====
                     1 -> {
-                        Text("电脑端协同审批", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = m3.text)
-                        Text("支持 Windows 一键免密登录授权与高敏操作审批（扫脸 / 锁屏验证）", fontSize = 12.sp, color = m3.textMuted)
+                        Text(stringResource(R.string.approvals_title), fontSize = 24.sp, fontWeight = FontWeight.Bold, color = m3.text)
+                        Text(stringResource(R.string.approvals_subtitle), fontSize = 12.sp, color = m3.textMuted)
                         Spacer(Modifier.height(14.dp))
 
                         if (liveApprovals.isEmpty()) {
@@ -2111,9 +2171,9 @@ fun AegisAndroidM3App(
                                         Icon(Icons.Rounded.VerifiedUser, null, tint = m3.onPrimaryContainer, modifier = Modifier.size(30.dp))
                                     }
                                     Spacer(Modifier.height(12.dp))
-                                    Text("暂无待审批的电脑端请求", fontWeight = FontWeight.SemiBold, color = m3.text)
+                                    Text(stringResource(R.string.approvals_empty_title), fontWeight = FontWeight.SemiBold, color = m3.text)
                                     Spacer(Modifier.height(4.dp))
-                                    Text("每 3 秒静默监听零知识同步中继队列", fontSize = 12.sp, color = m3.textMuted)
+                                    Text(stringResource(R.string.approvals_empty_hint), fontSize = 12.sp, color = m3.textMuted)
                                 }
                             }
                         } else {
@@ -2121,6 +2181,15 @@ fun AegisAndroidM3App(
                                 items(liveApprovals, key = { it.requestId }) { req ->
                                     val remSec = ((req.expiresAt - nowMs) / 1000L).coerceAtLeast(0L)
                                     val progress = (remSec.toFloat() / 60f).coerceIn(0f, 1f)
+                                    val resolvedTitle = when {
+                                        req.isRemoteLogin -> stringResource(R.string.approval_remote_login_title)
+                                        req.actionTitle.isNotBlank() -> req.actionTitle
+                                        else -> stringResource(R.string.approval_default_title)
+                                    }
+                                    val resolvedDetail = when {
+                                        req.isRemoteLogin -> stringResource(R.string.approval_remote_login_detail)
+                                        else -> req.actionDetail
+                                    }
                                     Surface(
                                         shape = RoundedCornerShape(24.dp),
                                         color = m3.surfaceLow,
@@ -2163,7 +2232,7 @@ fun AegisAndroidM3App(
                                                     modifier = Modifier.padding(bottom = 6.dp),
                                                 ) {
                                                     Text(
-                                                        "X25519 端到端免密登录授权",
+                                                        stringResource(R.string.approvals_remote_login_badge),
                                                         fontSize = 11.sp,
                                                         fontWeight = FontWeight.Bold,
                                                         color = m3.onTertiaryContainer,
@@ -2171,10 +2240,10 @@ fun AegisAndroidM3App(
                                                     )
                                                 }
                                             }
-                                            Text(req.actionTitle, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = m3.text)
-                                            if (req.actionDetail.isNotBlank()) {
+                                            Text(resolvedTitle, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = m3.text)
+                                            if (resolvedDetail.isNotBlank()) {
                                                 Spacer(Modifier.height(4.dp))
-                                                Text(req.actionDetail, fontSize = 12.sp, color = m3.textMuted)
+                                                Text(resolvedDetail, fontSize = 12.sp, color = m3.textMuted)
                                             }
                                             Spacer(Modifier.height(16.dp))
                                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -2187,9 +2256,9 @@ fun AegisAndroidM3App(
                                                                     client.respondApproval(t, r, req, false)
                                                                 }
                                                                 pendingApprovals = pendingApprovals.filterNot { it.requestId == req.requestId }
-                                                                toastMsg = "已拒绝该电脑端请求"
+                                                                toastMsg = activity.getString(R.string.approvals_rejected_toast)
                                                             } catch (e: Exception) {
-                                                                toastMsg = e.message
+                                                                toastMsg = formatSyncError(activity, e)
                                                             }
                                                         }
                                                     },
@@ -2197,15 +2266,15 @@ fun AegisAndroidM3App(
                                                     shape = RoundedCornerShape(999.dp),
                                                     modifier = Modifier.weight(1f),
                                                 ) {
-                                                    Text("拒绝", fontWeight = FontWeight.SemiBold)
+                                                    Text(stringResource(R.string.action_reject), fontWeight = FontWeight.SemiBold)
                                                 }
                                                 Button(
                                                     onClick = {
                                                         val r = ring ?: return@Button
                                                         AndroidSecurity.authenticateBiometric(
                                                             activity = activity,
-                                                            title = if (req.isRemoteLogin) "扫脸授权电脑免密登录" else "扫脸 / 锁屏批准电脑请求",
-                                                            subtitle = req.actionTitle,
+                                                            title = if (req.isRemoteLogin) activity.getString(R.string.approvals_prompt_remote_login) else activity.getString(R.string.approvals_prompt_action),
+                                                            subtitle = resolvedTitle,
                                                             onSuccess = {
                                                                 scope.launch {
                                                                     try {
@@ -2214,16 +2283,16 @@ fun AegisAndroidM3App(
                                                                         }
                                                                         pendingApprovals = pendingApprovals.filterNot { it.requestId == req.requestId }
                                                                         toastMsg = if (req.isRemoteLogin) {
-                                                                            "已通过 X25519 端到端通道安全放行电脑登录！"
+                                                                            activity.getString(R.string.approvals_approved_remote_toast)
                                                                         } else {
-                                                                            "已签名批准电脑端请求！"
+                                                                            activity.getString(R.string.approvals_approved_action_toast)
                                                                         }
                                                                     } catch (e: Exception) {
-                                                                        toastMsg = e.message
+                                                                        toastMsg = formatSyncError(activity, e)
                                                                     }
                                                                 }
                                                             },
-                                                            onError = { err -> toastMsg = "身份验证未通过：$err" },
+                                                            onError = { err -> toastMsg = activity.getString(R.string.auth_err_verify_failed, err) },
                                                         )
                                                     },
                                                     shape = RoundedCornerShape(999.dp),
@@ -2231,7 +2300,7 @@ fun AegisAndroidM3App(
                                                 ) {
                                                     Icon(Icons.Rounded.Face, null, modifier = Modifier.size(18.dp))
                                                     Spacer(Modifier.width(6.dp))
-                                                    Text(if (req.isRemoteLogin) "扫脸放行登录" else "扫脸 / 锁屏批准", fontWeight = FontWeight.SemiBold)
+                                                    Text(if (req.isRemoteLogin) stringResource(R.string.approvals_btn_approve_login) else stringResource(R.string.approvals_btn_approve_action), fontWeight = FontWeight.SemiBold)
                                                 }
                                             }
                                         }
@@ -2249,7 +2318,7 @@ fun AegisAndroidM3App(
                             contentPadding = PaddingValues(bottom = 84.dp),
                         ) {
                             item {
-                                Text("安全雷达与主动防御", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = m3.text)
+                                Text(stringResource(R.string.security_title), fontSize = 24.sp, fontWeight = FontWeight.Bold, color = m3.text)
                             }
                             // 1. Health Score Card
                             item {
@@ -2259,14 +2328,14 @@ fun AegisAndroidM3App(
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     Column(Modifier.padding(20.dp)) {
-                                        Text("安全健康评分", fontSize = 12.sp, color = m3.onPrimaryContainer.copy(alpha = 0.8f))
+                                        Text(stringResource(R.string.security_health_score), fontSize = 12.sp, color = m3.onPrimaryContainer.copy(alpha = 0.8f))
                                         Row(verticalAlignment = Alignment.Bottom) {
                                             Text("$healthScore", fontSize = 36.sp, fontWeight = FontWeight.Bold, color = m3.onPrimaryContainer)
                                             Text(" / 100", fontSize = 15.sp, color = m3.onPrimaryContainer.copy(alpha = 0.7f), modifier = Modifier.padding(bottom = 6.dp))
                                         }
                                         Spacer(Modifier.height(4.dp))
                                         Text(
-                                            "弱密码 ${weakServices.size} · 未开 2FA ${no2faServices.size} · 总条目 ${activeServices.size}",
+                                            stringResource(R.string.security_health_summary, weakServices.size, no2faServices.size, activeServices.size),
                                             fontSize = 12.sp,
                                             color = m3.onPrimaryContainer,
                                         )
@@ -2285,10 +2354,10 @@ fun AegisAndroidM3App(
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             Icon(Icons.Rounded.GppBad, null, tint = m3.onErrorContainer, modifier = Modifier.size(22.dp))
                                             Spacer(Modifier.width(8.dp))
-                                            Text("远程一键熔断所有电脑", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = m3.onErrorContainer, modifier = Modifier.weight(1f))
+                                            Text(stringResource(R.string.security_revoke_title), fontWeight = FontWeight.Bold, fontSize = 15.sp, color = m3.onErrorContainer, modifier = Modifier.weight(1f))
                                             Surface(shape = RoundedCornerShape(999.dp), color = m3.error) {
                                                 Text(
-                                                    "会话 v$sessionVersion",
+                                                    stringResource(R.string.security_session_version, sessionVersion),
                                                     fontSize = 11.sp,
                                                     fontWeight = FontWeight.Bold,
                                                     color = Color.White,
@@ -2298,7 +2367,7 @@ fun AegisAndroidM3App(
                                         }
                                         Spacer(Modifier.height(6.dp))
                                         Text(
-                                            "怀疑电脑离身未锁屏或遭入侵？一键吊销全网会话版本并销毁电脑端快捷登录凭证，电脑将在 5 秒内强制擦除内存锁屏（本机保持在线）。",
+                                            stringResource(R.string.security_revoke_desc),
                                             fontSize = 12.sp,
                                             color = m3.onErrorContainer.copy(alpha = 0.9f),
                                         )
@@ -2309,8 +2378,8 @@ fun AegisAndroidM3App(
                                                 if (revokingAll) return@Button
                                                 AndroidSecurity.authenticateBiometric(
                                                     activity = activity,
-                                                    title = "验证身份以执行远程一键熔断",
-                                                    subtitle = "将立即踢下线所有 Windows 电脑会话",
+                                                    title = activity.getString(R.string.security_revoke_prompt_title),
+                                                    subtitle = activity.getString(R.string.security_revoke_prompt_subtitle),
                                                     onSuccess = {
                                                         revokingAll = true
                                                         scope.launch {
@@ -2329,15 +2398,15 @@ fun AegisAndroidM3App(
                                                                     securityEvents = secResp.events
                                                                     loginLocked = secResp.loginLocked
                                                                 } catch (_: Exception) {}
-                                                                toastMsg = "已触发全网远程熔断（v$nextSv）并锁定新设备登录！所有电脑端将在 5 秒内强制锁屏"
+                                                                toastMsg = activity.getString(R.string.security_revoke_success, nextSv)
                                                             } catch (e: Exception) {
-                                                                toastMsg = "熔断失败：${e.message}"
+                                                                toastMsg = activity.getString(R.string.security_revoke_failed, formatSyncError(activity, e))
                                                             } finally {
                                                                 revokingAll = false
                                                             }
                                                         }
                                                     },
-                                                    onError = { err -> toastMsg = "身份验证未通过：$err" },
+                                                    onError = { err -> toastMsg = activity.getString(R.string.auth_err_verify_failed, err) },
                                                 )
                                             },
                                             enabled = !revokingAll,
@@ -2347,7 +2416,7 @@ fun AegisAndroidM3App(
                                         ) {
                                             Icon(Icons.Rounded.PowerSettingsNew, null, modifier = Modifier.size(18.dp))
                                             Spacer(Modifier.width(6.dp))
-                                            Text(if (revokingAll) "正在执行全网熔断..." else "扫脸 / 锁屏验证并一键熔断所有电脑", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                            Text(if (revokingAll) stringResource(R.string.security_revoke_btn_busy) else stringResource(R.string.security_revoke_btn), fontWeight = FontWeight.Bold, fontSize = 13.sp)
                                         }
                                         if (loginLocked) {
                                             Spacer(Modifier.height(10.dp))
@@ -2357,8 +2426,8 @@ fun AegisAndroidM3App(
                                                     if (unlockingLogin) return@OutlinedButton
                                                     AndroidSecurity.authenticateBiometric(
                                                         activity = activity,
-                                                        title = "验证身份以解除新设备登录锁定",
-                                                        subtitle = "建议在确认安全后解除锁定，或优先修改主密码",
+                                                        title = activity.getString(R.string.security_unlock_prompt_title),
+                                                        subtitle = activity.getString(R.string.security_unlock_prompt_subtitle),
                                                         onSuccess = {
                                                             unlockingLogin = true
                                                             scope.launch {
@@ -2378,15 +2447,15 @@ fun AegisAndroidM3App(
                                                                             loginLocked = secResp.loginLocked
                                                                         }
                                                                     } catch (_: Exception) {}
-                                                                    toastMsg = "已解除账号登录锁定，新设备现可正常验证登录"
+                                                                    toastMsg = activity.getString(R.string.security_unlock_success)
                                                                 } catch (e: Exception) {
-                                                                    toastMsg = "解除锁定失败：${e.message}"
+                                                                    toastMsg = activity.getString(R.string.security_unlock_failed, formatSyncError(activity, e))
                                                                 } finally {
                                                                     unlockingLogin = false
                                                                 }
                                                             }
                                                         },
-                                                        onError = { err -> toastMsg = "身份验证未通过：$err" },
+                                                        onError = { err -> toastMsg = activity.getString(R.string.auth_err_verify_failed, err) },
                                                     )
                                                 },
                                                 enabled = !unlockingLogin,
@@ -2396,7 +2465,7 @@ fun AegisAndroidM3App(
                                                 Icon(Icons.Rounded.LockOpen, null, modifier = Modifier.size(18.dp))
                                                 Spacer(Modifier.width(6.dp))
                                                 Text(
-                                                    if (unlockingLogin) "正在解除登录锁定..." else "当前已锁定新登录 · 点击解除锁定",
+                                                    if (unlockingLogin) stringResource(R.string.security_unlock_btn_busy) else stringResource(R.string.security_unlock_btn),
                                                     fontWeight = FontWeight.SemiBold,
                                                     fontSize = 12.5.sp,
                                                 )
@@ -2408,15 +2477,15 @@ fun AegisAndroidM3App(
                             // 3. Real-time Security Event Radar
                             item {
                                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
-                                    Text("实时安全事件雷达", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = m3.text, modifier = Modifier.weight(1f))
-                                    Text("服务器实时审计", fontSize = 11.sp, color = m3.textMuted)
+                                    Text(stringResource(R.string.security_events_title), fontWeight = FontWeight.Bold, fontSize = 15.sp, color = m3.text, modifier = Modifier.weight(1f))
+                                    Text(stringResource(R.string.security_events_subtitle), fontSize = 11.sp, color = m3.textMuted)
                                 }
                             }
                             if (securityEvents.isEmpty()) {
                                 item {
                                     Surface(shape = RoundedCornerShape(20.dp), color = m3.surfaceLow, modifier = Modifier.fillMaxWidth()) {
                                         Text(
-                                            "暂无安全事件记录（登录、失败尝试、蜜罐或熔断操作均会实时推送到此）",
+                                            stringResource(R.string.security_events_empty),
                                             fontSize = 12.sp,
                                             color = m3.textMuted,
                                             modifier = Modifier.padding(16.dp),
@@ -2426,14 +2495,14 @@ fun AegisAndroidM3App(
                             } else {
                                 items(securityEvents.take(15), key = { it.id }) { ev ->
                                     val (tagLabel, isCritical, isWarn) = when (ev.eventType) {
-                                        "honey_tripwire" -> Triple("蜜罐诱饵告警", true, false)
-                                        "duress_triggered" -> Triple("胁迫密码触发", true, false)
-                                        "runtime_tamper" -> Triple("运行时篡改拦截", true, false)
-                                        "login_fail" -> Triple("密码/签名校验失败", false, true)
-                                        "remote_revoke" -> Triple("远程一键熔断", false, true)
-                                        "login_unlocked" -> Triple("手动解除登录锁定", false, false)
-                                        "rekey_unlock" -> Triple("主密码轮换并解锁", false, false)
-                                        else -> Triple("安全登录通过", false, false)
+                                        "honey_tripwire" -> Triple(stringResource(R.string.event_honey_tripwire), true, false)
+                                        "duress_triggered" -> Triple(stringResource(R.string.event_duress_triggered), true, false)
+                                        "runtime_tamper" -> Triple(stringResource(R.string.event_runtime_tamper), true, false)
+                                        "login_fail" -> Triple(stringResource(R.string.event_login_fail), false, true)
+                                        "remote_revoke" -> Triple(stringResource(R.string.event_remote_revoke), false, true)
+                                        "login_unlocked" -> Triple(stringResource(R.string.event_login_unlocked), false, false)
+                                        "rekey_unlock" -> Triple(stringResource(R.string.event_rekey_unlock), false, false)
+                                        else -> Triple(stringResource(R.string.event_login_ok), false, false)
                                     }
                                     val pillBg = when {
                                         isCritical -> m3.error
@@ -2445,7 +2514,7 @@ fun AegisAndroidM3App(
                                         isWarn -> m3.onTertiaryContainer
                                         else -> m3.onSecondaryContainer
                                     }
-                                    val geo = listOf(ev.ipCountry, ev.ipCity).filter { it.isNotBlank() && it != "Unknown" }.joinToString(" · ").ifBlank { "边缘节点" }
+                                    val geo = listOf(ev.ipCountry, ev.ipCity).filter { it.isNotBlank() && it != "Unknown" }.joinToString(" · ").ifBlank { stringResource(R.string.event_edge_node) }
                                     Surface(
                                         shape = RoundedCornerShape(18.dp),
                                         color = if (isCritical) m3.errorContainer.copy(alpha = 0.55f) else m3.surfaceLow,
@@ -2465,7 +2534,7 @@ fun AegisAndroidM3App(
                                                 }
                                                 Spacer(Modifier.width(8.dp))
                                                 Text(
-                                                    ev.deviceName,
+                                                    ev.deviceName.ifBlank { stringResource(R.string.device_unknown) },
                                                     fontSize = 12.sp,
                                                     fontWeight = FontWeight.SemiBold,
                                                     color = m3.text,
@@ -2473,24 +2542,24 @@ fun AegisAndroidM3App(
                                                     overflow = TextOverflow.Ellipsis,
                                                     modifier = Modifier.weight(1f),
                                                 )
-                                                Text(relativeSyncLabel(ev.createdAt), fontSize = 11.sp, color = m3.textMuted)
+                                                Text(relativeSyncLabel(activity, ev.createdAt), fontSize = 11.sp, color = m3.textMuted)
                                             }
                                             Spacer(Modifier.height(5.dp))
                                             Text(ev.detail, fontSize = 12.sp, color = m3.text)
-                                            Text("来源地区：$geo", fontSize = 11.sp, color = m3.textMuted)
+                                            Text(stringResource(R.string.event_source_region, geo), fontSize = 11.sp, color = m3.textMuted)
                                         }
                                     }
                                 }
                             }
                             // 4. Vault Password Risk List
                             item {
-                                Text("账密体检建议", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = m3.text, modifier = Modifier.padding(top = 6.dp))
+                                Text(stringResource(R.string.security_checkup_title), fontWeight = FontWeight.Bold, fontSize = 15.sp, color = m3.text, modifier = Modifier.padding(top = 6.dp))
                             }
                             if (risks.isEmpty()) {
                                 item {
                                     Surface(shape = RoundedCornerShape(20.dp), color = m3.surfaceLow, modifier = Modifier.fillMaxWidth()) {
                                         Text(
-                                            "密码库健康状态优秀，未检测到弱密码风险！",
+                                            stringResource(R.string.security_checkup_healthy),
                                             color = m3.success,
                                             fontWeight = FontWeight.SemiBold,
                                             modifier = Modifier.padding(20.dp),
@@ -2513,7 +2582,7 @@ fun AegisAndroidM3App(
                                             Column(Modifier.weight(1f)) {
                                                 Text(svc.title, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = m3.text)
                                                 Text(
-                                                    if (isWeak) "密码强度偏弱，建议升级" else "未开启 2FA 动态口令",
+                                                    if (isWeak) stringResource(R.string.security_issue_weak) else stringResource(R.string.security_issue_no_2fa),
                                                     fontSize = 11.sp,
                                                     color = if (isWeak) m3.error else m3.textMuted,
                                                 )
@@ -2524,7 +2593,7 @@ fun AegisAndroidM3App(
                                                 shape = RoundedCornerShape(999.dp),
                                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
                                             ) {
-                                                Text("修复", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                                Text(stringResource(R.string.action_fix), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                             }
                                         }
                                     }
@@ -2542,11 +2611,12 @@ fun AegisAndroidM3App(
                                 AegisCrypto.generatePassword(genLength, genUpper, genLower, genNum, genSym)
                             }
                         }
-                        val (_, lbl, bits) = AegisCrypto.evaluateStrength(genPreview)
-                        val crack = AegisCrypto.crackTimeLabel(bits)
+                        val (score, _, bits) = AegisCrypto.evaluateStrength(genPreview)
+                        val lbl = localizedStrengthLabel(activity, score)
+                        val crack = localizedCrackTimeLabel(activity, bits)
 
                         Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                            Text("密码生成器 Pro", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = m3.text)
+                            Text(stringResource(R.string.gen_title), fontSize = 24.sp, fontWeight = FontWeight.Bold, color = m3.text)
 
                             // Mode Segmented Pill
                             Surface(
@@ -2556,7 +2626,10 @@ fun AegisAndroidM3App(
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Row(Modifier.padding(3.dp)) {
-                                    listOf(false to "随机字符密码", true to "易记密码短语").forEach { (isPhrase, label) ->
+                                    listOf(
+                                        false to stringResource(R.string.gen_mode_random),
+                                        true to stringResource(R.string.gen_mode_passphrase),
+                                    ).forEach { (isPhrase, label) ->
                                         val active = genPassphraseMode == isPhrase
                                         Box(
                                             modifier = Modifier
@@ -2597,21 +2670,21 @@ fun AegisAndroidM3App(
                                         ) {
                                             Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(16.dp))
                                             Spacer(Modifier.width(4.dp))
-                                            Text("刷新")
+                                            Text(stringResource(R.string.action_refresh))
                                         }
                                         Button(
-                                            onClick = { copyTracked("强密码", genPreview) },
+                                            onClick = { copyTracked(activity.getString(R.string.gen_copy_label), genPreview) },
                                             shape = RoundedCornerShape(999.dp),
                                             modifier = Modifier.weight(1.3f),
                                         ) {
                                             Icon(Icons.Rounded.ContentCopy, null, modifier = Modifier.size(16.dp))
                                             Spacer(Modifier.width(4.dp))
-                                            Text("安全复制")
+                                            Text(stringResource(R.string.gen_btn_copy))
                                         }
                                     }
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text("密码熵：$bits bits ($lbl)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = m3.primary)
-                                        Text("破解耗时：$crack", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = m3.success)
+                                        Text(stringResource(R.string.gen_entropy, bits, lbl), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = m3.primary)
+                                        Text(stringResource(R.string.gen_crack_time, crack), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = m3.success)
                                     }
                                 }
                             }
@@ -2621,8 +2694,8 @@ fun AegisAndroidM3App(
                                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     if (!genPassphraseMode) {
                                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                            Text("密码长度", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = m3.text)
-                                            Text("$genLength 位", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = m3.primary)
+                                            Text(stringResource(R.string.gen_length), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = m3.text)
+                                            Text(stringResource(R.string.gen_length_value, genLength), fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = m3.primary)
                                         }
                                         Slider(
                                             value = genLength.toFloat(),
@@ -2630,10 +2703,10 @@ fun AegisAndroidM3App(
                                             valueRange = 10f..40f,
                                         )
                                         listOf(
-                                            Triple("大写字母 A-Z", genUpper) { v: Boolean -> genUpper = v; regen() },
-                                            Triple("小写字母 a-z", genLower) { v: Boolean -> genLower = v; regen() },
-                                            Triple("数字 0-9", genNum) { v: Boolean -> genNum = v; regen() },
-                                            Triple("特殊符号 !@#$", genSym) { v: Boolean -> genSym = v; regen() },
+                                            Triple(stringResource(R.string.gen_upper), genUpper) { v: Boolean -> genUpper = v; regen() },
+                                            Triple(stringResource(R.string.gen_lower), genLower) { v: Boolean -> genLower = v; regen() },
+                                            Triple(stringResource(R.string.gen_digits), genNum) { v: Boolean -> genNum = v; regen() },
+                                            Triple(stringResource(R.string.gen_symbols), genSym) { v: Boolean -> genSym = v; regen() },
                                         ).forEach { (title, checked, onChange) ->
                                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                                                 Text(title, fontSize = 13.sp, color = m3.text)
@@ -2642,8 +2715,8 @@ fun AegisAndroidM3App(
                                         }
                                     } else {
                                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                            Text("单词数量", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = m3.text)
-                                            Text("$genWordCount 词", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = m3.primary)
+                                            Text(stringResource(R.string.gen_word_count), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = m3.text)
+                                            Text(stringResource(R.string.gen_word_count_value, genWordCount), fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = m3.primary)
                                         }
                                         Slider(
                                             value = genWordCount.toFloat(),
@@ -2656,7 +2729,7 @@ fun AegisAndroidM3App(
                                             valueRange = PASSPHRASE_MIN_WORDS.toFloat()..PASSPHRASE_MAX_WORDS.toFloat(),
                                         )
                                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                                            Text("首字母大写", fontSize = 13.sp, color = m3.text)
+                                            Text(stringResource(R.string.gen_capitalize), fontSize = 13.sp, color = m3.text)
                                             Switch(checked = genCapitalize, onCheckedChange = { genCapitalize = it; regen() })
                                         }
                                     }
@@ -2667,21 +2740,22 @@ fun AegisAndroidM3App(
 
                     // ===== TAB 4: SETTINGS & SHIELD =====
                     4 -> {
+                        var showSecurityDetails by remember { mutableStateOf(false) }
                         Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Text("Android 安全与外观设置", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = m3.text)
+                            Text(stringResource(R.string.settings_title), fontSize = 24.sp, fontWeight = FontWeight.Bold, color = m3.text)
 
                             // Sync Health Status Dashboard (Feature F)
-                            val syncAgeLbl = remember(tickSec, lastSyncAtMs) { relativeSyncLabel(lastSyncAtMs) }
+                            val syncAgeLbl = remember(tickSec, lastSyncAtMs) { relativeSyncLabel(activity, lastSyncAtMs) }
                             Surface(shape = RoundedCornerShape(22.dp), color = m3.surfaceLow, modifier = Modifier.fillMaxWidth()) {
                                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text("同步健康状态面板", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = m3.text)
+                                        Text(stringResource(R.string.settings_sync_panel_title), fontWeight = FontWeight.Bold, fontSize = 14.sp, color = m3.text)
                                         Surface(
                                             shape = RoundedCornerShape(999.dp),
                                             color = if (!offlineMode) m3.primaryContainer else m3.tertiaryContainer,
                                         ) {
                                             Text(
-                                                if (!offlineMode) "云端在线" else "离线缓存",
+                                                if (!offlineMode) stringResource(R.string.settings_status_online) else stringResource(R.string.settings_status_offline),
                                                 fontSize = 11.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 color = if (!offlineMode) m3.onPrimaryContainer else m3.onTertiaryContainer,
@@ -2690,15 +2764,15 @@ fun AegisAndroidM3App(
                                         }
                                     }
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text("当前账号", fontSize = 12.sp, color = m3.textMuted)
-                                        Text(email.ifBlank { "未绑定" }, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = m3.text)
+                                        Text(stringResource(R.string.settings_account_label), fontSize = 12.sp, color = m3.textMuted)
+                                        Text(email.ifBlank { stringResource(R.string.settings_account_unbound) }, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = m3.text)
                                     }
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text("本地加密密文缓存", fontSize = 12.sp, color = m3.textMuted)
-                                        Text("有效 ${activeServices.size} 条 · 回收站 ${trashedServices.size} 条", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = m3.text)
+                                        Text(stringResource(R.string.settings_cache_label), fontSize = 12.sp, color = m3.textMuted)
+                                        Text(stringResource(R.string.settings_cache_value, activeServices.size, trashedServices.size), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = m3.text)
                                     }
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text("上次成功同步", fontSize = 12.sp, color = m3.textMuted)
+                                        Text(stringResource(R.string.settings_last_sync_label), fontSize = 12.sp, color = m3.textMuted)
                                         Text(syncAgeLbl, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = m3.primary)
                                     }
                                     if (pendingOutbox.isNotEmpty()) {
@@ -2708,8 +2782,8 @@ fun AegisAndroidM3App(
                                         }
                                     }
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text("加密协议校验", fontSize = 12.sp, color = m3.textMuted)
-                                        Text("严格 AAD · 防跨条移植已启用", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = m3.success)
+                                        Text(stringResource(R.string.settings_integrity_label), fontSize = 12.sp, color = m3.textMuted)
+                                        Text(stringResource(R.string.settings_integrity_value), fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = m3.success)
                                     }
                                 }
                             }
@@ -2717,7 +2791,7 @@ fun AegisAndroidM3App(
                             // Material You Theme Card
                             Surface(shape = RoundedCornerShape(22.dp), color = m3.surfaceLow, modifier = Modifier.fillMaxWidth()) {
                                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    Text("Material You 动态取色", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = m3.text)
+                                    Text(stringResource(R.string.settings_theme_title), fontWeight = FontWeight.Bold, fontSize = 14.sp, color = m3.text)
                                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                         M3Seed.entries.forEach { s ->
                                             val active = seed == s
@@ -2733,13 +2807,13 @@ fun AegisAndroidM3App(
                                                         .border(if (active) 3.dp else 1.dp, if (active) m3.text else m3.outlineVariant, CircleShape),
                                                 )
                                                 Spacer(Modifier.height(4.dp))
-                                                Text(s.displayName, fontSize = 11.sp, color = if (active) m3.primary else m3.textMuted)
+                                                Text(stringResource(s.displayNameRes), fontSize = 11.sp, color = if (active) m3.primary else m3.textMuted)
                                             }
                                         }
                                     }
                                     HorizontalDivider(color = m3.outlineVariant.copy(alpha = 0.5f))
                                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text("深色模式", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = m3.text)
+                                        Text(stringResource(R.string.settings_dark_mode), fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = m3.text)
                                         Switch(checked = darkMode, onCheckedChange = { onThemeChange(seed, it) })
                                     }
                                 }
@@ -2748,11 +2822,11 @@ fun AegisAndroidM3App(
                             // Persistent Login & Face Unlock Card
                             Surface(shape = RoundedCornerShape(22.dp), color = m3.surfaceLow, modifier = Modifier.fillMaxWidth()) {
                                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    Text("持久化登录与扫脸认证", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = m3.text)
+                                    Text(stringResource(R.string.settings_session_title), fontWeight = FontWeight.Bold, fontSize = 14.sp, color = m3.text)
                                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                                         Column(Modifier.weight(1f).padding(end = 10.dp)) {
-                                            Text("保持持久化登录", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = m3.text)
-                                            Text("由 Android Keystore 硬件芯片加密托管会话密钥，手机打开即用免每次输主密码", fontSize = 11.sp, color = m3.textMuted)
+                                            Text(stringResource(R.string.settings_stay_signed_in), fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = m3.text)
+                                            Text(stringResource(R.string.settings_stay_signed_in_desc), fontSize = 11.sp, color = m3.textMuted)
                                         }
                                         Switch(
                                             checked = persistentLogin,
@@ -2764,11 +2838,11 @@ fun AegisAndroidM3App(
                                                         AndroidSecurity.saveKeyRingHardware(activity, it)
                                                         hasSavedKeyRing = true
                                                     }
-                                                    toastMsg = "已开启手机端硬件加密持久化登录"
+                                                    toastMsg = activity.getString(R.string.settings_stay_signed_in_on)
                                                 } else {
                                                     AndroidSecurity.clearKeyRingHardware(activity)
                                                     hasSavedKeyRing = false
-                                                    toastMsg = "已关闭持久化登录（后台将自动擦除会话）"
+                                                    toastMsg = activity.getString(R.string.settings_stay_signed_in_off)
                                                 }
                                             },
                                         )
@@ -2777,8 +2851,8 @@ fun AegisAndroidM3App(
                                         HorizontalDivider(color = m3.outlineVariant.copy(alpha = 0.5f))
                                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                                             Column(Modifier.weight(1f).padding(end = 10.dp)) {
-                                                Text("打开 App 时需系统硬件认证", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = m3.text)
-                                                Text("开启后将由 Android Keystore TEE 硬件芯片强制门控（未通过生物识别或锁屏密码，底层密钥拒绝解封）", fontSize = 11.sp, color = m3.textMuted)
+                                                Text(stringResource(R.string.settings_require_bio), fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = m3.text)
+                                                Text(stringResource(R.string.settings_require_bio_desc), fontSize = 11.sp, color = m3.textMuted)
                                             }
                                             Switch(
                                                 checked = requireBiometricOnOpen,
@@ -2787,8 +2861,8 @@ fun AegisAndroidM3App(
                                                     if (enabled && currentR != null) {
                                                         AndroidSecurity.authenticateBiometric(
                                                             activity = activity,
-                                                            title = "启用 Keystore 硬件认证门控",
-                                                            subtitle = "验证强生物识别或锁屏密码以封存硬件受保护密钥",
+                                                            title = activity.getString(R.string.settings_require_bio_prompt_title),
+                                                            subtitle = activity.getString(R.string.settings_require_bio_prompt_subtitle),
                                                             requireHardwareStrong = true,
                                                             onSuccess = {
                                                                 try {
@@ -2796,12 +2870,12 @@ fun AegisAndroidM3App(
                                                                     requireBiometricOnOpen = true
                                                                     AndroidSecurity.saveRequireBiometricOnOpen(activity, true)
                                                                     hasSavedKeyRing = true
-                                                                    toastMsg = "已启用 Android Keystore 硬件用户认证门控"
+                                                                    toastMsg = activity.getString(R.string.settings_require_bio_on)
                                                                 } catch (e: Exception) {
-                                                                    toastMsg = "硬件密钥封装失败：${e.message}"
+                                                                    toastMsg = activity.getString(R.string.settings_require_bio_failed, formatSyncError(activity, e))
                                                                 }
                                                             },
-                                                            onError = { err -> toastMsg = "未通过认证，保持原设置：$err" },
+                                                            onError = { err -> toastMsg = activity.getString(R.string.settings_require_bio_cancelled, err) },
                                                         )
                                                     } else {
                                                         requireBiometricOnOpen = false
@@ -2810,7 +2884,7 @@ fun AegisAndroidM3App(
                                                             AndroidSecurity.saveKeyRingHardware(activity, it, requireHardwareAuth = false)
                                                             hasSavedKeyRing = true
                                                         }
-                                                        toastMsg = "已切换为打开即用"
+                                                        toastMsg = activity.getString(R.string.settings_require_bio_off)
                                                     }
                                                 },
                                             )
@@ -2901,8 +2975,8 @@ fun AegisAndroidM3App(
                             // Custom Cloud Database / Sync Node URL Card
                             Surface(shape = RoundedCornerShape(22.dp), color = m3.surfaceLow, modifier = Modifier.fillMaxWidth()) {
                                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Text("自定义同步服务器地址", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = m3.text)
-                                    Text("支持任意兼容 v2 协议的自托管服务器（VPS / Docker / Cloudflare Workers，3 秒无感同步）", fontSize = 11.5.sp, color = m3.textMuted)
+                                    Text(stringResource(R.string.settings_server_title), fontWeight = FontWeight.Bold, fontSize = 14.sp, color = m3.text)
+                                    Text(stringResource(R.string.settings_server_desc), fontSize = 11.5.sp, color = m3.textMuted)
                                     OutlinedTextField(
                                         value = serverUrl,
                                         onValueChange = { serverUrl = it },
@@ -2916,12 +2990,12 @@ fun AegisAndroidM3App(
                                                 serverUrl = AndroidSecurity.DEFAULT_SERVER_URL
                                                 lastPullSince = 0L
                                                 AndroidSecurity.saveServerUrl(activity, serverUrl)
-                                                toastMsg = "已恢复默认同步节点"
+                                                toastMsg = activity.getString(R.string.settings_server_reset_toast)
                                             },
                                             shape = RoundedCornerShape(999.dp),
                                             modifier = Modifier.weight(1f),
                                         ) {
-                                            Text("恢复默认", fontSize = 12.sp)
+                                            Text(stringResource(R.string.action_reset_default), fontSize = 12.sp)
                                         }
                                         Button(
                                             onClick = {
@@ -2940,19 +3014,19 @@ fun AegisAndroidM3App(
                                                             cachedRecords = mergeRes.records
                                                             services = parseSummaries(mergeRes.records, r)
                                                             AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(r), mergeRes.records, lastPullSince)
-                                                            toastMsg = "自定义同步地址已保存并同步 ${services.size} 条记录"
+                                                            toastMsg = activity.getString(R.string.settings_server_saved_synced, services.size)
                                                         } catch (e: Exception) {
-                                                            toastMsg = "地址已保存，同步提示：${e.message}"
+                                                            toastMsg = activity.getString(R.string.settings_server_saved_sync_err, formatSyncError(activity, e))
                                                         }
                                                     }
                                                 } else {
-                                                    toastMsg = "自定义同步地址已保存"
+                                                    toastMsg = activity.getString(R.string.settings_server_saved)
                                                 }
                                             },
                                             shape = RoundedCornerShape(999.dp),
                                             modifier = Modifier.weight(1.3f),
                                         ) {
-                                            Text("保存并同步", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                            Text(stringResource(R.string.action_save_and_sync), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                         }
                                     }
                                 }
@@ -2997,7 +3071,8 @@ fun AegisAndroidM3App(
                                         modifier = Modifier.fillMaxWidth(),
                                     )
                                     if (newMasterPw.isNotEmpty()) {
-                                        val (score, label, bits) = AegisCrypto.evaluateStrength(newMasterPw)
+                                        val (score, _, bits) = AegisCrypto.evaluateStrength(newMasterPw)
+                                        val label = localizedStrengthLabel(activity, score)
                                         val barColor = when (score) {
                                             0, 1 -> m3.error
                                             2 -> Color(0xFFF59E0B)
@@ -3011,7 +3086,7 @@ fun AegisAndroidM3App(
                                                 modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(999.dp)),
                                             )
                                             Text(
-                                                "密码强度：$label（约 $bits bit · 预计破解：${AegisCrypto.crackTimeLabel(bits)}）",
+                                                "密码强度：$label（约 $bits bit · 预计破解：${localizedCrackTimeLabel(activity, bits)}）",
                                                 fontSize = 11.sp,
                                                 color = barColor,
                                             )
@@ -3108,7 +3183,7 @@ fun AegisAndroidM3App(
                                                                 "主密码已在本地轮换并更新硬件缓存"
                                                             }
                                                         } catch (e: Exception) {
-                                                            toastMsg = "主密码轮换失败：${e.message ?: "请检查网络后重试"}"
+                                                            toastMsg = "主密码轮换失败：${formatSyncError(activity, e)}"
                                                         } finally {
                                                             rekeyBusy = false
                                                         }
@@ -3121,7 +3196,7 @@ fun AegisAndroidM3App(
                                         modifier = Modifier.fillMaxWidth().height(44.dp),
                                     ) {
                                         Text(
-                                            if (rekeyBusy) "正在 Argon2id 派生并同步..." else "验证身份并轮换主密码",
+                                            if (rekeyBusy) "正在派生密钥并同步..." else "验证身份并轮换主密码",
                                             fontSize = 13.sp,
                                             fontWeight = FontWeight.SemiBold,
                                         )
@@ -3134,7 +3209,7 @@ fun AegisAndroidM3App(
                                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                     Text("加密冷备份导出与导入 (v2)", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = m3.text)
                                     Text(
-                                        "采用系统存储访问框架（SAF）导出或导入 aegis-cold-backup-v2 密文文件，不含任何明文密码，与 Windows 桌面端完全互通",
+                                        "采用系统存储访问框架（SAF）导出或导入加密备份文件，不含任何明文密码，与 Windows 桌面端完全互通",
                                         fontSize = 11.5.sp,
                                         color = m3.textMuted,
                                     )
@@ -3191,22 +3266,60 @@ fun AegisAndroidM3App(
                                 }
                             }
 
-                            // Shield Status Card
+                            // Active Protections Card (Plain Language)
                             Surface(shape = RoundedCornerShape(22.dp), color = m3.surfaceLow, modifier = Modifier.fillMaxWidth()) {
                                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text("Android 纯原生安全盾牌", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = m3.text)
+                                    Text(stringResource(R.string.settings_protection_title), fontWeight = FontWeight.Bold, fontSize = 14.sp, color = m3.text)
                                     listOf(
-                                        "100% 纯原生 Kotlin + Jetpack Compose（0 WebView）",
-                                        "FLAG_SECURE 已启用（彻底屏蔽截屏、录屏与后台缩略图）",
-                                        "Android Keystore 硬件 AES-256-GCM 加密托管密钥与持久化会话",
-                                        "优先扫脸解锁 + 锁屏密码回退（签发电脑 X25519 免密登录）",
-                                        "离线三层密文缓存已就绪（断网可查，联网自动 12h 续期同步）",
-                                        "Android 13+ 敏感剪贴板隐藏预览 + 20 秒自动清空",
+                                        stringResource(R.string.settings_prot_1),
+                                        stringResource(R.string.settings_prot_2),
+                                        stringResource(R.string.settings_prot_3),
+                                        stringResource(R.string.settings_prot_4),
+                                        stringResource(R.string.settings_prot_5),
+                                        stringResource(R.string.settings_prot_6),
                                     ).forEach { line ->
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             Icon(Icons.Rounded.CheckCircle, null, tint = m3.success, modifier = Modifier.size(16.dp))
                                             Spacer(Modifier.width(8.dp))
                                             Text(line, fontSize = 12.sp, color = m3.text)
+                                        }
+                                    }
+                                    HorizontalDivider(
+                                        color = m3.outlineVariant.copy(alpha = 0.5f),
+                                        modifier = Modifier.padding(vertical = 4.dp),
+                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { showSecurityDetails = !showSecurityDetails },
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                                            Text(stringResource(R.string.settings_sec_details_title), fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = m3.text)
+                                            Text(stringResource(R.string.settings_sec_details_subtitle), fontSize = 11.sp, color = m3.textMuted)
+                                        }
+                                        Text(
+                                            if (showSecurityDetails) stringResource(R.string.settings_sec_details_hide) else stringResource(R.string.settings_sec_details_show),
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = m3.primary,
+                                        )
+                                    }
+                                    AnimatedVisibility(visible = showSecurityDetails) {
+                                        Surface(
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = m3.surfaceContainer,
+                                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                        ) {
+                                            Text(
+                                                stringResource(R.string.settings_sec_details_body),
+                                                fontSize = 11.5.sp,
+                                                lineHeight = 18.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = m3.textMuted,
+                                                modifier = Modifier.padding(12.dp),
+                                            )
                                         }
                                     }
                                 }
@@ -3220,12 +3333,12 @@ fun AegisAndroidM3App(
                                     token = null
                                     services = emptyList()
                                     onKeyRingChanged(null)
-                                    toastMsg = "已锁定并擦除内存密钥"
+                                    toastMsg = activity.getString(R.string.settings_lock_toast)
                                 },
                                 shape = RoundedCornerShape(999.dp),
                                 modifier = Modifier.fillMaxWidth().height(46.dp),
                             ) {
-                                Text("仅锁定（保留硬件密钥）", fontWeight = FontWeight.SemiBold)
+                                Text(stringResource(R.string.settings_lock_btn), fontWeight = FontWeight.SemiBold)
                             }
                             Button(
                                 onClick = {
@@ -3238,7 +3351,7 @@ fun AegisAndroidM3App(
                                 shape = RoundedCornerShape(999.dp),
                                 modifier = Modifier.fillMaxWidth().height(46.dp),
                             ) {
-                                Text("退出当前账号（清除本机密钥）", fontWeight = FontWeight.Bold)
+                                Text(stringResource(R.string.settings_logout_btn), fontWeight = FontWeight.Bold)
                             }
                         }
                     }
@@ -3585,7 +3698,7 @@ fun AegisAndroidM3App(
                                     try {
                                         activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)))
                                     } catch (_: Exception) {
-                                        toastMsg = "无法打开浏览器链接"
+                                        toastMsg = activity.getString(R.string.detail_open_url_failed)
                                     }
                                 },
                             ) {
@@ -3597,10 +3710,10 @@ fun AegisAndroidM3App(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Spacer(Modifier.width(4.dp))
-                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, "打开网址", tint = m3.primary, modifier = Modifier.size(13.dp))
+                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, stringResource(R.string.action_open_url), tint = m3.primary, modifier = Modifier.size(13.dp))
                             }
                         } else {
-                            Text(activeDetailSvc.url.ifBlank { "零知识三层加密条目" }, fontSize = 12.sp, color = m3.textMuted)
+                            Text(activeDetailSvc.url.ifBlank { stringResource(R.string.detail_encrypted_entry) }, fontSize = 12.sp, color = m3.textMuted)
                         }
                     }
                     IconButton(onClick = {
@@ -3610,7 +3723,7 @@ fun AegisAndroidM3App(
                             editorTarget = AndroidEditorTarget.EditAccount(activeDetailSvc, accId)
                         }
                     }) {
-                        Icon(Icons.Rounded.Edit, "编辑此号", tint = m3.primary)
+                        Icon(Icons.Rounded.Edit, stringResource(R.string.action_edit), tint = m3.primary)
                     }
                     IconButton(onClick = {
                         val obj = decryptedObj ?: return@IconButton
@@ -3628,7 +3741,7 @@ fun AegisAndroidM3App(
                                 payloadJson = payloadStr,
                                 baseRevision = baseRev,
                                 deleted = false,
-                                onlineSuccessToast = if (nextFav) "已加入星标" else "已取消星标",
+                                onlineSuccessToast = if (nextFav) activity.getString(R.string.detail_fav_added) else activity.getString(R.string.detail_fav_removed),
                                 offlineQueuedToast = if (nextFav) "已离线加入星标，联网后自动同步" else "已离线取消星标，联网后自动同步",
                             )
                         }
@@ -3689,7 +3802,7 @@ fun AegisAndroidM3App(
                                 )
                             }
                         }) {
-                            Icon(Icons.Rounded.DeleteOutline, "删除", tint = m3.error)
+                            Icon(Icons.Rounded.DeleteOutline, stringResource(R.string.action_delete), tint = m3.error)
                         }
                     }
                 }
@@ -3703,7 +3816,7 @@ fun AegisAndroidM3App(
                     ) {
                         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text(
-                                "此条目位于回收站中，您可以立即还原或彻底粉碎销毁（不可恢复）",
+                                stringResource(R.string.detail_trash_notice),
                                 fontSize = 12.sp,
                                 color = m3.onErrorContainer,
                                 fontWeight = FontWeight.Medium,
@@ -3725,7 +3838,7 @@ fun AegisAndroidM3App(
                                                 payloadJson = payloadStr,
                                                 baseRevision = baseRev,
                                                 deleted = false,
-                                                onlineSuccessToast = "已从回收站还原",
+                                                onlineSuccessToast = activity.getString(R.string.detail_restored_toast),
                                                 offlineQueuedToast = "已离线还原，联网后自动同步",
                                                 onAfterLocalApply = { detailSheetId = null },
                                             )
@@ -3734,7 +3847,7 @@ fun AegisAndroidM3App(
                                     shape = RoundedCornerShape(999.dp),
                                     modifier = Modifier.weight(1f),
                                 ) {
-                                    Text("还原条目", fontWeight = FontWeight.SemiBold)
+                                    Text(stringResource(R.string.detail_btn_restore), fontWeight = FontWeight.SemiBold)
                                 }
                                 Button(
                                     onClick = {
@@ -3748,7 +3861,7 @@ fun AegisAndroidM3App(
                                     shape = RoundedCornerShape(999.dp),
                                     modifier = Modifier.weight(1f),
                                 ) {
-                                    Text("彻底粉碎销毁", fontWeight = FontWeight.SemiBold)
+                                    Text(stringResource(R.string.detail_btn_shred), fontWeight = FontWeight.SemiBold)
                                 }
                             }
                         }
@@ -3797,7 +3910,7 @@ fun AegisAndroidM3App(
                         ) {
                             Icon(Icons.Rounded.Add, null, tint = m3.onPrimaryContainer, modifier = Modifier.size(14.dp))
                             Spacer(Modifier.width(3.dp))
-                            Text("追加子账号", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = m3.onPrimaryContainer)
+                            Text(stringResource(R.string.detail_btn_append_account), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = m3.onPrimaryContainer)
                         }
                     }
                 }
@@ -3808,7 +3921,8 @@ fun AegisAndroidM3App(
                     val pw = accObj.optString("password", "")
                     val totpSec = accObj.optString("totpSecret", "")
                     val notes = accObj.optString("notes", "")
-                    val (_, strLbl, _) = AegisCrypto.evaluateStrength(pw)
+                    val (pwScore, _, _) = AegisCrypto.evaluateStrength(pw)
+                    val strLbl = localizedStrengthLabel(activity, pwScore)
 
                     Surface(shape = RoundedCornerShape(20.dp), color = m3.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -3819,7 +3933,7 @@ fun AegisAndroidM3App(
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f)) {
                                         Text(
-                                            if (isCard) "银行卡号（每 4 位分组显示）" else "用户名 / 账号",
+                                            if (isCard) stringResource(R.string.detail_card_number_label) else stringResource(R.string.detail_username_label),
                                             fontSize = 11.sp,
                                             color = m3.textMuted,
                                         )
@@ -3836,13 +3950,13 @@ fun AegisAndroidM3App(
                                         color = m3.surfaceLowest,
                                         modifier = Modifier.clickable {
                                             if (isCard) {
-                                                copyTracked("纯数字卡号", uname.filter { !it.isWhitespace() && it != '-' })
+                                                copyTracked(activity.getString(R.string.detail_copy_card_number), uname.filter { !it.isWhitespace() && it != '-' })
                                             } else {
-                                                copyTracked("用户名", uname)
+                                                copyTracked(activity.getString(R.string.detail_copy_username), uname)
                                             }
                                         },
                                     ) {
-                                        Text("复制", fontSize = 12.sp, color = m3.text, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                                        Text(stringResource(R.string.action_copy), fontSize = 12.sp, color = m3.text, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
                                     }
                                 }
                             }
@@ -3851,7 +3965,7 @@ fun AegisAndroidM3App(
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f)) {
                                         Text(
-                                            if (isCard) "PIN / 安全码 (CVV)" else "密码 · 强度：$strLbl",
+                                            if (isCard) stringResource(R.string.detail_card_cvv_label) else stringResource(R.string.detail_password_strength_label, strLbl),
                                             fontSize = 11.sp,
                                             color = m3.textMuted,
                                         )
@@ -3870,14 +3984,14 @@ fun AegisAndroidM3App(
                                         Icon(if (showSecret) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, null, tint = m3.textMuted)
                                     }
                                     IconButton(onClick = { largeTypePassword = pw }) {
-                                        Icon(Icons.Rounded.ZoomIn, "大字模式", tint = m3.primary)
+                                        Icon(Icons.Rounded.ZoomIn, stringResource(R.string.action_large_type), tint = m3.primary)
                                     }
                                     Button(
-                                        onClick = { copyTracked("密码", pw) },
+                                        onClick = { copyTracked(activity.getString(R.string.detail_copy_password), pw) },
                                         shape = RoundedCornerShape(999.dp),
                                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                                     ) {
-                                        Text("复制", fontSize = 12.sp)
+                                        Text(stringResource(R.string.action_copy), fontSize = 12.sp)
                                     }
                                 }
                             }
@@ -3896,10 +4010,10 @@ fun AegisAndroidM3App(
                                             color = m3.surfaceLowest,
                                             modifier = Modifier.clickable {
                                                 val (curCode, _) = AegisCrypto.generateTotp(totpSec)
-                                                copyTracked("验证码", curCode.replace(" ", ""))
+                                                copyTracked(activity.getString(R.string.detail_copy_totp), curCode.replace(" ", ""))
                                             },
                                         ) {
-                                            Text("复制", fontSize = 12.sp, color = m3.text, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                                            Text(stringResource(R.string.action_copy), fontSize = 12.sp, color = m3.text, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
                                         }
                                     }
                                 }
@@ -3914,15 +4028,15 @@ fun AegisAndroidM3App(
                                         HorizontalDivider(color = m3.outlineVariant.copy(alpha = 0.5f))
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             Column(Modifier.weight(1f)) {
-                                                Text(fk.ifBlank { "自定义字段" }, fontSize = 11.sp, color = m3.textMuted)
+                                                Text(fk.ifBlank { stringResource(R.string.detail_custom_field_fallback) }, fontSize = 11.sp, color = m3.textMuted)
                                                 Text(fv, fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = m3.text)
                                             }
                                             Surface(
                                                 shape = RoundedCornerShape(999.dp),
                                                 color = m3.surfaceLowest,
-                                                modifier = Modifier.clickable { copyTracked(fk.ifBlank { "字段值" }, fv) },
+                                                modifier = Modifier.clickable { copyTracked(fk.ifBlank { activity.getString(R.string.detail_custom_value_fallback) }, fv) },
                                             ) {
-                                                Text("复制", fontSize = 12.sp, color = m3.text, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                                                Text(stringResource(R.string.action_copy), fontSize = 12.sp, color = m3.text, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
                                             }
                                         }
                                     }
@@ -3936,13 +4050,13 @@ fun AegisAndroidM3App(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                     ) {
-                                        Text(if (isNote) "安全笔记正文" else "加密备注", fontSize = 11.sp, color = m3.textMuted)
+                                        Text(if (isNote) stringResource(R.string.detail_note_body_label) else stringResource(R.string.detail_notes_label), fontSize = 11.sp, color = m3.textMuted)
                                         Surface(
                                             shape = RoundedCornerShape(999.dp),
                                             color = m3.surfaceLowest,
-                                            modifier = Modifier.clickable { copyTracked("加密笔记全文", notes) },
+                                            modifier = Modifier.clickable { copyTracked(activity.getString(R.string.detail_copy_notes), notes) },
                                         ) {
-                                            Text("复制全文", fontSize = 11.5.sp, color = m3.primary, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
+                                            Text(stringResource(R.string.action_copy_all), fontSize = 11.5.sp, color = m3.primary, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
                                         }
                                     }
                                     Text(notes, fontSize = 13.5.sp, color = m3.text, lineHeight = 20.sp)
@@ -4121,15 +4235,19 @@ fun AegisAndroidM3App(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 val sheetTitle = when (curEditor) {
-                    is AndroidEditorTarget.NewService -> "新建保险库条目（双端加密同步）"
-                    is AndroidEditorTarget.AppendAccount -> "为「${existingSvc?.title}」追加子账号"
-                    is AndroidEditorTarget.EditAccount -> "编辑子账号"
+                    is AndroidEditorTarget.NewService -> stringResource(R.string.editor_title_new)
+                    is AndroidEditorTarget.AppendAccount -> stringResource(R.string.editor_title_append, existingSvc?.title ?: "")
+                    is AndroidEditorTarget.EditAccount -> stringResource(R.string.editor_title_edit)
                 }
                 Text(sheetTitle, fontWeight = FontWeight.Bold, fontSize = 18.sp, color = m3.text)
 
                 if (curEditor !is AndroidEditorTarget.AppendAccount) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("login" to "登录账号", "card" to "银行卡", "note" to "安全笔记").forEach { (k, lbl) ->
+                        listOf(
+                            "login" to stringResource(R.string.editor_cat_login),
+                            "card" to stringResource(R.string.editor_cat_card),
+                            "note" to stringResource(R.string.editor_cat_note),
+                        ).forEach { (k, lbl) ->
                             val active = newCategory == k
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
@@ -4155,7 +4273,7 @@ fun AegisAndroidM3App(
                                 when (newCategory) {
                                     "card" -> "卡片名称（如 招商银行信用卡）*"
                                     "note" -> "笔记标题（如 恢复代码 / 密钥备忘）*"
-                                    else -> "名称（如 GitHub / Google）*"
+                                    else -> stringResource(R.string.editor_field_title)
                                 }
                             )
                         },
@@ -4187,7 +4305,7 @@ fun AegisAndroidM3App(
                         value = newLabel,
                         onValueChange = { newLabel = it },
                         label = {
-                            Text(if (isCard) "持卡人 / 卡片标签（可选）" else "子账户标签（如 主力号 / 工作号 / 小号）")
+                            Text(if (isCard) "持卡人 / 卡片标签（可选）" else stringResource(R.string.editor_field_label))
                         },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
@@ -4279,9 +4397,9 @@ fun AegisAndroidM3App(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("自定义加密字段", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = m3.textMuted)
+                    Text(stringResource(R.string.editor_custom_fields_title), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = m3.textMuted)
                     TextButton(onClick = { customFields.add("" to "") }) {
-                        Text("+ 添加字段", fontSize = 12.sp, color = m3.primary)
+                        Text(stringResource(R.string.action_add_field), fontSize = 12.sp, color = m3.primary)
                     }
                 }
                 customFields.forEachIndexed { idx, pair ->
@@ -4294,7 +4412,7 @@ fun AegisAndroidM3App(
                         OutlinedTextField(
                             value = pair.first,
                             onValueChange = { customFields[idx] = it to pair.second },
-                            label = { Text("字段名") },
+                            label = { Text(stringResource(R.string.editor_field_custom_key)) },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                             keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Next) }),
@@ -4304,7 +4422,7 @@ fun AegisAndroidM3App(
                         OutlinedTextField(
                             value = pair.second,
                             onValueChange = { customFields[idx] = pair.first to it },
-                            label = { Text("字段值") },
+                            label = { Text(stringResource(R.string.editor_field_custom_value)) },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(
                                 imeAction = if (isLastCustomField) ImeAction.Done else ImeAction.Next,
@@ -4317,7 +4435,7 @@ fun AegisAndroidM3App(
                             modifier = Modifier.weight(1.2f),
                         )
                         IconButton(onClick = { customFields.removeAt(idx) }) {
-                            Icon(Icons.Rounded.Close, "删除字段", tint = m3.error)
+                            Icon(Icons.Rounded.Close, stringResource(R.string.action_remove_field), tint = m3.error)
                         }
                     }
                 }
@@ -4326,7 +4444,7 @@ fun AegisAndroidM3App(
                     OutlinedTextField(
                         value = newNotes,
                         onValueChange = { newNotes = it },
-                        label = { Text("加密备注（可选，支持多行）") },
+                        label = { Text(stringResource(R.string.editor_field_notes)) },
                         singleLine = false,
                         minLines = 3,
                         maxLines = 6,
@@ -4345,8 +4463,8 @@ fun AegisAndroidM3App(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(Modifier.weight(1f)) {
-                            Text("设为蜜罐诱饵条目", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = m3.text)
-                            Text("电脑端有人查看或复制该条目时，将立即锁屏擦除内存并向手机雷达发送告警", fontSize = 11.sp, color = m3.textMuted)
+                            Text(stringResource(R.string.editor_honeypot_title), fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = m3.text)
+                            Text(stringResource(R.string.editor_honeypot_desc), fontSize = 11.sp, color = m3.textMuted)
                         }
                         Switch(checked = newIsHoneypot, onCheckedChange = { newIsHoneypot = it })
                     }
@@ -4356,7 +4474,7 @@ fun AegisAndroidM3App(
                 Button(
                     onClick = {
                         if (newTitle.isBlank()) {
-                            toastMsg = "请输入名称"
+                            toastMsg = activity.getString(R.string.editor_validation_title)
                             return@Button
                         }
                         val parsedTotp = AegisCrypto.parseTotpSecret(newTotp)
@@ -4436,12 +4554,12 @@ fun AegisAndroidM3App(
                                     payloadJson = svcJson.toString(),
                                     baseRevision = baseRev,
                                     deleted = false,
-                                    onlineSuccessToast = "已三层加密保存并同步至双端！",
-                                    offlineQueuedToast = "已离线三层加密保存，联网后自动同步",
+                                    onlineSuccessToast = activity.getString(R.string.editor_saved_toast),
+                                    offlineQueuedToast = "已离线加密保存，联网后自动同步",
                                     onAfterLocalApply = { editorTarget = null },
                                 )
                             } catch (e: Exception) {
-                                toastMsg = "保存失败：${e.message}"
+                                toastMsg = activity.getString(R.string.editor_save_failed, formatSyncError(activity, e))
                             } finally {
                                 saving = false
                             }
@@ -4451,7 +4569,7 @@ fun AegisAndroidM3App(
                     shape = RoundedCornerShape(999.dp),
                     modifier = Modifier.fillMaxWidth().height(48.dp),
                 ) {
-                    Text(if (saving) "正在三层加密并同步..." else "保存并同步双端", fontWeight = FontWeight.SemiBold)
+                    Text(if (saving) stringResource(R.string.editor_saving_btn) else stringResource(R.string.editor_save_btn), fontWeight = FontWeight.SemiBold)
                 }
             }
         }

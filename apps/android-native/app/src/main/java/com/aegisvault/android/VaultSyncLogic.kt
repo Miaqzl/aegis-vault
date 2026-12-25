@@ -158,7 +158,7 @@ internal fun parseSummaryRecord(
                 accounts.add(
                     AndroidAccountSummary(
                         id = a.optString("id", UUID.randomUUID().toString()),
-                        label = a.optString("label", "主力号"),
+                        label = a.optString("label", "#${i + 1}"),
                         username = a.optString("username", ""),
                         hasPassword = pw.isNotEmpty(),
                         strengthScore = score,

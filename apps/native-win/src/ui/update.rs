@@ -10,10 +10,10 @@ use crate::ui::{
     extract_hwnd_task, set_session_unlocked, shuffled_keypad, touch_activity, AegisApp, AuthMode,
     AuthSetupOutcome, BoxedSession, ColdBackupOutcome, EditForm, JitReveal, Message,
     PendingBackupImport, PendingConfirm, RailTab, RemotePollOutcome, RestoreSource,
-    StorageErrorBanner, StorageRetryAction, ToastNotice, UnlockOutcome,
+    StorageErrorBanner, StorageRetryAction, SyncStatus, ToastNotice, UnlockOutcome,
 };
-use crate::vault::{self, RemoteLoginPollResult, VaultSession};
-use crate::win_security::platform;
+use crate::vault::{self, RemoteLoginPollResult, VaultError, VaultSession};
+use crate::win_security::{platform, SecurityError};
 use iced::keyboard;
 use iced::widget::{scrollable, text_editor, text_input};
 use iced::{window, Size, Task};
@@ -51,6 +51,11 @@ impl AegisApp {
             message: tf(self.lang, "storage.err_banner", &[err]),
             retry,
         });
+    }
+
+    fn set_vault_storage_error(&mut self, err: &VaultError, retry: StorageRetryAction) {
+        let msg = err.localized(self.lang);
+        self.set_storage_error(&msg, retry);
     }
 
     fn abort_all_tasks(&mut self) {
@@ -213,7 +218,7 @@ impl AegisApp {
                         return true;
                     }
                     Err(e) => {
-                        self.set_storage_error(
+                        self.set_vault_storage_error(
                             &e,
                             StorageRetryAction::SetTrashed {
                                 id: id.to_string(),
@@ -721,17 +726,13 @@ impl AegisApp {
                         self.settings_local_only = out.meta.local_only;
                         self.settings_allow_insecure = out.meta.allow_insecure_local;
                         self.selected_service_id = out.summaries.first().map(|s| s.id.clone());
-                        self.sync_status = t(
-                            self.lang,
-                            if out.meta.local_only {
-                                "vault.sync_local_only"
-                            } else if out.registered_online || mode == AuthMode::Restore {
-                                "vault.sync_done"
-                            } else {
-                                "vault.sync_offline"
-                            },
-                        )
-                        .to_string();
+                        self.sync_status = if out.meta.local_only {
+                            SyncStatus::LocalOnly
+                        } else if out.registered_online || mode == AuthMode::Restore {
+                            SyncStatus::Synced
+                        } else {
+                            SyncStatus::Offline
+                        };
                         self.meta = Some(out.meta);
                         self.session = Some(sess);
                         set_session_unlocked(true);
@@ -750,7 +751,7 @@ impl AegisApp {
                         ));
                     }
                     Err(e) => {
-                        self.auth_error = Some(e);
+                        self.auth_error = Some(e.localized(self.lang));
                         self.error_shake_at = Some(Instant::now());
                     }
                 }
@@ -837,7 +838,7 @@ impl AegisApp {
                             platform::verify_windows_hello_pin(hwnd, &prompt)
                         })
                         .await
-                        .unwrap_or_else(|_| Err("failed".into()))
+                        .unwrap_or_else(|_| Err(SecurityError::PinFailed("task aborted".into())))
                     },
                     move |result| Message::PinUnlockFinished { epoch, result },
                 )
@@ -886,20 +887,21 @@ impl AegisApp {
                             self.auth_error = Some(tf(
                                 self.lang,
                                 "auth.err_pin_failed",
-                                &["DPAPI key mismatch"],
+                                &[t(self.lang, "auth.err_pin_key_mismatch")],
                             ));
                             self.error_shake_at = Some(Instant::now());
                         }
                     }
-                    Err(e) if e == "canceled" => {
+                    Err(SecurityError::PinCanceled) => {
                         self.auth_error = Some(t(self.lang, "auth.err_pin_canceled").to_string());
                     }
-                    Err(e) if e == "unavailable" => {
+                    Err(SecurityError::PinUnavailable) => {
                         self.auth_error =
                             Some(t(self.lang, "auth.err_pin_unavailable").to_string());
                     }
                     Err(e) => {
-                        self.auth_error = Some(tf(self.lang, "auth.err_pin_failed", &[&e]));
+                        let msg = e.localized(self.lang);
+                        self.auth_error = Some(tf(self.lang, "auth.err_pin_failed", &[&msg]));
                         self.error_shake_at = Some(Instant::now());
                     }
                 }
@@ -919,7 +921,7 @@ impl AegisApp {
                             platform::verify_windows_hello_pin(hwnd, &prompt)
                         })
                         .await
-                        .unwrap_or_else(|_| Err("failed".into()))
+                        .unwrap_or_else(|_| Err(SecurityError::PinFailed("task aborted".into())))
                     },
                     move |result| Message::EnablePinFinished { epoch, result },
                 )
@@ -942,18 +944,22 @@ impl AegisApp {
                                     self.set_toast(t(self.lang, "toast.pin_enabled"));
                                 }
                                 Err(e) => {
-                                    self.set_toast(tf(self.lang, "auth.err_pin_failed", &[&e]))
+                                    let msg = e.localized(self.lang);
+                                    self.set_toast(tf(self.lang, "auth.err_pin_failed", &[&msg]));
                                 }
                             }
                         }
                     }
-                    Err(e) if e == "canceled" => {
+                    Err(SecurityError::PinCanceled) => {
                         self.set_toast(t(self.lang, "auth.err_pin_canceled"))
                     }
-                    Err(e) if e == "unavailable" => {
+                    Err(SecurityError::PinUnavailable) => {
                         self.set_toast(t(self.lang, "auth.err_pin_unavailable"))
                     }
-                    Err(e) => self.set_toast(tf(self.lang, "auth.err_pin_failed", &[&e])),
+                    Err(e) => {
+                        let msg = e.localized(self.lang);
+                        self.set_toast(tf(self.lang, "auth.err_pin_failed", &[&msg]));
+                    }
                 }
                 Task::none()
             }
@@ -986,7 +992,7 @@ impl AegisApp {
                         task
                     }
                     Err(e) => {
-                        self.auth_error = Some(e);
+                        self.auth_error = Some(e.localized(self.lang));
                         self.error_shake_at = Some(Instant::now());
                         Task::none()
                     }
@@ -1011,7 +1017,8 @@ impl AegisApp {
                         self.remote_login_pending = false;
                         self.remote_login_handle = None;
                         self.remote_login_bundle = None;
-                        self.auth_error = Some(tf(self.lang, "auth.err_remote_failed", &[&e]));
+                        let msg = e.localized(self.lang);
+                        self.auth_error = Some(tf(self.lang, "auth.err_remote_failed", &[&msg]));
                         self.error_shake_at = Some(Instant::now());
                     }
                 }
@@ -1050,7 +1057,7 @@ impl AegisApp {
                                     }
                                 })
                                 .await
-                                .map_err(|e| e.to_string())
+                                .map_err(|e| VaultError::Crypto(e.to_string()))
                             }
                         }
                     },
@@ -1120,7 +1127,7 @@ impl AegisApp {
                             priv_k.zeroize();
                         }
                         self.remote_login_bundle = None;
-                        self.auth_error = Some(e);
+                        self.auth_error = Some(e.localized(self.lang));
                     }
                 }
                 Task::none()
@@ -1195,7 +1202,7 @@ impl AegisApp {
                                         self.storage_error = None;
                                     }
                                     Err(e) => {
-                                        self.set_storage_error(
+                                        self.set_vault_storage_error(
                                             &e,
                                             StorageRetryAction::ToggleFavorite(id),
                                         );
@@ -1582,8 +1589,8 @@ impl AegisApp {
                         let merge =
                             sess.merge_cloud_records_in_memory(&mut next_records, res.remote);
                         if let Err(e) = vault::save_records(&next_records) {
-                            self.sync_status = t(self.lang, "vault.sync_offline").to_string();
-                            self.set_storage_error(&e, StorageRetryAction::TriggerSync);
+                            self.sync_status = SyncStatus::Offline;
+                            self.set_vault_storage_error(&e, StorageRetryAction::TriggerSync);
                             return Task::none();
                         }
                         self.records = next_records;
@@ -1591,25 +1598,26 @@ impl AegisApp {
                         if merge.max_accepted_updated_at > next_meta.last_pull_since {
                             next_meta.last_pull_since = merge.max_accepted_updated_at;
                             if let Err(e) = vault::save_meta(&next_meta) {
-                                self.sync_status = t(self.lang, "vault.sync_offline").to_string();
-                                self.set_storage_error(&e, StorageRetryAction::TriggerSync);
+                                self.sync_status = SyncStatus::Offline;
+                                self.set_vault_storage_error(&e, StorageRetryAction::TriggerSync);
                                 return Task::none();
                             }
                             self.meta = Some(next_meta);
                         }
                         self.storage_error = None;
-                        self.sync_status = t(self.lang, "vault.sync_done").to_string();
+                        self.sync_status = SyncStatus::Synced;
                         if manual {
                             self.set_toast(t(self.lang, "toast.sync_ok"));
                         }
                     }
-                    Err(e) if e.contains("revoked") || e.contains("kill-switch") => {
+                    Err(e) if e.is_revoked() => {
                         self.lock_now(Some(t(self.lang, "toast.lock_revoked").to_string()));
                     }
                     Err(e) => {
-                        self.sync_status = t(self.lang, "vault.sync_offline").to_string();
+                        self.sync_status = SyncStatus::Offline;
                         if manual {
-                            self.set_toast(tf(self.lang, "toast.sync_err", &[&e]));
+                            let msg = e.localized(self.lang);
+                            self.set_toast(tf(self.lang, "toast.sync_err", &[&msg]));
                         }
                     }
                 }
@@ -1621,7 +1629,7 @@ impl AegisApp {
                 }
                 if self.sync_inflight {
                     self.sync_inflight = false;
-                    self.sync_status = t(self.lang, "vault.sync_canceled").to_string();
+                    self.sync_status = SyncStatus::Canceled;
                 }
                 Task::none()
             }
@@ -1660,7 +1668,7 @@ impl AegisApp {
                             tf(self.lang, "toast.breach_found", &[&n.to_string()])
                         });
                     }
-                    Err(e) => self.set_toast(e),
+                    Err(e) => self.set_toast(e.localized(self.lang)),
                 }
                 Task::none()
             }
@@ -1690,7 +1698,7 @@ impl AegisApp {
                             self.set_toast(tf(self.lang, "toast.purge_ok", &[&purged.to_string()]));
                         }
                         Err(e) => {
-                            self.set_storage_error(&e, StorageRetryAction::PurgeTombstones);
+                            self.set_vault_storage_error(&e, StorageRetryAction::PurgeTombstones);
                         }
                     }
                     return Task::none();
@@ -1736,11 +1744,14 @@ impl AegisApp {
                                 ));
                             }
                             Err(e) => {
-                                self.set_storage_error(&e, StorageRetryAction::PurgeTombstones);
+                                self.set_vault_storage_error(
+                                    &e,
+                                    StorageRetryAction::PurgeTombstones,
+                                );
                             }
                         }
                     }
-                    Err(e) => self.set_toast(e),
+                    Err(e) => self.set_toast(e.localized(self.lang)),
                 }
                 Task::none()
             }
@@ -1792,7 +1803,7 @@ impl AegisApp {
             }
             Message::GenCopy => {
                 let v = self.gen_preview.clone();
-                self.copy_tracked("Password", &v);
+                self.copy_tracked(t(self.lang, "vault.field_password"), &v);
                 Task::none()
             }
 
@@ -1849,22 +1860,25 @@ impl AegisApp {
                             let is_local = next_meta.local_only;
                             self.meta = Some(next_meta);
                             self.storage_error = None;
-                            self.sync_status = t(
-                                self.lang,
-                                if is_local {
-                                    "vault.sync_local_only"
-                                } else {
-                                    "vault.sync_ready"
-                                },
-                            )
-                            .to_string();
+                            self.sync_status = if is_local {
+                                SyncStatus::LocalOnly
+                            } else {
+                                SyncStatus::Ready
+                            };
                             self.set_toast(t(self.lang, "toast.server_saved"));
                         }
                         Err(e) => {
-                            self.set_storage_error(&e, StorageRetryAction::SaveServerSettings);
+                            self.set_vault_storage_error(
+                                &e,
+                                StorageRetryAction::SaveServerSettings,
+                            );
                         }
                     }
                 }
+                Task::none()
+            }
+            Message::ToggleSecurityDetails => {
+                self.show_security_details = !self.show_security_details;
                 Task::none()
             }
             Message::RekeyNewPwChanged(s) => {
@@ -1880,7 +1894,7 @@ impl AegisApp {
                     return Task::none();
                 }
                 let Ok(sk) = platform::dpapi_load_secret_key() else {
-                    self.set_toast("DPAPI Secret Key required");
+                    self.set_toast(t(self.lang, "toast.secret_key_required"));
                     return Task::none();
                 };
                 let (Some(meta), Some(sess)) = (self.meta.clone(), self.session.as_mut()) else {
@@ -1940,7 +1954,7 @@ impl AegisApp {
                             ));
                         }
                     }
-                    Err(e) => self.set_toast(e),
+                    Err(e) => self.set_toast(e.localized(self.lang)),
                 }
                 Task::none()
             }
@@ -1966,7 +1980,7 @@ impl AegisApp {
                                 self.set_toast(t(self.lang, "toast.duress_saved"));
                             }
                             Err(e) => {
-                                self.set_storage_error(
+                                self.set_vault_storage_error(
                                     &e,
                                     StorageRetryAction::SubmitDuressPassword,
                                 );
@@ -2438,15 +2452,11 @@ impl AegisApp {
                     self.settings_local_only = meta.local_only;
                     self.settings_allow_insecure = meta.allow_insecure_local;
                     self.selected_service_id = sums.first().map(|s| s.id.clone());
-                    self.sync_status = t(
-                        self.lang,
-                        if meta.local_only {
-                            "vault.sync_local_only"
-                        } else {
-                            "vault.sync_ready"
-                        },
-                    )
-                    .to_string();
+                    self.sync_status = if meta.local_only {
+                        SyncStatus::LocalOnly
+                    } else {
+                        SyncStatus::Ready
+                    };
                     let count = recs.len();
                     self.meta = Some(meta);
                     self.session = Some(sess);
@@ -2531,15 +2541,15 @@ impl AegisApp {
                             canary_envelope: canary,
                         };
                         meta.meta_policy_mac = sess.sign_meta_policy(&meta);
-                        Ok::<_, String>((sess, meta, pubkey))
+                        Ok::<_, VaultError>((sess, meta, pubkey))
                     })
                     .await
-                    .map_err(|e| e.to_string())??;
+                    .map_err(|e| VaultError::Crypto(e.to_string()))??;
 
                     let registered_online = if !meta.local_only {
                         match vault::register_on_server_async(&meta, &pubkey).await {
                             Ok(()) => true,
-                            Err(e) if e.contains("exists") => return Err(e),
+                            Err(e) if e.is_account_exists() => return Err(e),
                             Err(_) => false,
                         }
                     } else {
@@ -2549,7 +2559,7 @@ impl AegisApp {
                     let meta_to_save = meta.clone();
                     tokio::task::spawn_blocking(move || vault::save_meta(&meta_to_save))
                         .await
-                        .map_err(|e| e.to_string())??;
+                        .map_err(|e| VaultError::Crypto(e.to_string()))??;
 
                     Ok(AuthSetupOutcome {
                         meta,
@@ -2623,7 +2633,7 @@ impl AegisApp {
             match platform::dpapi_load_secret_key() {
                 Ok(s) => s,
                 Err(e) => {
-                    self.auth_error = Some(e);
+                    self.auth_error = Some(e.localized(self.lang));
                     self.error_shake_at = Some(Instant::now());
                     return Task::none();
                 }
@@ -2757,7 +2767,7 @@ impl AegisApp {
                         self.set_toast(t(self.lang, "toast.shred_ok"));
                     }
                     Err(e) => {
-                        self.set_storage_error(&e, StorageRetryAction::ShredService(id));
+                        self.set_vault_storage_error(&e, StorageRetryAction::ShredService(id));
                     }
                 }
             }
@@ -2894,13 +2904,13 @@ impl AegisApp {
                     }
                     Err(e) => {
                         self.editor = Some(form);
-                        self.set_storage_error(&e, StorageRetryAction::SaveEditor);
+                        self.set_vault_storage_error(&e, StorageRetryAction::SaveEditor);
                     }
                 }
             }
             Err(e) => {
                 self.editor = Some(form);
-                self.set_storage_error(&e, StorageRetryAction::SaveEditor);
+                self.set_vault_storage_error(&e, StorageRetryAction::SaveEditor);
             }
         }
         Task::none()
@@ -2933,7 +2943,7 @@ impl AegisApp {
             .collect();
         let cached_token = self.cached_token.clone();
         self.sync_inflight = true;
-        self.sync_status = t(self.lang, "vault.sync_running").to_string();
+        self.sync_status = SyncStatus::Running;
         let epoch = self.session_epoch;
         let (task, handle) = Task::perform(
             vault::run_bg_sync_job_async(meta, bundle, cached_token, dirty),

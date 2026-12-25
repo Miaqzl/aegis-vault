@@ -76,4 +76,41 @@ mod tests {
         assert_eq!(tf(Lang::EnUs, "vault.count_items", &["5"]), "5 items");
         assert_eq!(tf(Lang::ZhCn, "vault.count_items", &["5"]), "5 项");
     }
+
+    #[test]
+    fn everyday_copy_excludes_raw_crypto_and_os_jargon() {
+        let forbidden = [
+            "Argon2id",
+            "XChaCha20-Poly1305",
+            "WDA_EXCLUDEFROMCAPTURE",
+            "GF(256)",
+            "Shamir",
+            "DPAPI",
+            "0 WebView",
+            "Zero-WebView",
+            "WebView",
+            "CryptProtectMemory",
+            "VirtualLock",
+        ];
+        for (lang_name, map) in [
+            ("en-US", map_for(Lang::EnUs)),
+            ("zh-CN", map_for(Lang::ZhCn)),
+        ] {
+            for (key, val) in map {
+                if key.starts_with("settings.sec_details_") {
+                    continue;
+                }
+                for term in forbidden {
+                    assert!(
+                        !val.contains(term),
+                        "Found raw jargon '{}' in {} key '{}': {}",
+                        term,
+                        lang_name,
+                        key,
+                        val
+                    );
+                }
+            }
+        }
+    }
 }

@@ -1,4 +1,68 @@
+use crate::i18n::{t, tf, Lang};
+use crate::storage::StorageError;
 use serde::Serialize;
+use std::fmt;
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecurityError {
+    Storage(StorageError),
+    ProtectData(String),
+    UnprotectData(String),
+    SecretKeyNotSaved,
+    InvalidUtf8(String),
+    AuthBundleNotBound,
+    InvalidAuthBundleLength,
+    PinNotEnrolled,
+    CorruptedPinBlob,
+    PinUnavailable,
+    PinCanceled,
+    PinFailed(String),
+    ProtectMemory(String),
+    UnprotectMemory(String),
+    ClipboardOpen,
+    ClipboardAlloc,
+    WindowsOnly,
+}
+
+#[allow(dead_code)]
+impl SecurityError {
+    pub fn localized(&self, lang: Lang) -> String {
+        match self {
+            SecurityError::Storage(e) => e.localized(lang),
+            SecurityError::ProtectData(e) => tf(lang, "err.security_protect_data", &[e]),
+            SecurityError::UnprotectData(e) => tf(lang, "err.security_unprotect_data", &[e]),
+            SecurityError::SecretKeyNotSaved => t(lang, "err.security_sk_not_saved").to_string(),
+            SecurityError::InvalidUtf8(e) => tf(lang, "err.security_invalid_utf8", &[e]),
+            SecurityError::AuthBundleNotBound => t(lang, "err.security_auth_not_bound").to_string(),
+            SecurityError::InvalidAuthBundleLength => t(lang, "err.security_auth_len").to_string(),
+            SecurityError::PinNotEnrolled => t(lang, "err.security_pin_not_enrolled").to_string(),
+            SecurityError::CorruptedPinBlob => t(lang, "err.security_pin_corrupted").to_string(),
+            SecurityError::PinUnavailable => t(lang, "err.security_pin_unavailable").to_string(),
+            SecurityError::PinCanceled => t(lang, "err.security_pin_canceled").to_string(),
+            SecurityError::PinFailed(e) => tf(lang, "err.security_pin_failed", &[e]),
+            SecurityError::ProtectMemory(e) => tf(lang, "err.security_protect_mem", &[e]),
+            SecurityError::UnprotectMemory(e) => tf(lang, "err.security_unprotect_mem", &[e]),
+            SecurityError::ClipboardOpen => t(lang, "err.security_clipboard_open").to_string(),
+            SecurityError::ClipboardAlloc => t(lang, "err.security_clipboard_alloc").to_string(),
+            SecurityError::WindowsOnly => t(lang, "err.security_windows_only").to_string(),
+        }
+    }
+}
+
+impl fmt::Display for SecurityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.localized(Lang::EnUs))
+    }
+}
+
+impl std::error::Error for SecurityError {}
+
+impl From<StorageError> for SecurityError {
+    fn from(err: StorageError) -> Self {
+        SecurityError::Storage(err)
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,7 +82,7 @@ pub struct SecurityShieldStatus {
 
 #[cfg(windows)]
 pub mod platform {
-    use super::SecurityShieldStatus;
+    use super::{SecurityError, SecurityShieldStatus};
     use crate::crypto::{AuthOnlyBundle, VaultKeyRing};
     use crate::storage;
     use std::ffi::c_void;
@@ -79,32 +143,35 @@ pub mod platform {
     struct DpapiBlobSpec {
         file_name: &'static str,
         entropy: &'static [u8],
-        missing_err: &'static str,
+        missing_err: SecurityError,
     }
 
     const DPAPI_SECRET_KEY_SPEC: DpapiBlobSpec = DpapiBlobSpec {
         file_name: "sk.dpapi",
         entropy: DPAPI_ENTROPY,
-        missing_err: "未保存 DPAPI Secret Key",
+        missing_err: SecurityError::SecretKeyNotSaved,
     };
 
     const DPAPI_AUTH_BUNDLE_SPEC: DpapiBlobSpec = DpapiBlobSpec {
         file_name: "ak_v2.dpapi",
         entropy: DPAPI_AUTHKEY_ENTROPY,
-        missing_err: "未绑定本机一键授权凭证，请先使用主密码解锁一次",
+        missing_err: SecurityError::AuthBundleNotBound,
     };
 
     const DPAPI_PIN_RING_SPEC: DpapiBlobSpec = DpapiBlobSpec {
         file_name: "pin_v2.dpapi",
         entropy: DPAPI_PIN_RING_ENTROPY,
-        missing_err: "Windows PIN unlock not enrolled",
+        missing_err: SecurityError::PinNotEnrolled,
     };
 
-    fn dpapi_blob_path(spec: &DpapiBlobSpec) -> Result<std::path::PathBuf, String> {
+    fn dpapi_blob_path(spec: &DpapiBlobSpec) -> Result<std::path::PathBuf, SecurityError> {
         Ok(storage::data_dir()?.join(spec.file_name))
     }
 
-    fn dpapi_protect_bytes(mut input_bytes: Vec<u8>, entropy: &[u8]) -> Result<Vec<u8>, String> {
+    fn dpapi_protect_bytes(
+        mut input_bytes: Vec<u8>,
+        entropy: &[u8],
+    ) -> Result<Vec<u8>, SecurityError> {
         let mut entropy_bytes = entropy.to_vec();
         let in_blob = CRYPT_INTEGER_BLOB {
             cbData: input_bytes.len() as u32,
@@ -127,7 +194,7 @@ pub mod platform {
             )
         };
         input_bytes.zeroize();
-        res.map_err(|e| format!("DPAPI CryptProtectData failed: {}", e))?;
+        res.map_err(|e| SecurityError::ProtectData(e.to_string()))?;
         let encrypted = unsafe {
             let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
             let vec = slice.to_vec();
@@ -137,7 +204,10 @@ pub mod platform {
         Ok(encrypted)
     }
 
-    fn dpapi_unprotect_bytes(mut encrypted: Vec<u8>, entropy: &[u8]) -> Result<Vec<u8>, String> {
+    fn dpapi_unprotect_bytes(
+        mut encrypted: Vec<u8>,
+        entropy: &[u8],
+    ) -> Result<Vec<u8>, SecurityError> {
         let mut entropy_bytes = entropy.to_vec();
         let in_blob = CRYPT_INTEGER_BLOB {
             cbData: encrypted.len() as u32,
@@ -158,7 +228,7 @@ pub mod platform {
                 CRYPTPROTECT_UI_FORBIDDEN,
                 &mut out_blob,
             )
-            .map_err(|e| format!("DPAPI CryptUnprotectData failed: {}", e))?;
+            .map_err(|e| SecurityError::UnprotectData(e.to_string()))?;
             let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
             let plain = slice.to_vec();
             std::ptr::write_bytes(out_blob.pbData, 0, out_blob.cbData as usize);
@@ -167,29 +237,30 @@ pub mod platform {
         }
     }
 
-    fn dpapi_save_blob(spec: &DpapiBlobSpec, plaintext: Vec<u8>) -> Result<(), String> {
+    fn dpapi_save_blob(spec: &DpapiBlobSpec, plaintext: Vec<u8>) -> Result<(), SecurityError> {
         let encrypted = dpapi_protect_bytes(plaintext, spec.entropy)?;
         let path = dpapi_blob_path(spec)?;
-        storage::atomic_write_with_backups(&path, &encrypted, 0)
+        storage::atomic_write_with_backups(&path, &encrypted, 0)?;
+        Ok(())
     }
 
     fn dpapi_has_blob(spec: &DpapiBlobSpec) -> bool {
         dpapi_blob_path(spec).map(|p| p.exists()).unwrap_or(false)
     }
 
-    fn dpapi_load_blob(spec: &DpapiBlobSpec) -> Result<Vec<u8>, String> {
+    fn dpapi_load_blob(spec: &DpapiBlobSpec) -> Result<Vec<u8>, SecurityError> {
         let path = dpapi_blob_path(spec)?;
-        let encrypted = std::fs::read(&path).map_err(|_| spec.missing_err.to_string())?;
+        let encrypted = std::fs::read(&path).map_err(|_| spec.missing_err.clone())?;
         dpapi_unprotect_bytes(encrypted, spec.entropy)
     }
 
-    fn dpapi_clear_blob(spec: &DpapiBlobSpec) -> Result<(), String> {
+    fn dpapi_clear_blob(spec: &DpapiBlobSpec) -> Result<(), SecurityError> {
         let path = dpapi_blob_path(spec)?;
         storage::shred_file(&path);
         Ok(())
     }
 
-    pub fn dpapi_save_secret_key(secret_key: &str) -> Result<(), String> {
+    pub fn dpapi_save_secret_key(secret_key: &str) -> Result<(), SecurityError> {
         dpapi_save_blob(&DPAPI_SECRET_KEY_SPEC, secret_key.as_bytes().to_vec())
     }
 
@@ -197,20 +268,21 @@ pub mod platform {
         dpapi_has_blob(&DPAPI_SECRET_KEY_SPEC)
     }
 
-    pub fn dpapi_load_secret_key() -> Result<String, String> {
+    pub fn dpapi_load_secret_key() -> Result<String, SecurityError> {
         let mut plain = dpapi_load_blob(&DPAPI_SECRET_KEY_SPEC)?;
-        let s = String::from_utf8(plain.clone()).map_err(|e| e.to_string());
+        let s =
+            String::from_utf8(plain.clone()).map_err(|e| SecurityError::InvalidUtf8(e.to_string()));
         plain.zeroize();
         s
     }
 
-    pub fn dpapi_clear_secret_key() -> Result<(), String> {
+    pub fn dpapi_clear_secret_key() -> Result<(), SecurityError> {
         dpapi_clear_blob(&DPAPI_SECRET_KEY_SPEC)
     }
 
     /// Seals ONLY the 64-byte AuthOnlyBundle (`auth_ed25519_seed || approval_mac_key`) via Windows DPAPI.
     /// ZERO vault decryption keys (`vault_key` / `kek`) ever touch Windows disk!
-    pub fn dpapi_save_auth_bundle(bundle: &AuthOnlyBundle) -> Result<(), String> {
+    pub fn dpapi_save_auth_bundle(bundle: &AuthOnlyBundle) -> Result<(), SecurityError> {
         let mut raw = Vec::with_capacity(64);
         raw.extend_from_slice(&bundle.auth_ed25519_seed);
         raw.extend_from_slice(&bundle.approval_mac_key);
@@ -221,11 +293,11 @@ pub mod platform {
         dpapi_has_blob(&DPAPI_AUTH_BUNDLE_SPEC)
     }
 
-    pub fn dpapi_load_auth_bundle() -> Result<AuthOnlyBundle, String> {
+    pub fn dpapi_load_auth_bundle() -> Result<AuthOnlyBundle, SecurityError> {
         let mut plain = dpapi_load_blob(&DPAPI_AUTH_BUNDLE_SPEC)?;
         if plain.len() != 64 {
             plain.zeroize();
-            return Err("DPAPI auth_bundle 长度异常".into());
+            return Err(SecurityError::InvalidAuthBundleLength);
         }
         let mut auth_ed25519_seed = [0u8; 32];
         let mut approval_mac_key = [0u8; 32];
@@ -238,13 +310,13 @@ pub mod platform {
         })
     }
 
-    pub fn dpapi_clear_auth_bundle() -> Result<(), String> {
+    pub fn dpapi_clear_auth_bundle() -> Result<(), SecurityError> {
         dpapi_clear_blob(&DPAPI_AUTH_BUNDLE_SPEC)
     }
 
     /// Seals the 96-byte VaultKeyRing via Windows DPAPI for Windows Hello PIN quick-unlock.
     /// Must only be unsealed immediately after `verify_windows_hello_pin` returns `Ok(())`.
-    pub fn dpapi_save_pin_ring(ring: &VaultKeyRing) -> Result<(), String> {
+    pub fn dpapi_save_pin_ring(ring: &VaultKeyRing) -> Result<(), SecurityError> {
         let mut raw = ring.to_bytes();
         let res = dpapi_save_blob(&DPAPI_PIN_RING_SPEC, raw.to_vec());
         raw.zeroize();
@@ -255,52 +327,55 @@ pub mod platform {
         dpapi_has_blob(&DPAPI_PIN_RING_SPEC)
     }
 
-    pub fn dpapi_load_pin_ring() -> Result<VaultKeyRing, String> {
+    pub fn dpapi_load_pin_ring() -> Result<VaultKeyRing, SecurityError> {
         let mut plain = dpapi_load_blob(&DPAPI_PIN_RING_SPEC)?;
-        let ring =
-            VaultKeyRing::from_bytes(&plain).map_err(|_| "Corrupted PIN unlock blob".to_string());
+        let ring = VaultKeyRing::from_bytes(&plain).map_err(|_| SecurityError::CorruptedPinBlob);
         plain.zeroize();
         ring
     }
 
-    pub fn dpapi_clear_pin_ring() -> Result<(), String> {
+    pub fn dpapi_clear_pin_ring() -> Result<(), SecurityError> {
         dpapi_clear_blob(&DPAPI_PIN_RING_SPEC)
     }
 
     /// Prompts the native Windows Security dialog (Windows Hello PIN / Fingerprint / Face)
     /// anchored to `raw_hwnd`. Call from a background worker thread so UI stays responsive.
-    pub fn verify_windows_hello_pin(raw_hwnd: isize, message: &str) -> Result<(), String> {
+    pub fn verify_windows_hello_pin(raw_hwnd: isize, message: &str) -> Result<(), SecurityError> {
         unsafe {
             let hr_com = CoInitializeEx(None, COINIT_MULTITHREADED);
             let should_uninit = hr_com.is_ok();
-            let res = (|| -> Result<(), String> {
+            let res = (|| -> Result<(), SecurityError> {
                 let avail = UserConsentVerifier::CheckAvailabilityAsync()
-                    .map_err(|_| "unavailable".to_string())?
+                    .map_err(|_| SecurityError::PinUnavailable)?
                     .get()
-                    .map_err(|_| "unavailable".to_string())?;
+                    .map_err(|_| SecurityError::PinUnavailable)?;
                 if avail != UserConsentVerifierAvailability::Available {
-                    return Err("unavailable".into());
+                    return Err(SecurityError::PinUnavailable);
                 }
                 let hmsg = HSTRING::from(message);
                 let op: IAsyncOperation<UserConsentVerificationResult> = if raw_hwnd != 0 {
                     let interop: IUserConsentVerifierInterop =
                         factory::<UserConsentVerifier, IUserConsentVerifierInterop>()
-                            .map_err(|e| format!("interop: {}", e))?;
+                            .map_err(|e| SecurityError::PinFailed(e.to_string()))?;
                     interop
                         .RequestVerificationForWindowAsync(HWND(raw_hwnd as *mut c_void), &hmsg)
-                        .map_err(|e| format!("prompt: {}", e))?
+                        .map_err(|e| SecurityError::PinFailed(e.to_string()))?
                 } else {
                     UserConsentVerifier::RequestVerificationAsync(&hmsg)
-                        .map_err(|e| format!("prompt: {}", e))?
+                        .map_err(|e| SecurityError::PinFailed(e.to_string()))?
                 };
-                let result = op.get().map_err(|e| format!("verify: {}", e))?;
+                let result = op
+                    .get()
+                    .map_err(|e| SecurityError::PinFailed(e.to_string()))?;
                 match result {
                     UserConsentVerificationResult::Verified => Ok(()),
-                    UserConsentVerificationResult::Canceled => Err("canceled".into()),
+                    UserConsentVerificationResult::Canceled => Err(SecurityError::PinCanceled),
                     UserConsentVerificationResult::DeviceNotPresent
                     | UserConsentVerificationResult::NotConfiguredForUser
-                    | UserConsentVerificationResult::DisabledByPolicy => Err("unavailable".into()),
-                    _ => Err("failed".into()),
+                    | UserConsentVerificationResult::DisabledByPolicy => {
+                        Err(SecurityError::PinUnavailable)
+                    }
+                    _ => Err(SecurityError::PinFailed("verification rejected".into())),
                 }
             })();
             if should_uninit {
@@ -317,7 +392,7 @@ pub mod platform {
     }
 
     impl ProtectedRamBuffer {
-        pub fn seal(secret: &[u8]) -> Result<Self, String> {
+        pub fn seal(secret: &[u8]) -> Result<Self, SecurityError> {
             let block = CRYPTPROTECTMEMORY_BLOCK_SIZE as usize;
             let padded_len = secret.len().div_ceil(block).max(1) * block;
             let mut data = vec![0u8; padded_len];
@@ -329,7 +404,7 @@ pub mod platform {
                     data.len() as u32,
                     CRYPTPROTECTMEMORY_SAME_PROCESS,
                 )
-                .map_err(|e| format!("CryptProtectMemory failed: {}", e))?;
+                .map_err(|e| SecurityError::ProtectMemory(e.to_string()))?;
             }
             Ok(Self {
                 data,
@@ -338,7 +413,7 @@ pub mod platform {
             })
         }
 
-        pub fn with_unsealed<F, R>(&mut self, f: F) -> Result<R, String>
+        pub fn with_unsealed<F, R>(&mut self, f: F) -> Result<R, SecurityError>
         where
             F: FnOnce(&[u8]) -> R,
         {
@@ -348,7 +423,7 @@ pub mod platform {
                     self.data.len() as u32,
                     CRYPTPROTECTMEMORY_SAME_PROCESS,
                 )
-                .map_err(|e| format!("CryptUnprotectMemory failed: {}", e))?;
+                .map_err(|e| SecurityError::UnprotectMemory(e.to_string()))?;
             }
             let result = f(&self.data[..self.orig_len]);
             unsafe {
@@ -621,15 +696,15 @@ pub mod platform {
         }
     }
 
-    pub fn copy_secret_protected(secret: &str) -> Result<(), String> {
+    pub fn copy_secret_protected(secret: &str) -> Result<(), SecurityError> {
         unsafe {
-            OpenClipboard(HWND::default()).map_err(|_| "无法打开系统剪贴板".to_string())?;
+            OpenClipboard(HWND::default()).map_err(|_| SecurityError::ClipboardOpen)?;
             let _ = EmptyClipboard();
 
             let utf16: Vec<u16> = secret.encode_utf16().chain(std::iter::once(0)).collect();
             let byte_len = utf16.len() * 2;
             let hmem =
-                GlobalAlloc(GMEM_MOVEABLE, byte_len).map_err(|_| "GlobalAlloc 失败".to_string())?;
+                GlobalAlloc(GMEM_MOVEABLE, byte_len).map_err(|_| SecurityError::ClipboardAlloc)?;
             let ptr = GlobalLock(hmem) as *mut u16;
             if !ptr.is_null() {
                 std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
@@ -702,7 +777,7 @@ pub mod platform {
 
 #[cfg(not(windows))]
 pub mod platform {
-    use super::SecurityShieldStatus;
+    use super::{SecurityError, SecurityShieldStatus};
     use crate::crypto::{AuthOnlyBundle, VaultKeyRing};
     use zeroize::Zeroize;
 
@@ -710,12 +785,12 @@ pub mod platform {
         data: Vec<u8>,
     }
     impl ProtectedRamBuffer {
-        pub fn seal(secret: &[u8]) -> Result<Self, String> {
+        pub fn seal(secret: &[u8]) -> Result<Self, SecurityError> {
             Ok(Self {
                 data: secret.to_vec(),
             })
         }
-        pub fn with_unsealed<F, R>(&mut self, f: F) -> Result<R, String>
+        pub fn with_unsealed<F, R>(&mut self, f: F) -> Result<R, SecurityError>
         where
             F: FnOnce(&[u8]) -> R,
         {
@@ -743,7 +818,7 @@ pub mod platform {
     #[allow(dead_code)]
     pub fn auto_type_text(_text: &str) {}
     pub fn auto_type_credentials(_username: &str, _password: &str) {}
-    pub fn copy_secret_protected(_secret: &str) -> Result<(), String> {
+    pub fn copy_secret_protected(_secret: &str) -> Result<(), SecurityError> {
         Ok(())
     }
     pub fn clipboard_sequence_number() -> u32 {
@@ -753,44 +828,44 @@ pub mod platform {
     pub fn is_debugger_attached() -> bool {
         false
     }
-    pub fn dpapi_save_secret_key(_s: &str) -> Result<(), String> {
-        Err("Windows-only".into())
+    pub fn dpapi_save_secret_key(_s: &str) -> Result<(), SecurityError> {
+        Err(SecurityError::WindowsOnly)
     }
     pub fn dpapi_has_secret_key() -> bool {
         false
     }
-    pub fn dpapi_load_secret_key() -> Result<String, String> {
-        Err("Windows-only".into())
+    pub fn dpapi_load_secret_key() -> Result<String, SecurityError> {
+        Err(SecurityError::WindowsOnly)
     }
-    pub fn dpapi_clear_secret_key() -> Result<(), String> {
+    pub fn dpapi_clear_secret_key() -> Result<(), SecurityError> {
         Ok(())
     }
-    pub fn dpapi_save_auth_bundle(_b: &AuthOnlyBundle) -> Result<(), String> {
-        Err("Windows-only".into())
+    pub fn dpapi_save_auth_bundle(_b: &AuthOnlyBundle) -> Result<(), SecurityError> {
+        Err(SecurityError::WindowsOnly)
     }
     pub fn dpapi_has_auth_bundle() -> bool {
         false
     }
-    pub fn dpapi_load_auth_bundle() -> Result<AuthOnlyBundle, String> {
-        Err("Windows-only".into())
+    pub fn dpapi_load_auth_bundle() -> Result<AuthOnlyBundle, SecurityError> {
+        Err(SecurityError::WindowsOnly)
     }
-    pub fn dpapi_clear_auth_bundle() -> Result<(), String> {
+    pub fn dpapi_clear_auth_bundle() -> Result<(), SecurityError> {
         Ok(())
     }
-    pub fn dpapi_save_pin_ring(_r: &VaultKeyRing) -> Result<(), String> {
-        Err("Windows-only".into())
+    pub fn dpapi_save_pin_ring(_r: &VaultKeyRing) -> Result<(), SecurityError> {
+        Err(SecurityError::WindowsOnly)
     }
     pub fn dpapi_has_pin_ring() -> bool {
         false
     }
-    pub fn dpapi_load_pin_ring() -> Result<VaultKeyRing, String> {
-        Err("Windows-only".into())
+    pub fn dpapi_load_pin_ring() -> Result<VaultKeyRing, SecurityError> {
+        Err(SecurityError::WindowsOnly)
     }
-    pub fn dpapi_clear_pin_ring() -> Result<(), String> {
+    pub fn dpapi_clear_pin_ring() -> Result<(), SecurityError> {
         Ok(())
     }
-    pub fn verify_windows_hello_pin(_raw_hwnd: isize, _msg: &str) -> Result<(), String> {
-        Err("unavailable".into())
+    pub fn verify_windows_hello_pin(_raw_hwnd: isize, _msg: &str) -> Result<(), SecurityError> {
+        Err(SecurityError::PinUnavailable)
     }
     pub fn build_status_initial(
         dll: bool,

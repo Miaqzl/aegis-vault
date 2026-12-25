@@ -17,6 +17,7 @@ import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import com.aegisvault.android.R
 import com.aegisvault.android.crypto.AegisCrypto
 import com.aegisvault.android.crypto.DerivedKeyRing
 import com.aegisvault.android.crypto.EncryptedEnvelope
@@ -113,7 +114,7 @@ object AndroidSecurity {
         }
         val bm = BiometricManager.from(activity)
         if (bm.canAuthenticate(authenticators) != BiometricManager.BIOMETRIC_SUCCESS) {
-            onError("当前设备未设置生物识别或锁屏密码，请先在系统安全设置中开启")
+            onError(activity.getString(R.string.auth_err_biometric_unavailable))
             return
         }
         val executor = ContextCompat.getMainExecutor(activity)

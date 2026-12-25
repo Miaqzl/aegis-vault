@@ -1,0 +1,315 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- App & Manifest -->
+    <string name="app_name">AegisVault Pro</string>
+    <string name="autofill_service_label">AegisVault Pro Autofill</string>
+    <string name="autofill_credential_fallback">AegisVault credential</string>
+
+    <!-- Common Actions & Labels -->
+    <string name="action_copy">Copy</string>
+    <string name="action_copy_all">Copy all</string>
+    <string name="action_close">Close</string>
+    <string name="action_refresh">Refresh</string>
+    <string name="action_sync">Sync</string>
+    <string name="action_edit">Edit</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_fix">Fix</string>
+    <string name="action_reject">Deny</string>
+    <string name="action_reset_default">Reset default</string>
+    <string name="action_save_and_sync">Save &amp; Sync</string>
+    <string name="action_add_item">New item</string>
+    <string name="action_open_url">Open website</string>
+    <string name="action_large_type">Large Type</string>
+    <string name="action_generate_random">Generate random</string>
+    <string name="action_remove_field">Remove field</string>
+    <string name="action_add_field">+ Add field</string>
+
+    <!-- Theme Seeds -->
+    <string name="theme_seed_pure_white">Pure White</string>
+    <string name="theme_seed_dynamic">System Dynamic</string>
+    <string name="theme_seed_ocean">Ocean Blue</string>
+    <string name="theme_seed_indigo">Twilight Indigo</string>
+    <string name="theme_seed_sage">Bamboo Sage</string>
+    <string name="theme_seed_terracotta">Warm Terracotta</string>
+
+    <!-- Relative Time -->
+    <string name="time_not_synced">Not synced yet</string>
+    <string name="time_just_now">Just now</string>
+    <string name="time_seconds_ago">%1$d sec ago</string>
+    <string name="time_minutes_ago">%1$d min ago</string>
+    <string name="time_hours_ago">%1$d hr ago</string>
+
+    <!-- Motion / Banners / Overlays -->
+    <string name="totp_code_label">2FA Verification Code</string>
+    <string name="clipboard_banner_countdown">Copied securely · auto-clears in %1$ds</string>
+    <string name="clipboard_clear_now">Clear now</string>
+    <string name="clipboard_cleared_toast">Clipboard cleared</string>
+    <string name="clipboard_copied_toast">Copied %1$s (clears in 20s)</string>
+    <string name="large_type_title">Large Type</string>
+
+    <!-- Password Strength & Crack Time -->
+    <string name="strength_very_weak">Very weak</string>
+    <string name="strength_weak">Weak</string>
+    <string name="strength_fair">Fair</string>
+    <string name="strength_strong">Strong</string>
+    <string name="strength_very_strong">Very strong</string>
+    <string name="crack_time_seconds">Seconds</string>
+    <string name="crack_time_hours">Hours</string>
+    <string name="crack_time_months_years">Months to years</string>
+    <string name="crack_time_centuries">Centuries</string>
+    <string name="crack_time_millions_years">Millions of years+</string>
+
+    <!-- Auth & Quick Unlock -->
+    <string name="auth_subtitle">Private end-to-end encrypted password vault</string>
+    <string name="auth_tab_signin">Sign In</string>
+    <string name="auth_tab_register">Create Account</string>
+    <string name="auth_email_label">Account Email</string>
+    <string name="auth_secret_key_label">Secret Key (back this up safely)</string>
+    <string name="auth_master_password_label">Master Password (8+ characters)</string>
+    <string name="auth_server_toggle_show">Custom sync server</string>
+    <string name="auth_server_toggle_hide">Hide custom sync server</string>
+    <string name="auth_server_label">Custom sync server URL (self-hosted / cloud)</string>
+    <string name="auth_validation_missing">Please enter your email, Secret Key, and a master password of at least 8 characters</string>
+    <string name="auth_register_success">Account created and synced!</string>
+    <string name="auth_offline_unlocked">Offline mode: unlocked local encrypted cache (will sync when online)</string>
+    <string name="auth_offline_invalid_credentials">Incorrect master password or Secret Key (offline verification failed)</string>
+    <string name="auth_btn_registering">Creating account &amp; setting up encryption...</string>
+    <string name="auth_btn_unlocking">Unlocking vault...</string>
+    <string name="auth_btn_register">Create Account &amp; Enter</string>
+    <string name="auth_btn_signin">Sign In &amp; Sync Vault</string>
+    <string name="auth_clear_local_btn">Clear saved account / Switch account</string>
+    <string name="auth_clear_local_toast">Cleared saved account and local device keys</string>
+
+    <string name="quick_unlock_ready">Saved encrypted session ready</string>
+    <string name="quick_unlock_prompt_title_hw">Device verification to unlock</string>
+    <string name="quick_unlock_prompt_title_bio">Unlock AegisVault with Face / Screen Lock</string>
+    <string name="quick_unlock_prompt_subtitle">Verify your identity to unlock your saved session</string>
+    <string name="quick_unlock_btn_bio">Unlock with Face / Screen Lock</string>
+    <string name="quick_unlock_btn_direct">Open Vault</string>
+    <string name="quick_unlock_switch_account">Use master password / Switch account</string>
+    <string name="auth_err_local_cred_unavailable">Saved device credentials are unavailable; please sign in with your master password</string>
+    <string name="auth_err_biometric_unavailable">Biometrics or screen lock is not set up on this device. Please enable it in system security settings first.</string>
+    <string name="auth_err_verify_failed">Verification failed: %1$s</string>
+    <string name="auth_session_revoked_default">This session was revoked remotely. In-memory keys have been cleared and the vault is locked.</string>
+    <string name="auth_account_locked_renew">Account login is locked for security. Unlock it or change your master password on a trusted device first.</string>
+    <string name="auth_account_locked_bg">Account login is locked for security. Background sync has stopped and the vault is locked.</string>
+
+    <!-- Bottom Navigation -->
+    <string name="nav_vault">Vault</string>
+    <string name="nav_approve">Approve</string>
+    <string name="nav_security">Security</string>
+    <string name="nav_generator">Generator</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Vault Tab -->
+    <string name="vault_offline_banner">Offline encrypted cache · syncs automatically when online</string>
+    <string name="vault_search_placeholder">Search passwords, cards, secure notes...</string>
+    <string name="vault_sync_success">Synced %1$d encrypted items from server</string>
+    <string name="vault_sync_failed_offline">Sync failed (showing offline cache): %1$s</string>
+    <string name="vault_cat_all">All</string>
+    <string name="vault_cat_login">Logins</string>
+    <string name="vault_cat_card">Cards</string>
+    <string name="vault_cat_note">Notes</string>
+    <string name="vault_cat_fav">Favorites</string>
+    <string name="vault_cat_trash">Trash</string>
+    <string name="vault_cat_trash_count">Trash (%1$d)</string>
+    <string name="vault_empty_title">No matching items</string>
+    <string name="vault_empty_hint">Tap \"+\" to create one or tap sync to refresh from cloud</string>
+    <string name="vault_badge_card">Card</string>
+    <string name="vault_badge_note">Note</string>
+    <string name="vault_badge_login">Login</string>
+    <string name="vault_badge_accounts_count">%1$d accts</string>
+    <string name="vault_item_encrypted_fallback">Encrypted item</string>
+
+    <!-- Approvals Tab -->
+    <string name="approvals_title">Desktop Approvals</string>
+    <string name="approvals_subtitle">Approve passwordless desktop sign-ins and sensitive requests with Face / Screen Lock</string>
+    <string name="approvals_empty_title">No pending desktop requests</string>
+    <string name="approvals_empty_hint">Checking encrypted relay queue every 3 seconds</string>
+    <string name="approvals_remote_login_badge">End-to-end passwordless sign-in</string>
+    <string name="approval_remote_login_title">Windows desktop requests passwordless sign-in</string>
+    <string name="approval_remote_login_detail">After verifying with Face or screen lock, your vault key is sent securely over an end-to-end encrypted channel</string>
+    <string name="approval_default_title">Sensitive desktop request</string>
+    <string name="approvals_rejected_toast">Desktop request denied</string>
+    <string name="approvals_prompt_remote_login">Verify to approve desktop sign-in</string>
+    <string name="approvals_prompt_action">Verify to approve desktop request</string>
+    <string name="approvals_approved_remote_toast">Desktop sign-in approved securely!</string>
+    <string name="approvals_approved_action_toast">Desktop request approved!</string>
+    <string name="approvals_btn_approve_login">Approve Sign-In</string>
+    <string name="approvals_btn_approve_action">Approve Request</string>
+
+    <!-- Security Radar Tab -->
+    <string name="security_title">Security &amp; Active Defense</string>
+    <string name="security_health_score">Security Health Score</string>
+    <string name="security_health_summary">Weak %1$d · No 2FA %2$d · Total %3$d</string>
+    <string name="security_revoke_title">Lock Out All Computers</string>
+    <string name="security_session_version">Session v%1$d</string>
+    <string name="security_revoke_desc">Left a computer unlocked or suspect intrusion? Revoke all desktop sessions and clear desktop quick-unlock credentials. Computers will lock within 5 seconds while this phone stays signed in.</string>
+    <string name="security_revoke_prompt_title">Verify identity to lock out all computers</string>
+    <string name="security_revoke_prompt_subtitle">Immediately signs out all Windows desktop sessions</string>
+    <string name="security_revoke_success">Revoked all desktop sessions (v%1$d) and locked new logins. Desktops will lock within 5 seconds.</string>
+    <string name="security_revoke_failed">Revocation failed: %1$s</string>
+    <string name="security_revoke_btn_busy">Revoking sessions...</string>
+    <string name="security_revoke_btn">Verify &amp; Lock Out All Computers</string>
+    <string name="security_unlock_prompt_title">Verify identity to unlock new device logins</string>
+    <string name="security_unlock_prompt_subtitle">Only unlock after confirming your devices are safe, or change your master password first</string>
+    <string name="security_unlock_success">Account login lock lifted. New devices can sign in again.</string>
+    <string name="security_unlock_failed">Failed to lift login lock: %1$s</string>
+    <string name="security_unlock_btn_busy">Lifting login lock...</string>
+    <string name="security_unlock_btn">New logins locked · Tap to unlock</string>
+    <string name="security_events_title">Security Activity</string>
+    <string name="security_events_subtitle">Live server audit</string>
+    <string name="security_events_empty">No security events yet. Sign-ins, failed attempts, decoy alerts, and remote lockouts appear here.</string>
+    <string name="event_honey_tripwire">Decoy Item Alert</string>
+    <string name="event_duress_triggered">Duress Password Triggered</string>
+    <string name="event_runtime_tamper">Runtime Tampering Blocked</string>
+    <string name="event_login_fail">Failed Sign-In Attempt</string>
+    <string name="event_remote_revoke">Remote Lockout Triggered</string>
+    <string name="event_login_unlocked">Login Lock Lifted</string>
+    <string name="event_rekey_unlock">Master Password Changed &amp; Unlocked</string>
+    <string name="event_login_ok">Verified Sign-In</string>
+    <string name="event_edge_node">Edge node</string>
+    <string name="event_source_region">Region: %1$s</string>
+    <string name="device_unknown">Unknown device</string>
+    <string name="security_checkup_title">Vault Checkup</string>
+    <string name="security_checkup_healthy">Your vault looks healthy. No weak passwords detected!</string>
+    <string name="security_issue_weak">Weak password — consider updating</string>
+    <string name="security_issue_no_2fa">2FA verification code not set up</string>
+
+    <!-- Generator Tab -->
+    <string name="gen_title">Password Generator</string>
+    <string name="gen_mode_random">Random Password</string>
+    <string name="gen_mode_passphrase">Memorable Passphrase</string>
+    <string name="gen_copy_label">Strong password</string>
+    <string name="gen_btn_copy">Secure Copy</string>
+    <string name="gen_entropy">Entropy: %1$d bits (%2$s)</string>
+    <string name="gen_crack_time">Crack time: %1$s</string>
+    <string name="gen_length">Password length</string>
+    <string name="gen_length_value">%1$d chars</string>
+    <string name="gen_upper">Uppercase A-Z</string>
+    <string name="gen_lower">Lowercase a-z</string>
+    <string name="gen_digits">Numbers 0-9</string>
+    <string name="gen_symbols">Symbols !@#$</string>
+    <string name="gen_word_count">Word count</string>
+    <string name="gen_word_count_value">%1$d words</string>
+    <string name="gen_capitalize">Capitalize words</string>
+
+    <!-- Settings Tab -->
+    <string name="settings_title">Security &amp; Appearance</string>
+    <string name="settings_sync_panel_title">Sync Status</string>
+    <string name="settings_status_online">Online</string>
+    <string name="settings_status_offline">Offline Cache</string>
+    <string name="settings_account_label">Account</string>
+    <string name="settings_account_unbound">Not signed in</string>
+    <string name="settings_cache_label">Encrypted Local Cache</string>
+    <string name="settings_cache_value">%1$d active · %2$d in trash</string>
+    <string name="settings_last_sync_label">Last Sync</string>
+    <string name="settings_integrity_label">Encryption Integrity</string>
+    <string name="settings_integrity_value">Tamper-checked per item</string>
+    <string name="settings_theme_title">Material You Theme</string>
+    <string name="settings_dark_mode">Dark Mode</string>
+    <string name="settings_session_title">Stay Signed In &amp; Biometrics</string>
+    <string name="settings_stay_signed_in">Stay signed in on this phone</string>
+    <string name="settings_stay_signed_in_desc">Stores your session key in device hardware protection so you don\'t have to re-enter your master password each time</string>
+    <string name="settings_stay_signed_in_on">Enabled saved encrypted session</string>
+    <string name="settings_stay_signed_in_off">Disabled saved session (clears when backgrounded)</string>
+    <string name="settings_require_bio">Require Face / Screen Lock on open</string>
+    <string name="settings_require_bio_desc">Hardware-enforced device verification before unlocking your saved session key</string>
+    <string name="settings_require_bio_prompt_title">Enable Device Verification</string>
+    <string name="settings_require_bio_prompt_subtitle">Verify with biometrics or screen lock to protect your saved session key</string>
+    <string name="settings_require_bio_on">Enabled device verification on open</string>
+    <string name="settings_require_bio_failed">Failed to protect device key: %1$s</string>
+    <string name="settings_require_bio_cancelled">Verification cancelled, keeping current setting: %1$s</string>
+    <string name="settings_require_bio_off">Switched to instant open</string>
+    <string name="settings_server_title">Custom Sync Server</string>
+    <string name="settings_server_desc">Connect to any compatible self-hosted server or cloud relay with automatic background sync</string>
+    <string name="settings_server_reset_toast">Restored default sync server</string>
+    <string name="settings_server_saved_synced">Server saved and synced %1$d items</string>
+    <string name="settings_server_saved_sync_err">Server saved, sync notice: %1$s</string>
+    <string name="settings_server_saved">Custom sync server saved</string>
+    <string name="settings_protection_title">Active Protections</string>
+    <string name="settings_prot_1">Native Android interface with no embedded web browser</string>
+    <string name="settings_prot_2">Screenshots, screen recording, and recents preview blocked</string>
+    <string name="settings_prot_3">Session keys protected by device security hardware</string>
+    <string name="settings_prot_4">Biometric &amp; screen lock unlock with desktop sign-in approval</string>
+    <string name="settings_prot_5">Encrypted offline cache with automatic background sync</string>
+    <string name="settings_prot_6">Sensitive clipboard preview hidden and auto-cleared in 20s</string>
+    <string name="settings_sec_details_title">Security Details</string>
+    <string name="settings_sec_details_subtitle">Cryptographic algorithms and Android hardening specs</string>
+    <string name="settings_sec_details_show">Show details</string>
+    <string name="settings_sec_details_hide">Hide details</string>
+    <string name="settings_sec_details_body">• UI Runtime: 100% Native Kotlin + Jetpack Compose (0 WebView)\n• Screen Protection: WindowManager.LayoutParams.FLAG_SECURE\n• Hardware Key Custody: Android Keystore TEE (AES-256-GCM)\n• Key Derivation &amp; Vault Crypto: Argon2id + XChaCha20-Poly1305 with strict AAD binding\n• Identity &amp; Relay Auth: Ed25519 signatures + X25519 v2 end-to-end desktop key exchange\n• Offline Cache: Encrypted v2 envelope cache with 12-hour session renewal</string>
+    <string name="settings_lock_btn">Lock Vault (Keep Device Key)</string>
+    <string name="settings_lock_toast">Vault locked and in-memory keys cleared</string>
+    <string name="settings_logout_btn">Sign Out (Clear Device Key &amp; Cache)</string>
+    <string name="settings_logout_toast">Signed out and cleared local keys and offline cache</string>
+
+    <!-- Detail Sheet -->
+    <string name="detail_open_url_failed">Unable to open link in browser</string>
+    <string name="detail_encrypted_entry">End-to-end encrypted item</string>
+    <string name="detail_fav_added">Added to favorites</string>
+    <string name="detail_fav_removed">Removed from favorites</string>
+    <string name="detail_sync_failed">Sync failed: %1$s</string>
+    <string name="detail_subaccount_deleted">Account removed</string>
+    <string name="detail_moved_to_trash">Moved to trash</string>
+    <string name="detail_delete_sync_failed">Delete sync failed: %1$s</string>
+    <string name="detail_trash_notice">This item is in Trash. You can restore it now or permanently shred it (cannot be undone).</string>
+    <string name="detail_restored_toast">Restored from trash</string>
+    <string name="detail_restore_sync_failed">Restore sync failed: %1$s</string>
+    <string name="detail_btn_restore">Restore Item</string>
+    <string name="detail_shredded_toast">Item permanently shredded</string>
+    <string name="detail_shred_sync_failed">Shred sync failed: %1$s</string>
+    <string name="detail_btn_shred">Permanently Shred</string>
+    <string name="detail_btn_append_account">Add Account</string>
+    <string name="detail_card_number_label">Card Number (grouped by 4 digits)</string>
+    <string name="detail_username_label">Username / Account</string>
+    <string name="detail_copy_card_number">Card number</string>
+    <string name="detail_copy_username">Username</string>
+    <string name="detail_card_cvv_label">PIN / Security Code (CVV)</string>
+    <string name="detail_password_strength_label">Password · Strength: %1$s</string>
+    <string name="detail_copy_password">Password</string>
+    <string name="detail_copy_totp">Verification code</string>
+    <string name="detail_custom_field_fallback">Custom field</string>
+    <string name="detail_custom_value_fallback">Field value</string>
+    <string name="detail_note_body_label">Secure Note</string>
+    <string name="detail_notes_label">Encrypted Notes</string>
+    <string name="detail_copy_notes">Encrypted notes</string>
+
+    <!-- Editor Sheet -->
+    <string name="editor_title_new">New Vault Item</string>
+    <string name="editor_title_append">Add Account to \"%1$s\"</string>
+    <string name="editor_title_edit">Edit Account</string>
+    <string name="editor_cat_login">Login</string>
+    <string name="editor_cat_card">Card</string>
+    <string name="editor_cat_note">Secure Note</string>
+    <string name="editor_field_title">Name (e.g. GitHub / Bank) *</string>
+    <string name="editor_field_url">Website / Domain (optional)</string>
+    <string name="editor_field_label">Account Label (e.g. Primary / Work)</string>
+    <string name="editor_field_username">Username / Email / Card Number</string>
+    <string name="editor_field_password">Password / Security Code</string>
+    <string name="editor_field_totp">2FA TOTP Secret (Base32, optional)</string>
+    <string name="editor_custom_fields_title">Custom Encrypted Fields</string>
+    <string name="editor_field_custom_key">Field name</string>
+    <string name="editor_field_custom_value">Field value</string>
+    <string name="editor_field_notes">Encrypted Notes (optional)</string>
+    <string name="editor_honeypot_title">Mark as Decoy Item</string>
+    <string name="editor_honeypot_desc">If opened or copied on desktop, immediately locks desktop memory and alerts your phone</string>
+    <string name="editor_validation_title">Please enter a name</string>
+    <string name="editor_saved_toast">Encrypted, saved, and synced!</string>
+    <string name="editor_saving_btn">Encrypting &amp; syncing...</string>
+    <string name="editor_save_btn">Save &amp; Sync</string>
+    <string name="editor_save_failed">Save failed: %1$s</string>
+
+    <!-- Typed Sync & Network Errors -->
+    <string name="err_sync_unauthorized">Session expired or unauthorized. Please sign in again.</string>
+    <string name="err_sync_session_revoked">This session has been revoked remotely.</string>
+    <string name="err_sync_account_locked">New device logins are locked due to a security lockout or duress trigger. Change your master password or lift the lock on a trusted device first.</string>
+    <string name="err_sync_account_exists">This email is already registered. Switch to \"Sign In\" instead.</string>
+    <string name="err_sync_account_not_found">Account not found on server. Sync from your computer first, or switch to \"Create Account\".</string>
+    <string name="err_sync_invalid_credentials">Master password or Secret Key verification failed.</string>
+    <string name="err_sync_conflict">Another device updated this item just now. The latest version has been loaded; please review and save again.</string>
+    <string name="err_sync_rejected">The sync server did not accept this update. Please try again.</string>
+    <string name="err_sync_http">Server error (HTTP %1$d): %2$s</string>
+    <string name="err_sync_http_plain">Server error (HTTP %1$d)</string>
+    <string name="err_network_generic">Network connection failed. Please check your connection and try again.</string>
+</resources>

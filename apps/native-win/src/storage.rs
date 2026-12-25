@@ -1,14 +1,47 @@
+use crate::i18n::{t, tf, Lang};
 use rand::RngCore;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-pub fn data_dir() -> Result<PathBuf, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StorageError {
+    DataDirUnavailable,
+    CreateDir(String),
+    CreateTemp(String),
+    WriteTemp(String),
+    SyncFile(String),
+    AtomicReplace(String),
+}
+
+impl StorageError {
+    pub fn localized(&self, lang: Lang) -> String {
+        match self {
+            StorageError::DataDirUnavailable => t(lang, "err.storage_data_dir").to_string(),
+            StorageError::CreateDir(e) => tf(lang, "err.storage_create_dir", &[e]),
+            StorageError::CreateTemp(e) => tf(lang, "err.storage_create_tmp", &[e]),
+            StorageError::WriteTemp(e) => tf(lang, "err.storage_write_tmp", &[e]),
+            StorageError::SyncFile(e) => tf(lang, "err.storage_sync_file", &[e]),
+            StorageError::AtomicReplace(e) => tf(lang, "err.storage_atomic_replace", &[e]),
+        }
+    }
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.localized(Lang::EnUs))
+    }
+}
+
+impl std::error::Error for StorageError {}
+
+pub fn data_dir() -> Result<PathBuf, StorageError> {
     let base = std::env::var("LOCALAPPDATA")
         .or_else(|_| std::env::var("APPDATA"))
-        .map_err(|_| "无法定位 LOCALAPPDATA 目录".to_string())?;
+        .map_err(|_| StorageError::DataDirUnavailable)?;
     let dir = PathBuf::from(base).join("AegisVaultV2");
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| StorageError::CreateDir(e.to_string()))?;
     Ok(dir)
 }
 
@@ -18,9 +51,9 @@ pub fn atomic_write_with_backups(
     path: &Path,
     bytes: &[u8],
     keep_backups: usize,
-) -> Result<(), String> {
+) -> Result<(), StorageError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        fs::create_dir_all(parent).map_err(|e| StorageError::CreateDir(e.to_string()))?;
     }
 
     // Rotate rolling backups (.bak.3 <- .bak.2 <- .bak.1 <- current)
@@ -45,11 +78,11 @@ pub fn atomic_write_with_backups(
             .create_new(true)
             .write(true)
             .open(&tmp_path)
-            .map_err(|e| format!("创建临时文件失败: {}", e))?;
+            .map_err(|e| StorageError::CreateTemp(e.to_string()))?;
         f.write_all(bytes)
-            .map_err(|e| format!("写入临时文件失败: {}", e))?;
+            .map_err(|e| StorageError::WriteTemp(e.to_string()))?;
         f.sync_all()
-            .map_err(|e| format!("落盘 fsync 失败: {}", e))?;
+            .map_err(|e| StorageError::SyncFile(e.to_string()))?;
     }
 
     atomic_replace(&tmp_path, path)?;
@@ -63,7 +96,7 @@ fn backup_path(path: &Path, index: usize) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn atomic_replace(tmp_path: &Path, target_path: &Path) -> Result<(), String> {
+fn atomic_replace(tmp_path: &Path, target_path: &Path) -> Result<(), StorageError> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{
@@ -89,16 +122,16 @@ fn atomic_replace(tmp_path: &Path, target_path: &Path) -> Result<(), String> {
     };
     if let Err(e) = res {
         let _ = fs::remove_file(tmp_path);
-        return Err(format!("原子替换文件失败: {}", e));
+        return Err(StorageError::AtomicReplace(e.to_string()));
     }
     Ok(())
 }
 
 #[cfg(not(windows))]
-fn atomic_replace(tmp_path: &Path, target_path: &Path) -> Result<(), String> {
+fn atomic_replace(tmp_path: &Path, target_path: &Path) -> Result<(), StorageError> {
     if let Err(e) = fs::rename(tmp_path, target_path) {
         let _ = fs::remove_file(tmp_path);
-        return Err(format!("原子重命名失败: {}", e));
+        return Err(StorageError::AtomicReplace(e.to_string()));
     }
     Ok(())
 }

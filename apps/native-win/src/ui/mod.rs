@@ -20,8 +20,8 @@ use crate::ui::theme::{
     badge_box_style, elevated_card_style, panel_bg, pill_danger_btn, pill_ghost_btn,
     pill_primary_btn, pill_tonal_btn, M3Seed, Palette,
 };
-use crate::vault::{self, BgSyncResult, VaultSession};
-use crate::win_security::{platform, SecurityShieldStatus};
+use crate::vault::{self, BgSyncResult, VaultError, VaultSession};
+use crate::win_security::{platform, SecurityError, SecurityShieldStatus};
 use iced::futures::SinkExt;
 use iced::keyboard;
 use iced::widget::{
@@ -140,6 +140,30 @@ pub enum TypeFilter {
     Login,
     Card,
     Note,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncStatus {
+    Ready,
+    LocalOnly,
+    Running,
+    Canceled,
+    Synced,
+    Offline,
+}
+
+impl SyncStatus {
+    pub fn label(self, lang: Lang) -> &'static str {
+        let key = match self {
+            SyncStatus::Ready => "vault.sync_ready",
+            SyncStatus::LocalOnly => "vault.sync_local_only",
+            SyncStatus::Running => "vault.sync_running",
+            SyncStatus::Canceled => "vault.sync_canceled",
+            SyncStatus::Synced => "vault.sync_done",
+            SyncStatus::Offline => "vault.sync_offline",
+        };
+        t(lang, key)
+    }
 }
 
 pub struct JitReveal {
@@ -396,7 +420,7 @@ pub struct AegisApp {
     pub clipboard_until: Option<Instant>,
     pub toast: Option<ToastNotice>,
     pub pending_confirm: Option<PendingConfirm>,
-    pub sync_status: String,
+    pub sync_status: SyncStatus,
     pub sync_inflight: bool,
     pub last_activity: Instant,
 
@@ -417,6 +441,7 @@ pub struct AegisApp {
     pub settings_server_url: String,
     pub settings_local_only: bool,
     pub settings_allow_insecure: bool,
+    pub show_security_details: bool,
     pub rekey_new_pw: String,
     pub duress_pw_input: String,
     pub shamir_shares: Vec<String>,
@@ -462,7 +487,7 @@ pub enum Message {
     AuthSetupFinished {
         epoch: u64,
         mode: AuthMode,
-        result: Result<AuthSetupOutcome, String>,
+        result: Result<AuthSetupOutcome, VaultError>,
     },
     SubmitUnlock,
     UnlockFinished {
@@ -472,12 +497,12 @@ pub enum Message {
     RequestPinUnlock,
     PinUnlockFinished {
         epoch: u64,
-        result: Result<(), String>,
+        result: Result<(), SecurityError>,
     },
     EnablePinUnlock,
     EnablePinFinished {
         epoch: u64,
-        result: Result<(), String>,
+        result: Result<(), SecurityError>,
     },
     DisablePinUnlock,
     SignOutLocal,
@@ -487,12 +512,12 @@ pub enum Message {
     StartRemotePhoneLogin,
     RemoteLoginCreated {
         epoch: u64,
-        result: Result<(ApprovalRequestHandle, [u8; 32]), String>,
+        result: Result<(ApprovalRequestHandle, [u8; 32]), VaultError>,
     },
     RemoteLoginPollTick,
     RemoteLoginPollFinished {
         epoch: u64,
-        result: Result<RemotePollOutcome, String>,
+        result: Result<RemotePollOutcome, VaultError>,
     },
     LockVault,
 
@@ -548,19 +573,19 @@ pub enum Message {
     SyncFinished {
         epoch: u64,
         manual: bool,
-        result: Result<BgSyncResult, String>,
+        result: Result<BgSyncResult, VaultError>,
     },
     CancelSync,
     RunBreachAudit,
     BreachAuditFinished {
         epoch: u64,
-        result: Result<Vec<BreachHit>, String>,
+        result: Result<Vec<BreachHit>, VaultError>,
     },
     CancelBreachAudit,
     PurgeCloudTombstones,
     PurgeTombstonesFinished {
         epoch: u64,
-        result: Result<Option<u64>, String>,
+        result: Result<Option<u64>, VaultError>,
     },
 
     // Generator
@@ -583,11 +608,12 @@ pub enum Message {
     SettingsLocalOnlyToggled(bool),
     SettingsAllowInsecureToggled(bool),
     SaveServerSettings,
+    ToggleSecurityDetails,
     RekeyNewPwChanged(String),
     SubmitInstantRekey,
     RekeyFinished {
         epoch: u64,
-        result: Result<(VaultMeta, BoxedSession, bool), String>,
+        result: Result<(VaultMeta, BoxedSession, bool), VaultError>,
     },
     DuressPwChanged(String),
     SubmitDuressPassword,
@@ -751,15 +777,11 @@ impl AegisApp {
             clipboard_until: None,
             toast: None,
             pending_confirm: None,
-            sync_status: t(
-                lang,
-                if local_only {
-                    "vault.sync_local_only"
-                } else {
-                    "vault.sync_ready"
-                },
-            )
-            .to_string(),
+            sync_status: if local_only {
+                SyncStatus::LocalOnly
+            } else {
+                SyncStatus::Ready
+            },
             sync_inflight: false,
             last_activity: Instant::now(),
             breach_scanning: false,
@@ -778,6 +800,7 @@ impl AegisApp {
             settings_server_url: server_url,
             settings_local_only: local_only,
             settings_allow_insecure: allow_insecure,
+            show_security_details: false,
             rekey_new_pw: String::new(),
             duress_pw_input: String::new(),
             shamir_shares: Vec::new(),
@@ -1508,5 +1531,30 @@ mod tests {
             app.clipboard_label.as_deref(),
             Some(t(app.lang, "vault.field_password"))
         );
+    }
+}
+
+#[cfg(test)]
+mod i18n_tests {
+    use super::*;
+
+    #[test]
+    fn sync_status_label_updates_when_language_toggles() {
+        for status in [
+            SyncStatus::Ready,
+            SyncStatus::LocalOnly,
+            SyncStatus::Synced,
+            SyncStatus::Offline,
+        ] {
+            let en = status.label(Lang::EnUs);
+            let zh = status.label(Lang::EnUs.toggle());
+            assert!(!en.is_empty());
+            assert!(!zh.is_empty());
+            assert_ne!(
+                en, zh,
+                "SyncStatus::{:?} should differ between EN and ZH",
+                status
+            );
+        }
     }
 }

@@ -183,20 +183,20 @@ object AegisCrypto {
 
     fun unwrapVaultKey(wrapped: WrappedVaultKey, kek: ByteArray, email: String): ByteArray {
         if (wrapped.v != 2 || wrapped.alg != "XCHACHA20P1305") {
-            throw SecurityException("不支持的 VaultKey 封装格式")
+            throw SecurityException("Unsupported VaultKey wrap format")
         }
         val nonce = b64Decode(wrapped.nonce)
         val ct = b64Decode(wrapped.ciphertext)
         if (nonce.size != 24 || ct.size != 48 ||
             b64Encode(nonce) != wrapped.nonce || b64Encode(ct) != wrapped.ciphertext
         ) {
-            throw SecurityException("VaultKey 封装编码无效")
+            throw SecurityException("Invalid VaultKey wrap encoding")
         }
         val aad = "aegis-vault:v2:wrap-vk|${email.trim().lowercase()}".toByteArray(Charsets.UTF_8)
         val vk = xChaChaDecrypt(kek, nonce, aad, ct)
         if (vk.size != 32) {
             vk.fill(0)
-            throw SecurityException("解包 VaultKey 长度异常")
+            throw SecurityException("Unexpected unwrapped VaultKey length")
         }
         return vk
     }
@@ -384,7 +384,7 @@ object AegisCrypto {
         decryptEnvelopeForItem(env, env.itemId, ring)
 
     fun decryptEnvelopeForItem(env: EncryptedEnvelope, expectedItemId: String, ring: DerivedKeyRing): String {
-        val unifiedErr = "解密认证失败"
+        val unifiedErr = "Decryption authentication failed"
         if (env.v != 2 ||
             env.alg != "XCHACHA20P1305+AES256GCMSIV" ||
             expectedItemId.isEmpty() ||
@@ -502,7 +502,7 @@ object AegisCrypto {
         challengeNonce: String,
     ): String {
         val winPub = b64Decode(winPubB64)
-        if (winPub.size != 32) throw SecurityException("电脑端 X25519 公钥长度无效")
+        if (winPub.size != 32) throw SecurityException("Invalid desktop X25519 public key length")
         val andPriv = ByteArray(32)
         val andPub = ByteArray(32)
         val shared = ByteArray(32)
@@ -511,7 +511,7 @@ object AegisCrypto {
             X25519.generatePrivateKey(rng, andPriv)
             X25519.generatePublicKey(andPriv, 0, andPub, 0)
             X25519.calculateAgreement(andPriv, 0, winPub, 0, shared, 0)
-            if (shared.all { it == 0.toByte() }) throw SecurityException("安全拦截：低阶 X25519 公钥")
+            if (shared.all { it == 0.toByte() }) throw SecurityException("Rejected low-order X25519 public key")
 
             val hkdf = HKDFBytesGenerator(SHA512Digest())
             hkdf.init(
@@ -720,7 +720,7 @@ object AegisCrypto {
 
     /** Pattern-aware password strength evaluation penalizing common dictionary words & sequential runs. */
     fun evaluateStrength(pw: String): Triple<Int, String, Int> {
-        if (pw.isEmpty()) return Triple(0, "极弱", 0)
+        if (pw.isEmpty()) return Triple(0, "Very weak", 0)
         val lower = pw.lowercase()
         val commonPenalty = listOf("password", "123456", "qwerty", "admin", "letmein", "welcome", "aegis")
             .any { it in lower }
@@ -733,20 +733,20 @@ object AegisCrypto {
         var bits = kotlin.math.round(pw.length * kotlin.math.log2(charset.coerceAtLeast(1.0)) * uniqueRatio.coerceIn(0.4, 1.0)).toInt()
         if (commonPenalty) bits = (bits * 0.45).toInt()
         val (score, label) = when {
-            bits < 34 || pw.length < 8 -> 0 to "极弱"
-            bits < 48 -> 1 to "较弱"
-            bits < 66 -> 2 to "一般"
-            bits < 88 -> 3 to "强"
-            else -> 4 to "极强"
+            bits < 34 || pw.length < 8 -> 0 to "Very weak"
+            bits < 48 -> 1 to "Weak"
+            bits < 66 -> 2 to "Fair"
+            bits < 88 -> 3 to "Strong"
+            else -> 4 to "Very strong"
         }
         return Triple(score, label, bits)
     }
 
     fun crackTimeLabel(bits: Int): String = when {
-        bits < 34 -> "数秒内"
-        bits < 48 -> "数小时内"
-        bits < 66 -> "数月至数年"
-        bits < 88 -> "数百年"
-        else -> "数百万年以上"
+        bits < 34 -> "Seconds"
+        bits < 48 -> "Hours"
+        bits < 66 -> "Months to years"
+        bits < 88 -> "Centuries"
+        else -> "Millions of years+"
     }
 }
