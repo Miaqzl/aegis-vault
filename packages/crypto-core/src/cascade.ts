@@ -1,7 +1,7 @@
 import { xchacha20poly1305 } from '@noble/ciphers/chacha';
 import { gcmsiv } from '@noble/ciphers/aes';
 import { hkdf } from '@noble/hashes/hkdf';
-import { sha512 } from '@noble/hashes/sha512';
+import { sha512 } from '@noble/hashes/sha2';
 import type { VaultKeyRing } from './kdf.js';
 import {
   base64ToBytes,
