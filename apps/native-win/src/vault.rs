@@ -364,6 +364,7 @@ impl VaultSession {
                 strength_score: password_tools::evaluate_strength(&a.password, Lang::EnUs).0,
                 has_totp: !a.totp_secret.trim().is_empty(),
                 has_notes: !a.notes.trim().is_empty(),
+                has_custom_fields: !a.custom_fields.is_empty(),
                 history_count: a.password_history.len(),
             })
             .collect();

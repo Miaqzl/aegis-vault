@@ -21,7 +21,7 @@ use crate::vault::{self, VaultSession};
 use crate::win_security::{platform, SecurityShieldStatus};
 use iced::futures::SinkExt;
 use iced::keyboard;
-use iced::widget::{container, row, stack, text, text_input};
+use iced::widget::{container, row, stack, text, text_editor, text_input};
 use iced::{window, Alignment, Element, Length, Size, Subscription, Task, Theme};
 use raw_window_handle::RawWindowHandle;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -117,6 +117,7 @@ pub struct JitReveal {
     pub password: String,
     pub totp_secret: String,
     pub notes: String,
+    pub custom_fields: Vec<CustomField>,
     pub password_history: Vec<PasswordHistoryEntry>,
     pub expires_at: Instant,
 }
@@ -126,6 +127,10 @@ impl Drop for JitReveal {
         self.password.zeroize();
         self.totp_secret.zeroize();
         self.notes.zeroize();
+        for c in &mut self.custom_fields {
+            c.key.zeroize();
+            c.value.zeroize();
+        }
         for h in &mut self.password_history {
             h.password.zeroize();
         }
@@ -143,7 +148,7 @@ pub struct EditForm {
     pub password: String,
     pub original_password: String,
     pub totp_secret: String,
-    pub notes: String,
+    pub notes_content: text_editor::Content,
     pub is_honeypot: bool,
     pub favorite: bool,
     pub password_history: Vec<PasswordHistoryEntry>,
@@ -155,11 +160,14 @@ impl Drop for EditForm {
         self.password.zeroize();
         self.original_password.zeroize();
         self.totp_secret.zeroize();
-        self.notes.zeroize();
+        self.notes_content.perform(text_editor::Action::SelectAll);
+        self.notes_content
+            .perform(text_editor::Action::Edit(text_editor::Edit::Delete));
         for h in &mut self.password_history {
             h.password.zeroize();
         }
         for c in &mut self.custom_fields {
+            c.key.zeroize();
             c.value.zeroize();
         }
     }
@@ -221,6 +229,7 @@ pub struct AegisApp {
     pub jit_reveal: Option<JitReveal>,
     pub large_type_pw: Option<String>,
     pub editor: Option<EditForm>,
+    pub confirm_delete_subaccount: Option<(String, String)>,
 
     // Quick Access overlay
     pub quick_query: String,
@@ -311,6 +320,9 @@ pub enum Message {
     MoveToTrash(String),
     RestoreFromTrash(String),
     ShredService(String),
+    RequestDeleteSubAccount(String, String),
+    CancelDeleteSubAccount,
+    ConfirmDeleteSubAccount(String, String),
 
     // Editor
     OpenNewServiceModal,
@@ -325,7 +337,11 @@ pub enum Message {
     EditPasswordChanged(String),
     EditGeneratePassword,
     EditTotpChanged(String),
-    EditNotesChanged(String),
+    EditNotesAction(text_editor::Action),
+    EditAddCustomField,
+    EditCustomFieldKeyChanged(usize, String),
+    EditCustomFieldValueChanged(usize, String),
+    EditRemoveCustomField(usize),
     EditHoneypotToggled(bool),
     SaveEditor,
 
@@ -474,6 +490,7 @@ impl AegisApp {
             jit_reveal: None,
             large_type_pw: None,
             editor: None,
+            confirm_delete_subaccount: None,
             quick_query: String::new(),
             quick_selected_idx: 0,
             clipboard_label: None,

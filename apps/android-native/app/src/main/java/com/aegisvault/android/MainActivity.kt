@@ -24,6 +24,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -32,9 +34,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -69,6 +75,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 
 class MainActivity : FragmentActivity() {
@@ -2608,6 +2617,7 @@ fun AegisAndroidM3App(
                                 }
                             }
                             if (totpSec.isNotBlank()) {
+                                val totpValid = AegisCrypto.isValidTotpSecret(totpSec)
                                 HorizontalDivider(color = m3.outlineVariant.copy(alpha = 0.5f))
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     TotpCountdownRing(
@@ -2615,15 +2625,17 @@ fun AegisAndroidM3App(
                                         m3 = m3,
                                         modifier = Modifier.weight(1f),
                                     )
-                                    Surface(
-                                        shape = RoundedCornerShape(999.dp),
-                                        color = m3.surfaceLowest,
-                                        modifier = Modifier.clickable {
-                                            val (curCode, _) = AegisCrypto.generateTotp(totpSec)
-                                            copyTracked("验证码", curCode.replace(" ", ""))
-                                        },
-                                    ) {
-                                        Text("复制", fontSize = 12.sp, color = m3.text, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                                    if (totpValid) {
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = m3.surfaceLowest,
+                                            modifier = Modifier.clickable {
+                                                val (curCode, _) = AegisCrypto.generateTotp(totpSec)
+                                                copyTracked("验证码", curCode.replace(" ", ""))
+                                            },
+                                        ) {
+                                            Text("复制", fontSize = 12.sp, color = m3.text, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                                        }
                                     }
                                 }
                             }
@@ -2669,6 +2681,87 @@ fun AegisAndroidM3App(
                                         }
                                     }
                                     Text(notes, fontSize = 13.5.sp, color = m3.text, lineHeight = 20.sp)
+                                }
+                            }
+                        }
+                    }
+
+                    // Collapsible Password History Card (up to 5 recent entries with timestamps & copy)
+                    val histEntries = remember(accObj) {
+                        val arr = accObj.optJSONArray("passwordHistory")
+                        val list = mutableListOf<Pair<String, Long>>()
+                        if (arr != null) {
+                            for (i in 0 until arr.length()) {
+                                val hObj = arr.optJSONObject(i) ?: continue
+                                val hp = hObj.optString("password", "")
+                                val ts = hObj.optLong("changedAt", 0L)
+                                if (hp.isNotEmpty()) list.add(hp to ts)
+                            }
+                        }
+                        list.sortedByDescending { it.second }.take(5)
+                    }
+                    if (histEntries.isNotEmpty()) {
+                        var historyExpanded by remember(activeDetailSvc.id, selAccIdx) { mutableStateOf(false) }
+                        val dateFmt = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()) }
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = m3.surfaceContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { historyExpanded = !historyExpanded },
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.History, null, tint = m3.primary, modifier = Modifier.size(18.dp))
+                                        Text(
+                                            "历史密码记录 (${histEntries.size})",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = m3.text,
+                                        )
+                                    }
+                                    Icon(
+                                        if (historyExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                        contentDescription = if (historyExpanded) "收起" else "展开",
+                                        tint = m3.textMuted,
+                                    )
+                                }
+                                AnimatedVisibility(visible = historyExpanded) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        histEntries.forEach { (histPw, changedAt) ->
+                                            HorizontalDivider(color = m3.outlineVariant.copy(alpha = 0.5f))
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                    ColorCodedPasswordText(password = histPw, m3 = m3, fontSize = 13.5.sp)
+                                                    Text(
+                                                        if (changedAt > 0L) dateFmt.format(Date(changedAt)) else "—",
+                                                        fontSize = 11.sp,
+                                                        color = m3.textMuted,
+                                                    )
+                                                }
+                                                Surface(
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = m3.surfaceLowest,
+                                                    modifier = Modifier.clickable { copyTracked("历史密码", histPw) },
+                                                ) {
+                                                    Text(
+                                                        "复制",
+                                                        fontSize = 12.sp,
+                                                        color = m3.text,
+                                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2748,6 +2841,12 @@ fun AegisAndroidM3App(
             containerColor = m3.surfaceLow,
             shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
         ) {
+            val focusManager = LocalFocusManager.current
+            val isLogin = newCategory == "login"
+            val isCard = newCategory == "card"
+            val isNote = newCategory == "note"
+            val totpError = AegisCrypto.validateTotpError(newTotp)
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2786,58 +2885,128 @@ fun AegisAndroidM3App(
                     OutlinedTextField(
                         value = newTitle,
                         onValueChange = { newTitle = it },
-                        label = { Text("名称（如 GitHub / 招商银行）*") },
+                        label = {
+                            Text(
+                                when (newCategory) {
+                                    "card" -> "卡片名称（如 招商银行信用卡）*"
+                                    "note" -> "笔记标题（如 恢复代码 / 密钥备忘）*"
+                                    else -> "名称（如 GitHub / Google）*"
+                                }
+                            )
+                        },
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                        keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (isLogin || newUrl.isNotBlank()) {
+                        OutlinedTextField(
+                            value = newUrl,
+                            onValueChange = { newUrl = it },
+                            label = { Text("网址 / 域名（可选）") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Uri,
+                                imeAction = ImeAction.Next,
+                            ),
+                            keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+
+                if (!isNote || newLabel.isNotBlank()) {
                     OutlinedTextField(
-                        value = newUrl,
-                        onValueChange = { newUrl = it },
-                        label = { Text("网址 / 域名（可选）") },
+                        value = newLabel,
+                        onValueChange = { newLabel = it },
+                        label = {
+                            Text(if (isCard) "持卡人 / 卡片标签（可选）" else "子账户标签（如 主力号 / 工作号 / 小号）")
+                        },
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                        keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (!isNote || newUsername.isNotBlank()) {
+                    OutlinedTextField(
+                        value = newUsername,
+                        onValueChange = { newUsername = it },
+                        label = { Text(if (isCard) "银行卡号" else "用户名 / 邮箱") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = if (isCard) KeyboardType.Number else KeyboardType.Email,
+                            imeAction = ImeAction.Next,
+                        ),
+                        keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (!isNote || newPassword.isNotBlank()) {
+                    OutlinedTextField(
+                        value = newPassword,
+                        onValueChange = { newPassword = it },
+                        label = { Text(if (isCard) "PIN / 安全码 (CVV)" else "密码") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = if (isCard) KeyboardType.Number else KeyboardType.Password,
+                            imeAction = ImeAction.Next,
+                        ),
+                        keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        trailingIcon = if (isLogin) {
+                            {
+                                IconButton(onClick = { newPassword = AegisCrypto.generatePassword(18, true, true, true, true) }) {
+                                    Icon(Icons.Rounded.Refresh, "随机生成")
+                                }
+                            }
+                        } else null,
+                    )
+                }
+                if (isLogin || newTotp.isNotBlank()) {
+                    OutlinedTextField(
+                        value = newTotp,
+                        onValueChange = { raw ->
+                            val trimmed = raw.trim()
+                            newTotp = if (trimmed.startsWith("otpauth://", ignoreCase = true)) {
+                                AegisCrypto.parseTotpSecret(trimmed).getOrElse { raw }
+                            } else {
+                                raw
+                            }
+                        },
+                        label = { Text("2FA TOTP 密钥或 otpauth:// 链接（可选）") },
+                        singleLine = true,
+                        isError = totpError != null,
+                        supportingText = totpError?.let { err ->
+                            { Text(err, color = m3.error, fontSize = 11.sp) }
+                        },
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Ascii,
+                            imeAction = ImeAction.Next,
+                        ),
+                        keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
 
-                OutlinedTextField(
-                    value = newLabel,
-                    onValueChange = { newLabel = it },
-                    label = { Text("子账户标签（如 主力号 / 工作号 / 小号）") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = newUsername,
-                    onValueChange = { newUsername = it },
-                    label = { Text("用户名 / 邮箱 / 卡号") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = newPassword,
-                    onValueChange = { newPassword = it },
-                    label = { Text("密码 / 安全码") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                    trailingIcon = {
-                        IconButton(onClick = { newPassword = AegisCrypto.generatePassword(18, true, true, true, true) }) {
-                            Icon(Icons.Rounded.Refresh, "随机生成")
-                        }
-                    },
-                )
-                OutlinedTextField(
-                    value = newTotp,
-                    onValueChange = { newTotp = it },
-                    label = { Text("2FA TOTP 密钥（Base32，可选）") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                if (isNote) {
+                    OutlinedTextField(
+                        value = newNotes,
+                        onValueChange = { newNotes = it },
+                        label = { Text("安全笔记正文（支持多行编辑）") },
+                        singleLine = false,
+                        minLines = 6,
+                        maxLines = 12,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
 
                 // Custom Encrypted Fields
                 Row(
@@ -2851,6 +3020,7 @@ fun AegisAndroidM3App(
                     }
                 }
                 customFields.forEachIndexed { idx, pair ->
+                    val isLastCustomField = idx == customFields.lastIndex && isNote
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -2861,6 +3031,8 @@ fun AegisAndroidM3App(
                             onValueChange = { customFields[idx] = it to pair.second },
                             label = { Text("字段名") },
                             singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                            keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Next) }),
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(0.9f),
                         )
@@ -2869,6 +3041,13 @@ fun AegisAndroidM3App(
                             onValueChange = { customFields[idx] = pair.first to it },
                             label = { Text("字段值") },
                             singleLine = true,
+                            keyboardOptions = KeyboardOptions(
+                                imeAction = if (isLastCustomField) ImeAction.Done else ImeAction.Next,
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onNext = { focusManager.moveFocus(FocusDirection.Down) },
+                                onDone = { focusManager.clearFocus() },
+                            ),
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(1.2f),
                         )
@@ -2878,13 +3057,18 @@ fun AegisAndroidM3App(
                     }
                 }
 
-                OutlinedTextField(
-                    value = newNotes,
-                    onValueChange = { newNotes = it },
-                    label = { Text("加密备注（可选）") },
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                if (!isNote) {
+                    OutlinedTextField(
+                        value = newNotes,
+                        onValueChange = { newNotes = it },
+                        label = { Text("加密备注（可选，支持多行）") },
+                        singleLine = false,
+                        minLines = 3,
+                        maxLines = 6,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
 
                 Surface(
                     shape = RoundedCornerShape(14.dp),
@@ -2910,6 +3094,12 @@ fun AegisAndroidM3App(
                             toastMsg = "请输入名称"
                             return@Button
                         }
+                        val parsedTotp = AegisCrypto.parseTotpSecret(newTotp)
+                        if (parsedTotp.isFailure) {
+                            toastMsg = parsedTotp.exceptionOrNull()?.message ?: "无效的 TOTP 密钥"
+                            return@Button
+                        }
+                        val normalizedTotp = parsedTotp.getOrDefault("")
                         saving = true
                         scope.launch {
                             try {
@@ -2940,7 +3130,7 @@ fun AegisAndroidM3App(
                                     .put("label", newLabel.trim())
                                     .put("username", newUsername.trim())
                                     .put("password", newPassword)
-                                    .put("totpSecret", newTotp.trim())
+                                    .put("totpSecret", normalizedTotp)
                                     .put("notes", newNotes)
                                     .put("customFields", cfJson)
                                     .put("passwordHistory", historyJson)
