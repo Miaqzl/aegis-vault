@@ -103,7 +103,7 @@ object AndroidSecurity {
         onSuccess: () -> Unit,
         onError: (String) -> Unit,
     ) {
-        val authenticators = if (requireHardwareStrong) {
+        val authenticators = if (requireHardwareStrong && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL
         } else {
             BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL
