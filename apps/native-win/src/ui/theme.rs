@@ -382,19 +382,43 @@ impl Palette {
 }
 
 pub fn brand_badge(title: &str, url: &str, category: &str) -> (Color, String) {
-    if category == "card" { return (rgb(0xC8, 0x10, 0x2E), "C".into()); }
-    if category == "note" { return (rgb(0x0D, 0x94, 0x88), "N".into()); }
+    if category == "card" {
+        return (rgb(0xC8, 0x10, 0x2E), "C".into());
+    }
+    if category == "note" {
+        return (rgb(0x0D, 0x94, 0x88), "N".into());
+    }
     let h = format!("{} {}", title, url).to_lowercase();
-    if h.contains("github") { return (rgb(0x24, 0x29, 0x2F), "G".into()); }
-    if h.contains("google") || h.contains("gmail") { return (rgb(0x1A, 0x73, 0xE8), "G".into()); }
-    if h.contains("cloudflare") { return (rgb(0xF6, 0x82, 0x1F), "C".into()); }
-    if h.contains("apple") || h.contains("icloud") { return (rgb(0x1D, 0x1D, 0x1F), "A".into()); }
-    if h.contains("microsoft") || h.contains("outlook") { return (rgb(0x00, 0x78, 0xD4), "M".into()); }
-    if h.contains("steam") { return (rgb(0x1B, 0x28, 0x38), "S".into()); }
-    if h.contains("discord") { return (rgb(0x58, 0x65, 0xF2), "D".into()); }
-    if h.contains("wechat") || h.contains("微信") { return (rgb(0x07, 0xC1, 0x60), "W".into()); }
-    if h.contains("alipay") || h.contains("支付宝") { return (rgb(0x16, 0x77, 0xFF), "A".into()); }
-    if h.contains("bilibili") || h.contains("b站") { return (rgb(0xFB, 0x72, 0x99), "B".into()); }
+    if h.contains("github") {
+        return (rgb(0x24, 0x29, 0x2F), "G".into());
+    }
+    if h.contains("google") || h.contains("gmail") {
+        return (rgb(0x1A, 0x73, 0xE8), "G".into());
+    }
+    if h.contains("cloudflare") {
+        return (rgb(0xF6, 0x82, 0x1F), "C".into());
+    }
+    if h.contains("apple") || h.contains("icloud") {
+        return (rgb(0x1D, 0x1D, 0x1F), "A".into());
+    }
+    if h.contains("microsoft") || h.contains("outlook") {
+        return (rgb(0x00, 0x78, 0xD4), "M".into());
+    }
+    if h.contains("steam") {
+        return (rgb(0x1B, 0x28, 0x38), "S".into());
+    }
+    if h.contains("discord") {
+        return (rgb(0x58, 0x65, 0xF2), "D".into());
+    }
+    if h.contains("wechat") || h.contains("微信") {
+        return (rgb(0x07, 0xC1, 0x60), "W".into());
+    }
+    if h.contains("alipay") || h.contains("支付宝") {
+        return (rgb(0x16, 0x77, 0xFF), "A".into());
+    }
+    if h.contains("bilibili") || h.contains("b站") {
+        return (rgb(0xFB, 0x72, 0x99), "B".into());
+    }
 
     let colors = [
         rgb(0x4F, 0x46, 0xE5),
@@ -404,8 +428,15 @@ pub fn brand_badge(title: &str, url: &str, category: &str) -> (Color, String) {
         rgb(0xDB, 0x27, 0x77),
         rgb(0x7C, 0x3A, 0xED),
     ];
-    let hash = title.bytes().fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
-    let glyph = title.trim().chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into());
+    let hash = title.bytes().fold(0usize, |acc, b| {
+        acc.wrapping_mul(31).wrapping_add(b as usize)
+    });
+    let glyph = title
+        .trim()
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".into());
     (colors[hash % colors.len()], glyph)
 }
 
@@ -459,7 +490,11 @@ pub fn elevated_card_style(p: Palette, radius: f32) -> impl Fn(&Theme) -> contai
 pub fn badge_box_style(bg: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(bg)),
-        border: Border { color: Color::TRANSPARENT, width: 0.0, radius: radius.into() },
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: radius.into(),
+        },
         ..Default::default()
     }
 }
@@ -467,7 +502,11 @@ pub fn badge_box_style(bg: Color, radius: f32) -> impl Fn(&Theme) -> container::
 pub fn swatch_dot_style(bg: Color, border_col: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(bg)),
-        border: Border { color: border_col, width: 1.0, radius: 99.0.into() },
+        border: Border {
+            color: border_col,
+            width: 1.0,
+            radius: 99.0.into(),
+        },
         ..Default::default()
     }
 }
@@ -475,15 +514,24 @@ pub fn swatch_dot_style(bg: Color, border_col: Color) -> impl Fn(&Theme) -> cont
 pub fn pill_primary_btn(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let bg = match status {
-            button::Status::Hovered => Color { a: 0.88, ..p.primary },
-            button::Status::Pressed => Color { a: 0.76, ..p.primary },
+            button::Status::Hovered => Color {
+                a: 0.88,
+                ..p.primary
+            },
+            button::Status::Pressed => Color {
+                a: 0.76,
+                ..p.primary
+            },
             button::Status::Disabled => p.border_subtle,
             _ => p.primary,
         };
         button::Style {
             background: Some(Background::Color(bg)),
             text_color: p.on_primary,
-            border: Border { radius: 10.0.into(), ..Default::default() },
+            border: Border {
+                radius: 10.0.into(),
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
@@ -498,7 +546,11 @@ pub fn pill_tonal_btn(p: Palette) -> impl Fn(&Theme, button::Status) -> button::
         button::Style {
             background: Some(Background::Color(bg)),
             text_color: p.on_primary_container,
-            border: Border { color: p.border_subtle, width: 1.0, radius: 10.0.into() },
+            border: Border {
+                color: p.border_subtle,
+                width: 1.0,
+                radius: 10.0.into(),
+            },
             ..Default::default()
         }
     }
@@ -508,15 +560,25 @@ pub fn pill_danger_btn(p: Palette) -> impl Fn(&Theme, button::Status) -> button:
     move |_, status| {
         let hovered = matches!(status, button::Status::Hovered);
         button::Style {
-            background: Some(Background::Color(if hovered { p.danger } else { p.danger_bg })),
+            background: Some(Background::Color(if hovered {
+                p.danger
+            } else {
+                p.danger_bg
+            })),
             text_color: if hovered { Color::WHITE } else { p.danger },
-            border: Border { radius: 10.0.into(), ..Default::default() },
+            border: Border {
+                radius: 10.0.into(),
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
 }
 
-pub fn pill_ghost_btn(p: Palette, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+pub fn pill_ghost_btn(
+    p: Palette,
+    active: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let bg = if active {
             p.secondary_container
@@ -529,9 +591,17 @@ pub fn pill_ghost_btn(p: Palette, active: bool) -> impl Fn(&Theme, button::Statu
         };
         button::Style {
             background: Some(Background::Color(bg)),
-            text_color: if active { p.on_secondary_container } else { p.text_muted },
+            text_color: if active {
+                p.on_secondary_container
+            } else {
+                p.text_muted
+            },
             border: Border {
-                color: if active { Color::TRANSPARENT } else { p.border_subtle },
+                color: if active {
+                    Color::TRANSPARENT
+                } else {
+                    p.border_subtle
+                },
                 width: if active { 0.0 } else { 1.0 },
                 radius: 10.0.into(),
             },
@@ -540,7 +610,10 @@ pub fn pill_ghost_btn(p: Palette, active: bool) -> impl Fn(&Theme, button::Statu
     }
 }
 
-pub fn sidebar_item_btn(p: Palette, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+pub fn sidebar_item_btn(
+    p: Palette,
+    active: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let bg = if active {
             p.secondary_container
@@ -552,14 +625,24 @@ pub fn sidebar_item_btn(p: Palette, active: bool) -> impl Fn(&Theme, button::Sta
         };
         button::Style {
             background: Some(Background::Color(bg)),
-            text_color: if active { p.on_secondary_container } else { p.text_muted },
-            border: Border { radius: 10.0.into(), ..Default::default() },
+            text_color: if active {
+                p.on_secondary_container
+            } else {
+                p.text_muted
+            },
+            border: Border {
+                radius: 10.0.into(),
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
 }
 
-pub fn list_tile_btn(p: Palette, selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+pub fn list_tile_btn(
+    p: Palette,
+    selected: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let bg = if selected {
             p.secondary_container
@@ -573,7 +656,11 @@ pub fn list_tile_btn(p: Palette, selected: bool) -> impl Fn(&Theme, button::Stat
             background: Some(Background::Color(bg)),
             text_color: p.text,
             border: Border {
-                color: if selected { p.border_strong } else { Color::TRANSPARENT },
+                color: if selected {
+                    p.border_strong
+                } else {
+                    Color::TRANSPARENT
+                },
                 width: if selected { 1.0 } else { 0.0 },
                 radius: 12.0.into(),
             },
@@ -591,13 +678,20 @@ pub fn field_row_btn(p: Palette) -> impl Fn(&Theme, button::Status) -> button::S
         button::Style {
             background: Some(Background::Color(bg)),
             text_color: p.text,
-            border: Border { color: p.border_subtle, width: 1.0, radius: 12.0.into() },
+            border: Border {
+                color: p.border_subtle,
+                width: 1.0,
+                radius: 12.0.into(),
+            },
             ..Default::default()
         }
     }
 }
 
-pub fn input_style(p: Palette, error_flash: bool) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+pub fn input_style(
+    p: Palette,
+    error_flash: bool,
+) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
     move |_, status| {
         let border_color = if error_flash {
             p.danger
@@ -612,7 +706,11 @@ pub fn input_style(p: Palette, error_flash: bool) -> impl Fn(&Theme, text_input:
             background: Background::Color(p.surface_input),
             border: Border {
                 color: border_color,
-                width: if error_flash || matches!(status, text_input::Status::Focused) { 1.5 } else { 1.0 },
+                width: if error_flash || matches!(status, text_input::Status::Focused) {
+                    1.5
+                } else {
+                    1.0
+                },
                 radius: 10.0.into(),
             },
             icon: p.text_muted,

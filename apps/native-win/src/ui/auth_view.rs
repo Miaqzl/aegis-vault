@@ -71,7 +71,11 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
                     .style(badge_box_style(p.primary, 12.0)),
                 column![
                     text(t(lang, "app.name")).size(20).color(p.text),
-                    status_pill(t(lang, "app.badge"), p.on_primary_container, p.primary_container),
+                    status_pill(
+                        t(lang, "app.badge"),
+                        p.on_primary_container,
+                        p.primary_container
+                    ),
                 ]
                 .spacing(4),
             ]
@@ -95,7 +99,9 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
             .style(card_style(p, 14.0)),
             Space::with_height(Length::Fill),
             column![
-                text(t(lang, "theme.palette_label")).size(12).color(p.text_muted),
+                text(t(lang, "theme.palette_label"))
+                    .size(12)
+                    .color(p.text_muted),
                 seed_row,
             ]
             .spacing(8),
@@ -116,10 +122,21 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
             .on_press(Message::ToggleLang),
         button(
             row![
-                icon_svg(if app.dark_mode { Icon::Sun } else { Icon::Moon }, 14.0, p.text),
-                text(t(lang, if app.dark_mode { "theme.to_light" } else { "theme.to_dark" }))
-                    .size(12)
-                    .color(p.text),
+                icon_svg(
+                    if app.dark_mode { Icon::Sun } else { Icon::Moon },
+                    14.0,
+                    p.text
+                ),
+                text(t(
+                    lang,
+                    if app.dark_mode {
+                        "theme.to_light"
+                    } else {
+                        "theme.to_dark"
+                    }
+                ))
+                .size(12)
+                .color(p.text),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -138,7 +155,9 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
                 text(t(lang, "auth.welcome_back")).size(24).color(p.text),
                 row![
                     icon_svg(Icon::Lock, 14.0, p.primary),
-                    text(tf(lang, "auth.bound_account", &[&meta.email])).size(13).color(p.text_muted),
+                    text(tf(lang, "auth.bound_account", &[&meta.email]))
+                        .size(13)
+                        .color(p.text_muted),
                     Space::with_width(Length::Fill),
                     button(text(t(lang, "auth.switch_account")).size(12))
                         .style(pill_ghost_btn(p, false))
@@ -158,7 +177,11 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
                         icon_svg(Icon::Fingerprint, 17.0, p.on_primary),
                         text(t(
                             lang,
-                            if app.pin_busy { "auth.pin_unlock_busy" } else { "auth.pin_unlock_btn" }
+                            if app.pin_busy {
+                                "auth.pin_unlock_busy"
+                            } else {
+                                "auth.pin_unlock_btn"
+                            }
                         ))
                         .size(13),
                     ]
@@ -183,7 +206,11 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
                         icon_svg(Icon::Smartphone, 16.0, p.on_primary_container),
                         text(t(
                             lang,
-                            if app.remote_login_pending { "auth.phone_login_waiting" } else { "auth.phone_login_btn" }
+                            if app.remote_login_pending {
+                                "auth.phone_login_waiting"
+                            } else {
+                                "auth.phone_login_btn"
+                            }
                         ))
                         .size(13),
                     ]
@@ -204,12 +231,17 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
         if !app.has_dpapi_sk {
             col = col.push(
                 column![
-                    text(t(lang, "auth.secret_key_label")).size(12).color(p.text_muted),
-                    text_input(t(lang, "auth.secret_key_placeholder"), &app.secret_key_input)
-                        .secure(true)
-                        .padding([10, 14])
-                        .style(input_style(p, err_flash))
-                        .on_input(Message::SecretKeyChanged),
+                    text(t(lang, "auth.secret_key_label"))
+                        .size(12)
+                        .color(p.text_muted),
+                    text_input(
+                        t(lang, "auth.secret_key_placeholder"),
+                        &app.secret_key_input
+                    )
+                    .secure(true)
+                    .padding([10, 14])
+                    .style(input_style(p, err_flash))
+                    .on_input(Message::SecretKeyChanged),
                 ]
                 .spacing(5),
             );
@@ -218,13 +250,18 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
         // Strict OPSEC: zero hint about duress passcode on lock screen!
         col = col.push(
             column![
-                text(t(lang, "auth.master_pw_label")).size(12).color(p.text_muted),
-                text_input(t(lang, "auth.master_pw_unlock_placeholder"), &app.master_pw_input)
-                    .secure(true)
-                    .padding([10, 14])
-                    .style(input_style(p, err_flash))
-                    .on_input(Message::MasterPwChanged)
-                    .on_submit(Message::SubmitUnlock),
+                text(t(lang, "auth.master_pw_label"))
+                    .size(12)
+                    .color(p.text_muted),
+                text_input(
+                    t(lang, "auth.master_pw_unlock_placeholder"),
+                    &app.master_pw_input
+                )
+                .secure(true)
+                .padding([10, 14])
+                .style(input_style(p, err_flash))
+                .on_input(Message::MasterPwChanged)
+                .on_submit(Message::SubmitUnlock),
             ]
             .spacing(5),
         );
@@ -248,11 +285,25 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
                     .width(Length::Fill)
                     .padding([11, 18])
                     .style(pill_primary_btn(p))
-                    .on_press_maybe(if app.busy || cd_rem > 0 { None } else { Some(Message::SubmitUnlock) }),
-                button(text(t(lang, if app.show_vkb { "auth.vkb_hide" } else { "auth.vkb_show" })).size(12))
-                    .padding([11, 14])
-                    .style(pill_ghost_btn(p, app.show_vkb))
-                    .on_press(Message::ToggleVkb),
+                    .on_press_maybe(if app.busy || cd_rem > 0 {
+                        None
+                    } else {
+                        Some(Message::SubmitUnlock)
+                    }),
+                button(
+                    text(t(
+                        lang,
+                        if app.show_vkb {
+                            "auth.vkb_hide"
+                        } else {
+                            "auth.vkb_show"
+                        }
+                    ))
+                    .size(12)
+                )
+                .padding([11, 14])
+                .style(pill_ghost_btn(p, app.show_vkb))
+                .on_press(Message::ToggleVkb),
             ]
             .spacing(8),
         );
@@ -282,13 +333,21 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
             column![
                 text(t(
                     lang,
-                    if app.auth_mode == AuthMode::Create { "auth.setup_create_title" } else { "auth.setup_restore_title" }
+                    if app.auth_mode == AuthMode::Create {
+                        "auth.setup_create_title"
+                    } else {
+                        "auth.setup_restore_title"
+                    }
                 ))
                 .size(22)
                 .color(p.text),
                 text(t(
                     lang,
-                    if app.auth_mode == AuthMode::Create { "auth.setup_create_desc" } else { "auth.setup_restore_desc" }
+                    if app.auth_mode == AuthMode::Create {
+                        "auth.setup_create_desc"
+                    } else {
+                        "auth.setup_restore_desc"
+                    }
                 ))
                 .size(12)
                 .color(p.text_muted),
@@ -299,7 +358,9 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
 
         col = col.push(
             column![
-                text(t(lang, "auth.email_label")).size(12).color(p.text_muted),
+                text(t(lang, "auth.email_label"))
+                    .size(12)
+                    .color(p.text_muted),
                 text_input(t(lang, "auth.email_placeholder"), &app.email_input)
                     .padding([10, 14])
                     .style(input_style(p, false))
@@ -311,12 +372,17 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
         if app.auth_mode == AuthMode::Create {
             col = col.push(
                 column![
-                    text(t(lang, "auth.secret_key_backup_label")).size(12).color(p.text_muted),
+                    text(t(lang, "auth.secret_key_backup_label"))
+                        .size(12)
+                        .color(p.text_muted),
                     row![
-                        text_input(t(lang, "auth.secret_key_placeholder"), &app.secret_key_input)
-                            .padding([10, 14])
-                            .style(input_style(p, false))
-                            .on_input(Message::SecretKeyChanged),
+                        text_input(
+                            t(lang, "auth.secret_key_placeholder"),
+                            &app.secret_key_input
+                        )
+                        .padding([10, 14])
+                        .style(input_style(p, false))
+                        .on_input(Message::SecretKeyChanged),
                         button(icon_svg(Icon::Refresh, 15.0, p.on_primary_container))
                             .padding([10, 12])
                             .style(pill_tonal_btn(p))
@@ -329,12 +395,17 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
         } else {
             col = col.push(
                 column![
-                    text(t(lang, "auth.secret_key_label")).size(12).color(p.text_muted),
-                    text_input(t(lang, "auth.secret_key_placeholder"), &app.secret_key_input)
-                        .secure(true)
-                        .padding([10, 14])
-                        .style(input_style(p, err_flash))
-                        .on_input(Message::SecretKeyChanged),
+                    text(t(lang, "auth.secret_key_label"))
+                        .size(12)
+                        .color(p.text_muted),
+                    text_input(
+                        t(lang, "auth.secret_key_placeholder"),
+                        &app.secret_key_input
+                    )
+                    .secure(true)
+                    .padding([10, 14])
+                    .style(input_style(p, err_flash))
+                    .on_input(Message::SecretKeyChanged),
                 ]
                 .spacing(4),
             );
@@ -342,13 +413,18 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
 
         col = col.push(
             column![
-                text(t(lang, "auth.master_pw_setup_label")).size(12).color(p.text_muted),
-                text_input(t(lang, "auth.master_pw_setup_placeholder"), &app.master_pw_input)
-                    .secure(true)
-                    .padding([10, 14])
-                    .style(input_style(p, err_flash))
-                    .on_input(Message::MasterPwChanged)
-                    .on_submit(Message::SubmitAuthSetup),
+                text(t(lang, "auth.master_pw_setup_label"))
+                    .size(12)
+                    .color(p.text_muted),
+                text_input(
+                    t(lang, "auth.master_pw_setup_placeholder"),
+                    &app.master_pw_input
+                )
+                .secure(true)
+                .padding([10, 14])
+                .style(input_style(p, err_flash))
+                .on_input(Message::MasterPwChanged)
+                .on_submit(Message::SubmitAuthSetup),
             ]
             .spacing(4),
         );
@@ -365,15 +441,20 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
         if !app.local_only_opt || app.auth_mode == AuthMode::Restore {
             col = col.push(
                 column![
-                    text(t(lang, "auth.server_label")).size(12).color(p.text_muted),
+                    text(t(lang, "auth.server_label"))
+                        .size(12)
+                        .color(p.text_muted),
                     text_input(t(lang, "auth.server_placeholder"), &app.server_url_input)
                         .padding([10, 14])
                         .style(input_style(p, false))
                         .on_input(Message::ServerUrlChanged),
-                    checkbox(t(lang, "settings.allow_insecure_local"), app.allow_insecure_local_opt)
-                        .size(15)
-                        .text_size(12)
-                        .on_toggle(Message::ToggleAllowInsecureOpt),
+                    checkbox(
+                        t(lang, "settings.allow_insecure_local"),
+                        app.allow_insecure_local_opt
+                    )
+                    .size(15)
+                    .text_size(12)
+                    .on_toggle(Message::ToggleAllowInsecureOpt),
                 ]
                 .spacing(6),
             );
@@ -398,7 +479,11 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
                 .width(Length::Fill)
                 .padding([11, 18])
                 .style(pill_primary_btn(p))
-                .on_press_maybe(if app.busy { None } else { Some(Message::SubmitAuthSetup) }),
+                .on_press_maybe(if app.busy {
+                    None
+                } else {
+                    Some(Message::SubmitAuthSetup)
+                }),
         );
         col.into()
     };
@@ -422,7 +507,12 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
 
     let left_pad = (shake_x.max(0.0) * 2.0).round();
     let right_pad = ((-shake_x).max(0.0) * 2.0).round();
-    let shaken_form = row![Space::with_width(left_pad), form_stack, Space::with_width(right_pad)].align_y(Alignment::Center);
+    let shaken_form = row![
+        Space::with_width(left_pad),
+        form_stack,
+        Space::with_width(right_pad)
+    ]
+    .align_y(Alignment::Center);
 
     let right_panel = container(
         column![
@@ -442,7 +532,10 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
     .height(Length::Fill)
     .style(panel_bg(p.surface_base));
 
-    row![left_panel, right_panel].width(Length::Fill).height(Length::Fill).into()
+    row![left_panel, right_panel]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 fn view_virtual_keypad<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
@@ -472,5 +565,8 @@ fn view_virtual_keypad<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message
             .style(pill_ghost_btn(p, false))
             .on_press(Message::VkbBackspace),
     ]);
-    container(rows).padding(8).style(badge_box_style(p.surface_rail, 10.0)).into()
+    container(rows)
+        .padding(8)
+        .style(badge_box_style(p.surface_rail, 10.0))
+        .into()
 }

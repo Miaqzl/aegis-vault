@@ -26,12 +26,6 @@ impl SpringF32 {
         self.target = target;
     }
 
-    pub fn snap(&mut self, val: f32) {
-        self.value = val;
-        self.target = val;
-        self.velocity = 0.0;
-    }
-
     pub fn is_settled(&self) -> bool {
         (self.value - self.target).abs() < 0.001 && self.velocity.abs() < 0.002
     }

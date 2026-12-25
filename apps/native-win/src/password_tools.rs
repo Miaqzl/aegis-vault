@@ -32,10 +32,18 @@ pub fn generate_salt_b64() -> String {
 
 pub fn generate_password(len: usize, upper: bool, lower: bool, nums: bool, syms: bool) -> String {
     let mut pools: Vec<&[u8]> = Vec::new();
-    if upper { pools.push(b"ABCDEFGHJKLMNPQRSTUVWXYZ"); }
-    if lower { pools.push(b"abcdefghijkmnopqrstuvwxyz"); }
-    if nums { pools.push(b"23456789"); }
-    if syms { pools.push(b"!@#$%^&*()-_=+[]{}"); }
+    if upper {
+        pools.push(b"ABCDEFGHJKLMNPQRSTUVWXYZ");
+    }
+    if lower {
+        pools.push(b"abcdefghijkmnopqrstuvwxyz");
+    }
+    if nums {
+        pools.push(b"23456789");
+    }
+    if syms {
+        pools.push(b"!@#$%^&*()-_=+[]{}");
+    }
     if pools.is_empty() {
         pools.push(b"abcdefghijkmnopqrstuvwxyz");
         pools.push(b"23456789");
@@ -88,25 +96,46 @@ pub fn generate_passphrase(word_count: usize, capitalize: bool) -> String {
 /// Returns `(score 0..=4, estimated_bits, localized_crack_time)`.
 pub fn evaluate_strength(pw: &str, lang: Lang) -> (u8, u32, &'static str) {
     if pw.is_empty() {
-        return (0, 0, match lang { Lang::ZhCn => "瞬间", Lang::EnUs => "instant" });
+        return (
+            0,
+            0,
+            match lang {
+                Lang::ZhCn => "瞬间",
+                Lang::EnUs => "instant",
+            },
+        );
     }
     let est = zxcvbn::zxcvbn(pw, &[]);
     let score: u8 = u8::from(est.score()).min(4);
-    let bits = (est.guesses_log10() * 3.321928).round().clamp(0.0, 256.0) as u32;
+    let bits = (est.guesses_log10() * std::f64::consts::LOG2_10)
+        .round()
+        .clamp(0.0, 256.0) as u32;
     let crack = match lang {
         Lang::ZhCn => {
-            if bits < 30 { "数秒内" }
-            else if bits < 44 { "数小时内" }
-            else if bits < 58 { "数月至数年" }
-            else if bits < 74 { "数百年" }
-            else { "数百万年以上" }
+            if bits < 30 {
+                "数秒内"
+            } else if bits < 44 {
+                "数小时内"
+            } else if bits < 58 {
+                "数月至数年"
+            } else if bits < 74 {
+                "数百年"
+            } else {
+                "数百万年以上"
+            }
         }
         Lang::EnUs => {
-            if bits < 30 { "seconds" }
-            else if bits < 44 { "hours" }
-            else if bits < 58 { "years" }
-            else if bits < 74 { "centuries" }
-            else { "millions of years" }
+            if bits < 30 {
+                "seconds"
+            } else if bits < 44 {
+                "hours"
+            } else if bits < 58 {
+                "years"
+            } else if bits < 74 {
+                "centuries"
+            } else {
+                "millions of years"
+            }
         }
     };
     (score, bits, crack)
@@ -138,7 +167,7 @@ pub fn generate_totp_smooth(secret_base32: &str) -> (String, u64, f32) {
     let secs = ms / 1000;
     let counter = secs / 30;
     let rem_ms = 30_000 - (ms % 30_000);
-    let rem_secs = (rem_ms + 999) / 1000;
+    let rem_secs = rem_ms.div_ceil(1000);
     let frac = (rem_ms as f32) / 30_000.0;
 
     let mut mac = <HmacSha1 as Mac>::new_from_slice(&key).expect("HMAC key");

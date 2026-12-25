@@ -21,11 +21,18 @@ pub fn view_sidebar<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
 
     let nav_row = |tab: RailTab, icon: Icon, label_key: &'static str| {
         let active = app.tab == tab;
-        let fg = if active { p.on_secondary_container } else { p.text_muted };
+        let fg = if active {
+            p.on_secondary_container
+        } else {
+            p.text_muted
+        };
         button(
-            row![icon_svg(icon, 16.0, fg), text(t(lang, label_key)).size(13).color(fg)]
-                .spacing(10)
-                .align_y(Alignment::Center),
+            row![
+                icon_svg(icon, 16.0, fg),
+                text(t(lang, label_key)).size(13).color(fg)
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
         )
         .width(Length::Fill)
         .padding([9, 12])
@@ -67,14 +74,31 @@ pub fn view_sidebar<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
         nav_row(RailTab::Trash, Icon::Trash, "nav.trash"),
         nav_row(RailTab::Settings, Icon::Settings, "nav.settings"),
         Space::with_height(Length::Fill),
-        footer_row(Icon::Zap, t(lang, "nav.quick_access"), p.primary, Message::ToggleQuickAccess),
+        footer_row(
+            Icon::Zap,
+            t(lang, "nav.quick_access"),
+            p.primary,
+            Message::ToggleQuickAccess
+        ),
         footer_row(
             if app.dark_mode { Icon::Sun } else { Icon::Moon },
-            t(lang, if app.dark_mode { "theme.to_light" } else { "theme.to_dark" }),
+            t(
+                lang,
+                if app.dark_mode {
+                    "theme.to_light"
+                } else {
+                    "theme.to_dark"
+                }
+            ),
             p.text_muted,
             Message::ToggleDarkMode,
         ),
-        footer_row(Icon::Lock, t(lang, "nav.lock"), p.danger, Message::LockVault),
+        footer_row(
+            Icon::Lock,
+            t(lang, "nav.lock"),
+            p.danger,
+            Message::LockVault
+        ),
     ]
     .spacing(4)
     .padding([16, 12]);
@@ -97,9 +121,12 @@ pub fn view_vault_split<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messag
             .style(input_style(p, false))
             .on_input(Message::SearchChanged),
         button(
-            row![icon_svg(Icon::Plus, 14.0, p.on_primary), text(t(lang, "vault.new_btn")).size(12)]
-                .spacing(4)
-                .align_y(Alignment::Center),
+            row![
+                icon_svg(Icon::Plus, 14.0, p.on_primary),
+                text(t(lang, "vault.new_btn")).size(12)
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
         )
         .padding([8, 12])
         .style(pill_primary_btn(p))
@@ -107,7 +134,11 @@ pub fn view_vault_split<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messag
         button(icon_svg(Icon::Refresh, 14.0, p.on_primary_container))
             .padding([8, 10])
             .style(pill_tonal_btn(p))
-            .on_press_maybe(if app.sync_inflight { None } else { Some(Message::TriggerSync) }),
+            .on_press_maybe(if app.sync_inflight {
+                None
+            } else {
+                Some(Message::TriggerSync)
+            }),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
@@ -133,7 +164,9 @@ pub fn view_vault_split<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messag
             container(
                 column![
                     icon_svg(Icon::Key, 26.0, p.text_muted),
-                    text(t(lang, "vault.empty_list")).size(13).color(p.text_muted),
+                    text(t(lang, "vault.empty_list"))
+                        .size(13)
+                        .color(p.text_muted),
                 ]
                 .align_x(Alignment::Center)
                 .spacing(8),
@@ -152,7 +185,10 @@ pub fn view_vault_split<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messag
                 .map(|a| a.username.as_str())
                 .filter(|u| !u.is_empty())
                 .unwrap_or(t(lang, "vault.no_username"));
-            let weak = svc.accounts.iter().any(|a| a.has_password && a.strength_score <= 1);
+            let weak = svc
+                .accounts
+                .iter()
+                .any(|a| a.has_password && a.strength_score <= 1);
 
             let mut tile_row = row![
                 brand_squircle(badge_col, &glyph, 34.0),
@@ -171,14 +207,19 @@ pub fn view_vault_split<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messag
             }
             if svc.accounts.len() > 1 {
                 tile_row = tile_row.push(status_pill(
-                    tf(lang, "vault.multi_account", &[&svc.accounts.len().to_string()]),
+                    tf(
+                        lang,
+                        "vault.multi_account",
+                        &[&svc.accounts.len().to_string()],
+                    ),
                     p.on_primary_container,
                     p.primary_container,
                 ));
             }
             if weak {
                 tile_row = tile_row.push(
-                    container(Space::with_width(7).height(7)).style(badge_box_style(p.danger, 99.0)),
+                    container(Space::with_width(7).height(7))
+                        .style(badge_box_style(p.danger, 99.0)),
                 );
             }
 
@@ -197,7 +238,13 @@ pub fn view_vault_split<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messag
             search_bar,
             filters,
             row![
-                text(tf(lang, "vault.count_items", &[&filtered.len().to_string()])).size(12).color(p.text_muted),
+                text(tf(
+                    lang,
+                    "vault.count_items",
+                    &[&filtered.len().to_string()]
+                ))
+                .size(12)
+                .color(p.text_muted),
                 Space::with_width(Length::Fill),
                 text(&app.sync_status).size(12).color(p.text_muted),
             ],
@@ -211,7 +258,10 @@ pub fn view_vault_split<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messag
     .style(panel_bg(p.surface_base));
 
     let detail_pane = view_detail_inspector(app, p);
-    row![list_pane, detail_pane].width(Length::Fill).height(Length::Fill).into()
+    row![list_pane, detail_pane]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 fn view_detail_inspector<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
@@ -220,8 +270,12 @@ fn view_detail_inspector<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
         return container(
             column![
                 icon_svg(Icon::Shield, 38.0, p.border_strong),
-                text(t(lang, "vault.empty_detail_title")).size(15).color(p.text_muted),
-                text(t(lang, "vault.empty_detail_sub")).size(12).color(p.text_muted),
+                text(t(lang, "vault.empty_detail_title"))
+                    .size(15)
+                    .color(p.text_muted),
+                text(t(lang, "vault.empty_detail_sub"))
+                    .size(12)
+                    .color(p.text_muted),
             ]
             .align_x(Alignment::Center)
             .spacing(10),
@@ -239,7 +293,9 @@ fn view_detail_inspector<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
     };
 
     let (badge_col, glyph) = brand_badge(&svc.title, &svc.url, &svc.category);
-    let acc_idx = app.selected_account_idx.min(svc.accounts.len().saturating_sub(1));
+    let acc_idx = app
+        .selected_account_idx
+        .min(svc.accounts.len().saturating_sub(1));
     let acc = svc.accounts.get(acc_idx);
 
     let hero = container(
@@ -247,20 +303,35 @@ fn view_detail_inspector<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
             brand_squircle(badge_col, &glyph, 46.0),
             column![
                 text(&svc.title).size(18).color(p.text),
-                text(if svc.url.is_empty() { t(lang, "vault.local_item") } else { &svc.url })
-                    .size(12)
-                    .color(p.text_muted),
+                text(if svc.url.is_empty() {
+                    t(lang, "vault.local_item")
+                } else {
+                    &svc.url
+                })
+                .size(12)
+                .color(p.text_muted),
             ]
             .spacing(3)
             .width(Length::Fill),
-            button(icon_svg(Icon::Star, 15.0, if svc.favorite { p.warning } else { p.text_muted }))
-                .padding([7, 10])
-                .style(pill_ghost_btn(p, svc.favorite))
-                .on_press(Message::ToggleFavorite(svc.id.clone())),
+            button(icon_svg(
+                Icon::Star,
+                15.0,
+                if svc.favorite {
+                    p.warning
+                } else {
+                    p.text_muted
+                }
+            ))
+            .padding([7, 10])
+            .style(pill_ghost_btn(p, svc.favorite))
+            .on_press(Message::ToggleFavorite(svc.id.clone())),
             button(
-                row![icon_svg(Icon::Edit, 14.0, p.on_primary_container), text(t(lang, "vault.edit")).size(12)]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
+                row![
+                    icon_svg(Icon::Edit, 14.0, p.on_primary_container),
+                    text(t(lang, "vault.edit")).size(12)
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
             )
             .padding([7, 13])
             .style(pill_tonal_btn(p))
@@ -316,10 +387,16 @@ fn view_detail_inspector<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
             );
         }
         chip_row = chip_row.push(
-            button(row![icon_svg(Icon::Plus, 13.0, p.primary), text(t(lang, "vault.add_subaccount")).size(12)].spacing(4))
-                .padding([6, 12])
-                .style(pill_ghost_btn(p, false))
-                .on_press(Message::OpenAppendAccountModal(svc.id.clone())),
+            button(
+                row![
+                    icon_svg(Icon::Plus, 13.0, p.primary),
+                    text(t(lang, "vault.add_subaccount")).size(12)
+                ]
+                .spacing(4),
+            )
+            .padding([6, 12])
+            .style(pill_ghost_btn(p, false))
+            .on_press(Message::OpenAppendAccountModal(svc.id.clone())),
         );
         content = content.push(chip_row);
     }
@@ -330,10 +407,16 @@ fn view_detail_inspector<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
         let user_card = button(
             row![
                 column![
-                    text(t(lang, "vault.field_username")).size(12).color(p.text_muted),
-                    text(if a.username.is_empty() { t(lang, "vault.field_unset") } else { &a.username })
-                        .size(14)
-                        .color(p.text),
+                    text(t(lang, "vault.field_username"))
+                        .size(12)
+                        .color(p.text_muted),
+                    text(if a.username.is_empty() {
+                        t(lang, "vault.field_unset")
+                    } else {
+                        &a.username
+                    })
+                    .size(14)
+                    .color(p.text),
                 ]
                 .spacing(3)
                 .width(Length::Fill),
@@ -370,25 +453,38 @@ fn view_detail_inspector<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
         let pw_card = container(
             column![
                 row![
-                    text(t(lang, "vault.field_password")).size(12).color(p.text_muted),
+                    text(t(lang, "vault.field_password"))
+                        .size(12)
+                        .color(p.text_muted),
                     Space::with_width(Length::Fill),
                     status_pill(t(lang, score_key), score_col, p.surface_rail),
                 ]
                 .align_y(Alignment::Center),
                 row![
                     container(pw_display).width(Length::Fill),
-                    button(icon_svg(if revealed.is_some() { Icon::EyeOff } else { Icon::Eye }, 15.0, p.text))
-                        .padding([7, 9])
-                        .style(pill_ghost_btn(p, revealed.is_some()))
-                        .on_press(Message::ToggleRevealAccount(svc.id.clone(), a.id.clone())),
+                    button(icon_svg(
+                        if revealed.is_some() {
+                            Icon::EyeOff
+                        } else {
+                            Icon::Eye
+                        },
+                        15.0,
+                        p.text
+                    ))
+                    .padding([7, 9])
+                    .style(pill_ghost_btn(p, revealed.is_some()))
+                    .on_press(Message::ToggleRevealAccount(svc.id.clone(), a.id.clone())),
                     button(icon_svg(Icon::Maximize, 14.0, p.text))
                         .padding([7, 9])
                         .style(pill_ghost_btn(p, app.large_type_pw.is_some()))
                         .on_press(Message::ShowLargeType(svc.id.clone(), a.id.clone())),
                     button(
-                        row![icon_svg(Icon::Copy, 14.0, p.on_primary), text(t(lang, "vault.copy")).size(12)]
-                            .spacing(5)
-                            .align_y(Alignment::Center),
+                        row![
+                            icon_svg(Icon::Copy, 14.0, p.on_primary),
+                            text(t(lang, "vault.copy")).size(12)
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
                     )
                     .padding([7, 13])
                     .style(pill_primary_btn(p))
@@ -412,23 +508,35 @@ fn view_detail_inspector<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
         if a.has_totp {
             let totp_elem: Element<'a, Message> = if let Some(jit) = revealed {
                 let (code, rem_secs, frac) = password_tools::generate_totp_smooth(&jit.totp_secret);
-                let spaced = if code.len() == 6 { format!("{} {}", &code[0..3], &code[3..6]) } else { code };
+                let spaced = if code.len() == 6 {
+                    format!("{} {}", &code[0..3], &code[3..6])
+                } else {
+                    code
+                };
                 row![
                     totp_ring_widget(frac, rem_secs, p),
                     column![
-                        text(t(lang, "vault.totp_title")).size(12).color(p.text_muted),
+                        text(t(lang, "vault.totp_title"))
+                            .size(12)
+                            .color(p.text_muted),
                         text(spaced).font(Font::MONOSPACE).size(22).color(p.primary),
                     ]
                     .spacing(2)
                     .width(Length::Fill),
-                    button(row![icon_svg(Icon::Copy, 14.0, p.on_primary_container), text(t(lang, "vault.copy")).size(12)].spacing(5))
-                        .padding([8, 14])
-                        .style(pill_tonal_btn(p))
-                        .on_press(Message::CopyField {
-                            service_id: svc.id.clone(),
-                            account_id: a.id.clone(),
-                            field: "totp".into(),
-                        }),
+                    button(
+                        row![
+                            icon_svg(Icon::Copy, 14.0, p.on_primary_container),
+                            text(t(lang, "vault.copy")).size(12)
+                        ]
+                        .spacing(5)
+                    )
+                    .padding([8, 14])
+                    .style(pill_tonal_btn(p))
+                    .on_press(Message::CopyField {
+                        service_id: svc.id.clone(),
+                        account_id: a.id.clone(),
+                        field: "totp".into(),
+                    }),
                 ]
                 .spacing(12)
                 .align_y(Alignment::Center)
@@ -436,7 +544,10 @@ fn view_detail_inspector<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
             } else {
                 row![
                     icon_svg(Icon::Shield, 18.0, p.primary),
-                    text(t(lang, "vault.totp_hidden_hint")).size(12).color(p.text_muted).width(Length::Fill),
+                    text(t(lang, "vault.totp_hidden_hint"))
+                        .size(12)
+                        .color(p.text_muted)
+                        .width(Length::Fill),
                     button(text(t(lang, "vault.totp_copy")).size(12))
                         .padding([7, 13])
                         .style(pill_tonal_btn(p))
@@ -450,7 +561,12 @@ fn view_detail_inspector<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
                 .align_y(Alignment::Center)
                 .into()
             };
-            content = content.push(container(totp_elem).width(Length::Fill).padding([12, 16]).style(card_style(p, 12.0)));
+            content = content.push(
+                container(totp_elem)
+                    .width(Length::Fill)
+                    .padding([12, 16])
+                    .style(card_style(p, 12.0)),
+            );
         }
 
         if let Some(jit) = revealed {
@@ -458,7 +574,9 @@ fn view_detail_inspector<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
                 content = content.push(
                     container(
                         column![
-                            text(t(lang, "vault.notes_title")).size(12).color(p.text_muted),
+                            text(t(lang, "vault.notes_title"))
+                                .size(12)
+                                .color(p.text_muted),
                             text(&jit.notes).size(13).color(p.text),
                         ]
                         .spacing(6),
@@ -471,14 +589,23 @@ fn view_detail_inspector<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
             if !jit.password_history.is_empty() {
                 let mut hist = Column::new().spacing(6);
                 hist = hist.push(
-                    text(tf(lang, "vault.history_title", &[&jit.password_history.len().to_string()]))
-                        .size(12)
-                        .color(p.text_muted),
+                    text(tf(
+                        lang,
+                        "vault.history_title",
+                        &[&jit.password_history.len().to_string()],
+                    ))
+                    .size(12)
+                    .color(p.text_muted),
                 );
                 for h in jit.password_history.iter().rev().take(5) {
                     hist = hist.push(color_coded_password(&h.password, p, 13.0));
                 }
-                content = content.push(container(hist).width(Length::Fill).padding([12, 16]).style(card_style(p, 12.0)));
+                content = content.push(
+                    container(hist)
+                        .width(Length::Fill)
+                        .padding([12, 16])
+                        .style(card_style(p, 12.0)),
+                );
             }
         }
     }
@@ -488,7 +615,9 @@ fn view_detail_inspector<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
             container(
                 column![
                     row![
-                        text(t(lang, "vault.large_type_title")).size(13).color(p.primary),
+                        text(t(lang, "vault.large_type_title"))
+                            .size(13)
+                            .color(p.primary),
                         Space::with_width(Length::Fill),
                         button(text(t(lang, "vault.close")).size(12))
                             .padding([4, 10])
@@ -512,9 +641,13 @@ fn view_detail_inspector<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
                 column![
                     row![
                         icon_svg(Icon::Check, 15.0, p.success),
-                        text(tf(lang, "vault.clipboard_banner", &[lbl, &rem_secs.to_string()]))
-                            .size(12)
-                            .color(p.success),
+                        text(tf(
+                            lang,
+                            "vault.clipboard_banner",
+                            &[lbl, &rem_secs.to_string()]
+                        ))
+                        .size(12)
+                        .color(p.success),
                         Space::with_width(Length::Fill),
                         button(text(t(lang, "vault.clipboard_clear_now")).size(12))
                             .padding([4, 10])
@@ -542,92 +675,105 @@ fn view_detail_inspector<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
 
 pub fn view_editor_modal<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
     let lang = app.lang;
-    let Some(ref form) = app.editor else { return Space::new(0, 0).into(); };
+    let Some(ref form) = app.editor else {
+        return Space::new(0, 0).into();
+    };
     let cat_btn = |c: &'static str, key: &'static str| {
         button(text(t(lang, key)).size(12))
             .padding([6, 12])
             .style(pill_ghost_btn(p, form.category == c))
             .on_press(Message::EditCategoryChanged(c.into()))
     };
-    let modal = container(
-        scrollable(
-            column![
-                row![
-                    text(t(lang, if form.service_id.is_some() { "editor.title_edit" } else { "editor.title_new" }))
-                        .size(18)
-                        .color(p.text),
-                    Space::with_width(Length::Fill),
-                    button(text(t(lang, "editor.cancel")).size(12))
-                        .padding([6, 12])
-                        .style(pill_ghost_btn(p, false))
-                        .on_press(Message::CloseEditor),
-                ]
-                .align_y(Alignment::Center),
-                row![
-                    cat_btn("login", "editor.cat_login"),
-                    cat_btn("card", "editor.cat_card"),
-                    cat_btn("note", "editor.cat_note"),
-                ]
-                .spacing(8),
-                text_input(t(lang, "editor.field_title"), &form.title)
-                    .padding([10, 12])
-                    .style(input_style(p, false))
-                    .on_input(Message::EditTitleChanged),
-                text_input(t(lang, "editor.field_url"), &form.url)
-                    .padding([10, 12])
-                    .style(input_style(p, false))
-                    .on_input(Message::EditUrlChanged),
-                row![
-                    text_input(t(lang, "editor.field_label"), &form.label)
-                        .padding([10, 12])
-                        .style(input_style(p, false))
-                        .on_input(Message::EditLabelChanged),
-                    text_input(t(lang, "editor.field_username"), &form.username)
-                        .padding([10, 12])
-                        .style(input_style(p, false))
-                        .on_input(Message::EditUsernameChanged),
-                ]
-                .spacing(8),
-                row![
-                    text_input(t(lang, "editor.field_password"), &form.password)
-                        .padding([10, 12])
-                        .style(input_style(p, false))
-                        .on_input(Message::EditPasswordChanged),
-                    button(row![icon_svg(Icon::Sparkles, 14.0, p.on_primary_container), text(t(lang, "editor.btn_gen_pw")).size(12)].spacing(5))
-                        .padding([10, 12])
-                        .style(pill_tonal_btn(p))
-                        .on_press(Message::EditGeneratePassword),
-                ]
-                .spacing(8),
-                text_input(t(lang, "editor.field_totp"), &form.totp_secret)
-                    .padding([10, 12])
-                    .style(input_style(p, false))
-                    .on_input(Message::EditTotpChanged),
-                text_input(t(lang, "editor.field_notes"), &form.notes)
-                    .padding([10, 12])
-                    .style(input_style(p, false))
-                    .on_input(Message::EditNotesChanged),
-                checkbox(t(lang, "editor.honeypot"), form.is_honeypot)
-                    .size(16)
-                    .text_size(12)
-                    .on_toggle(Message::EditHoneypotToggled),
-                row![
-                    Space::with_width(Length::Fill),
-                    button(text(t(lang, "editor.cancel")).size(13))
-                        .padding([9, 16])
-                        .style(pill_ghost_btn(p, false))
-                        .on_press(Message::CloseEditor),
-                    button(text(t(lang, "editor.save")).size(13))
-                        .padding([9, 20])
-                        .style(pill_primary_btn(p))
-                        .on_press(Message::SaveEditor),
-                ]
-                .spacing(8),
+    let modal = container(scrollable(
+        column![
+            row![
+                text(t(
+                    lang,
+                    if form.service_id.is_some() {
+                        "editor.title_edit"
+                    } else {
+                        "editor.title_new"
+                    }
+                ))
+                .size(18)
+                .color(p.text),
+                Space::with_width(Length::Fill),
+                button(text(t(lang, "editor.cancel")).size(12))
+                    .padding([6, 12])
+                    .style(pill_ghost_btn(p, false))
+                    .on_press(Message::CloseEditor),
             ]
-            .spacing(12)
-            .padding(22),
-        ),
-    )
+            .align_y(Alignment::Center),
+            row![
+                cat_btn("login", "editor.cat_login"),
+                cat_btn("card", "editor.cat_card"),
+                cat_btn("note", "editor.cat_note"),
+            ]
+            .spacing(8),
+            text_input(t(lang, "editor.field_title"), &form.title)
+                .padding([10, 12])
+                .style(input_style(p, false))
+                .on_input(Message::EditTitleChanged),
+            text_input(t(lang, "editor.field_url"), &form.url)
+                .padding([10, 12])
+                .style(input_style(p, false))
+                .on_input(Message::EditUrlChanged),
+            row![
+                text_input(t(lang, "editor.field_label"), &form.label)
+                    .padding([10, 12])
+                    .style(input_style(p, false))
+                    .on_input(Message::EditLabelChanged),
+                text_input(t(lang, "editor.field_username"), &form.username)
+                    .padding([10, 12])
+                    .style(input_style(p, false))
+                    .on_input(Message::EditUsernameChanged),
+            ]
+            .spacing(8),
+            row![
+                text_input(t(lang, "editor.field_password"), &form.password)
+                    .padding([10, 12])
+                    .style(input_style(p, false))
+                    .on_input(Message::EditPasswordChanged),
+                button(
+                    row![
+                        icon_svg(Icon::Sparkles, 14.0, p.on_primary_container),
+                        text(t(lang, "editor.btn_gen_pw")).size(12)
+                    ]
+                    .spacing(5)
+                )
+                .padding([10, 12])
+                .style(pill_tonal_btn(p))
+                .on_press(Message::EditGeneratePassword),
+            ]
+            .spacing(8),
+            text_input(t(lang, "editor.field_totp"), &form.totp_secret)
+                .padding([10, 12])
+                .style(input_style(p, false))
+                .on_input(Message::EditTotpChanged),
+            text_input(t(lang, "editor.field_notes"), &form.notes)
+                .padding([10, 12])
+                .style(input_style(p, false))
+                .on_input(Message::EditNotesChanged),
+            checkbox(t(lang, "editor.honeypot"), form.is_honeypot)
+                .size(16)
+                .text_size(12)
+                .on_toggle(Message::EditHoneypotToggled),
+            row![
+                Space::with_width(Length::Fill),
+                button(text(t(lang, "editor.cancel")).size(13))
+                    .padding([9, 16])
+                    .style(pill_ghost_btn(p, false))
+                    .on_press(Message::CloseEditor),
+                button(text(t(lang, "editor.save")).size(13))
+                    .padding([9, 20])
+                    .style(pill_primary_btn(p))
+                    .on_press(Message::SaveEditor),
+            ]
+            .spacing(8),
+        ]
+        .spacing(12)
+        .padding(22),
+    ))
     .width(560)
     .max_height(640)
     .style(elevated_card_style(p, 16.0));

@@ -23,7 +23,11 @@ fn build_hardened_client(https_only: bool) -> Result<Client, String> {
 }
 
 fn shared_client(https_only: bool) -> Result<&'static Client, String> {
-    let slot = if https_only { &HTTPS_CLIENT } else { &SELF_HOSTED_CLIENT };
+    let slot = if https_only {
+        &HTTPS_CLIENT
+    } else {
+        &SELF_HOSTED_CLIENT
+    };
     slot.get_or_init(|| build_hardened_client(https_only))
         .as_ref()
         .map_err(|e| e.clone())
@@ -31,18 +35,26 @@ fn shared_client(https_only: bool) -> Result<&'static Client, String> {
 
 /// Checks if a URL points to localhost or private RFC1918 LAN (for self-hosted NAS/Docker servers).
 fn is_local_or_lan_http(url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(url) else { return false; };
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
     if parsed.scheme() != "http" {
         return false;
     }
     match parsed.host_str() {
         Some("localhost") | Some("127.0.0.1") | Some("::1") => true,
-        Some(h) if h.starts_with("192.168.") || h.starts_with("10.") || h.starts_with("172.") => true,
+        Some(h) if h.starts_with("192.168.") || h.starts_with("10.") || h.starts_with("172.") => {
+            true
+        }
         _ => false,
     }
 }
 
-fn build_anti_replay_headers(url: &str, raw_body: &str, token: &str) -> Result<(String, String, String), String> {
+fn build_anti_replay_headers(
+    url: &str,
+    raw_body: &str,
+    token: &str,
+) -> Result<(String, String, String), String> {
     let parsed = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
     let path = parsed.path();
     let ts = SystemTime::now()
@@ -56,8 +68,9 @@ fn build_anti_replay_headers(url: &str, raw_body: &str, token: &str) -> Result<(
     let nonce = B64.encode(nonce_bytes);
 
     let body_hash = B64.encode(Sha256::digest(raw_body.as_bytes()));
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(format!("aegis-req-key:{}", token).as_bytes())
-        .map_err(|e| e.to_string())?;
+    let mut mac =
+        <HmacSha256 as Mac>::new_from_slice(format!("aegis-req-key:{}", token).as_bytes())
+            .map_err(|e| e.to_string())?;
     mac.update(format!("POST|{}|{}|{}|{}", path, ts, nonce, body_hash).as_bytes());
     let sig = B64.encode(mac.finalize().into_bytes());
     Ok((ts, nonce, sig))
@@ -93,9 +106,14 @@ pub fn post_json_sync(
 
     let resp = req.send().map_err(|e| format!("Network error: {}", e))?;
     let status = resp.status();
-    let json: Value = resp.json().map_err(|e| format!("Invalid JSON response: {}", e))?;
+    let json: Value = resp
+        .json()
+        .map_err(|e| format!("Invalid JSON response: {}", e))?;
     if !status.is_success() {
-        let msg = json.get("error").and_then(|v| v.as_str()).unwrap_or("Request rejected");
+        let msg = json
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Request rejected");
         return Err(format!("HTTP {}: {}", status.as_u16(), msg));
     }
     Ok(json)
@@ -106,7 +124,10 @@ pub fn fetch_hibp_range_padded(prefix5: &str) -> Result<String, String> {
         return Err("Invalid prefix".into());
     }
     let client = shared_client(true)?;
-    let url = format!("https://api.pwnedpasswords.com/range/{}", prefix5.to_uppercase());
+    let url = format!(
+        "https://api.pwnedpasswords.com/range/{}",
+        prefix5.to_uppercase()
+    );
     let resp = client
         .get(&url)
         .header("Add-Padding", "true")

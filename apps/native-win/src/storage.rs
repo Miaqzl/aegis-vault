@@ -1,7 +1,7 @@
+use rand::RngCore;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use rand::RngCore;
 
 pub fn data_dir() -> Result<PathBuf, String> {
     let base = std::env::var("LOCALAPPDATA")
@@ -14,7 +14,11 @@ pub fn data_dir() -> Result<PathBuf, String> {
 
 /// Crash-safe atomic write with `fsync()` + rolling `.bak.1..3` backups.
 /// Prevents vault corruption on power loss, blue screens, or forced process termination.
-pub fn atomic_write_with_backups(path: &Path, bytes: &[u8], keep_backups: usize) -> Result<(), String> {
+pub fn atomic_write_with_backups(
+    path: &Path,
+    bytes: &[u8],
+    keep_backups: usize,
+) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -42,8 +46,10 @@ pub fn atomic_write_with_backups(path: &Path, bytes: &[u8], keep_backups: usize)
             .write(true)
             .open(&tmp_path)
             .map_err(|e| format!("创建临时文件失败: {}", e))?;
-        f.write_all(bytes).map_err(|e| format!("写入临时文件失败: {}", e))?;
-        f.sync_all().map_err(|e| format!("落盘 fsync 失败: {}", e))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("写入临时文件失败: {}", e))?;
+        f.sync_all()
+            .map_err(|e| format!("落盘 fsync 失败: {}", e))?;
     }
 
     atomic_replace(&tmp_path, path)?;
@@ -60,10 +66,20 @@ fn backup_path(path: &Path, index: usize) -> PathBuf {
 fn atomic_replace(tmp_path: &Path, target_path: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
-    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+    use windows::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
 
-    let src_w: Vec<u16> = tmp_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let dst_w: Vec<u16> = target_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let src_w: Vec<u16> = tmp_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = target_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
     let res = unsafe {
         MoveFileExW(
             PCWSTR(src_w.as_ptr()),
@@ -124,14 +140,23 @@ pub fn shred_file(path: &Path) {
 pub fn read_registry_lockout_mirror() -> Option<(u32, i64)> {
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_VALUE_TYPE,
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        REG_VALUE_TYPE,
     };
 
     let subkey: Vec<u16> = "Software\\AegisVaultV2\\Guard\0".encode_utf16().collect();
     let val_name: Vec<u16> = "State\0".encode_utf16().collect();
     unsafe {
         let mut hkey = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
             return None;
         }
         let mut buf = [0u8; 16];
@@ -186,7 +211,13 @@ pub fn write_registry_lockout_mirror(fails: u32, cooldown_until_ms: i64) {
         )
         .is_ok()
         {
-            let _ = RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), 0, REG_BINARY, Some(&payload));
+            let _ = RegSetValueExW(
+                hkey,
+                PCWSTR(val_name.as_ptr()),
+                0,
+                REG_BINARY,
+                Some(&payload),
+            );
             let _ = RegCloseKey(hkey);
         }
     }
@@ -213,7 +244,10 @@ mod tests {
         atomic_write_with_backups(&path, b"{\"v\":1}", 3).unwrap();
         atomic_write_with_backups(&path, b"{\"v\":2}", 3).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "{\"v\":2}");
-        assert_eq!(fs::read_to_string(backup_path(&path, 1)).unwrap(), "{\"v\":1}");
+        assert_eq!(
+            fs::read_to_string(backup_path(&path, 1)).unwrap(),
+            "{\"v\":1}"
+        );
 
         // Simulate primary corruption -> automatic backup recovery
         fs::write(&path, "").unwrap();

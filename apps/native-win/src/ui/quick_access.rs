@@ -15,7 +15,9 @@ pub fn view_quick_access<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
             column![
                 icon_svg(Icon::Lock, 26.0, p.primary),
                 text(t(lang, "quick.locked_title")).size(16).color(p.text),
-                text(t(lang, "quick.locked_sub")).size(12).color(p.text_muted),
+                text(t(lang, "quick.locked_sub"))
+                    .size(12)
+                    .color(p.text_muted),
                 button(text(t(lang, "quick.close_esc")).size(12))
                     .padding([8, 16])
                     .style(pill_primary_btn(p))
@@ -58,7 +60,11 @@ pub fn view_quick_access<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
             .map(|a| a.username.as_str())
             .filter(|u| !u.is_empty())
             .unwrap_or(t(lang, "vault.no_username"));
-        let acc_id = svc.accounts.first().map(|a| a.id.clone()).unwrap_or_default();
+        let acc_id = svc
+            .accounts
+            .first()
+            .map(|a| a.id.clone())
+            .unwrap_or_default();
 
         let row_content = row![
             brand_squircle(badge_col, &glyph, 34.0),

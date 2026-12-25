@@ -170,8 +170,12 @@ pub fn unwrap_vault_key(
     if wrapped.v != 2 || wrapped.alg != "XCHACHA20P1305" {
         return Err("不支持的 VaultKey 封装格式".into());
     }
-    let nonce = B64.decode(&wrapped.nonce).map_err(|_| "VaultKey Nonce 解码失败".to_string())?;
-    let ct = B64.decode(&wrapped.ciphertext).map_err(|_| "VaultKey 密文解码失败".to_string())?;
+    let nonce = B64
+        .decode(&wrapped.nonce)
+        .map_err(|_| "VaultKey Nonce 解码失败".to_string())?;
+    let ct = B64
+        .decode(&wrapped.ciphertext)
+        .map_err(|_| "VaultKey 密文解码失败".to_string())?;
     if nonce.len() != 24
         || ct.len() != 48
         || B64.encode(&nonce) != wrapped.nonce
@@ -283,10 +287,6 @@ pub fn encrypt_envelope(
     })
 }
 
-pub fn decrypt_envelope(env: &EncryptedEnvelope, keys: &VaultKeyRing) -> Result<String, String> {
-    decrypt_envelope_for_item(env, &env.item_id, keys)
-}
-
 /// Strictly authenticates and decrypts a v2 dual-AEAD envelope, binding `expected_item_id == env.item_id`
 /// and returning a single unified error message so no layer-distinguishing oracle is exposed.
 pub fn decrypt_envelope_for_item(
@@ -304,9 +304,15 @@ pub fn decrypt_envelope_for_item(
         return Err(UNIFIED_ERR.into());
     }
 
-    let inner_nonce = B64.decode(&env.inner_nonce).map_err(|_| UNIFIED_ERR.to_string())?;
-    let outer_nonce = B64.decode(&env.outer_nonce).map_err(|_| UNIFIED_ERR.to_string())?;
-    let layer2 = B64.decode(&env.ciphertext).map_err(|_| UNIFIED_ERR.to_string())?;
+    let inner_nonce = B64
+        .decode(&env.inner_nonce)
+        .map_err(|_| UNIFIED_ERR.to_string())?;
+    let outer_nonce = B64
+        .decode(&env.outer_nonce)
+        .map_err(|_| UNIFIED_ERR.to_string())?;
+    let layer2 = B64
+        .decode(&env.ciphertext)
+        .map_err(|_| UNIFIED_ERR.to_string())?;
 
     if inner_nonce.len() != 24
         || outer_nonce.len() != 12
@@ -341,7 +347,10 @@ pub fn decrypt_envelope_for_item(
         })?;
     outer_key.zeroize();
 
-    let inner_aad = format!("aegis-envelope:v2:inner:{}:{}", expected_item_id, env.inner_nonce);
+    let inner_aad = format!(
+        "aegis-envelope:v2:inner:{}:{}",
+        expected_item_id, env.inner_nonce
+    );
     let xchacha = XChaCha20Poly1305::new((&inner_key).into());
     let mut plaintext = xchacha
         .decrypt(
@@ -381,7 +390,11 @@ pub fn sign_auth_challenge(
     challenge: &str,
 ) -> Result<String, String> {
     let sk = SigningKey::from_bytes(auth_ed25519_seed);
-    let msg = format!("aegis-auth-v2|{}|{}", email.trim().to_lowercase(), challenge);
+    let msg = format!(
+        "aegis-auth-v2|{}|{}",
+        email.trim().to_lowercase(),
+        challenge
+    );
     let sig = sk.sign(msg.as_bytes());
     Ok(B64.encode(sig.to_bytes()))
 }
@@ -410,16 +423,12 @@ pub fn verify_auth_challenge(
         return false;
     };
     let sig = Signature::from_bytes(&sig_arr);
-    let msg = format!("aegis-auth-v2|{}|{}", email.trim().to_lowercase(), challenge);
-    vk.verify(msg.as_bytes(), &sig).is_ok()
-}
-
-pub fn compute_envelope_action_digest(env: &EncryptedEnvelope) -> String {
-    let canonical = format!(
-        "env-v2|{}|{}|{}|{}",
-        env.item_id, env.inner_nonce, env.outer_nonce, env.ciphertext
+    let msg = format!(
+        "aegis-auth-v2|{}|{}",
+        email.trim().to_lowercase(),
+        challenge
     );
-    B64.encode(Sha256::digest(canonical.as_bytes()))
+    vk.verify(msg.as_bytes(), &sig).is_ok()
 }
 
 pub fn compute_remote_login_action_digest(win_pub_b64: &str, hmac_sig: &str) -> String {
@@ -479,33 +488,6 @@ pub fn compute_meta_policy_mac(
     B64.encode(mac.finalize().into_bytes())
 }
 
-pub fn verify_meta_policy_mac(
-    approval_mac_key: &[u8; 32],
-    email: &str,
-    salt_b64: &str,
-    server_url: &str,
-    require_phone_approval: bool,
-    mac_b64: &str,
-) -> bool {
-    let Ok(sig_bytes) = B64.decode(mac_b64.trim()) else {
-        return false;
-    };
-    let Ok(mut mac) = <HmacSha256 as Mac>::new_from_slice(approval_mac_key) else {
-        return false;
-    };
-    mac.update(
-        format!(
-            "aegis-meta-policy-v2|{}|{}|{}|{}",
-            email.trim().to_lowercase(),
-            salt_b64,
-            server_url.trim().trim_end_matches('/'),
-            if require_phone_approval { "1" } else { "0" }
-        )
-        .as_bytes(),
-    );
-    mac.verify_slice(&sig_bytes).is_ok()
-}
-
 pub fn generate_x25519_keypair() -> ([u8; 32], [u8; 32]) {
     let mut priv_bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut priv_bytes);
@@ -519,7 +501,8 @@ pub fn sign_remote_login_request(
     win_pub_b64: &str,
     challenge_nonce: &str,
 ) -> Result<String, String> {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(approval_mac_key).map_err(|e| e.to_string())?;
+    let mut mac =
+        <HmacSha256 as Mac>::new_from_slice(approval_mac_key).map_err(|e| e.to_string())?;
     mac.update(
         format!(
             "aegis-remote-login-req-v2|{}|{}",
@@ -560,7 +543,9 @@ pub fn unwrap_remote_login_vault_key(
         .map_err(|e| format!("密钥密文解码失败: {}", e))?;
 
     let secret = X25519StaticSecret::from(*win_priv);
-    let mut shared = secret.diffie_hellman(&X25519PublicKey::from(and_pub)).to_bytes();
+    let mut shared = secret
+        .diffie_hellman(&X25519PublicKey::from(and_pub))
+        .to_bytes();
     if shared.iter().all(|&b| b == 0) {
         shared.zeroize();
         return Err("安全拦截：检测到无效的低阶 X25519 共享密钥".into());
@@ -644,16 +629,38 @@ mod tests {
     #[test]
     fn cross_platform_v2_kdf_ed25519_vector_parity() {
         let mut salt = [0u8; 32];
-        for i in 0..32 {
-            salt[i] = (i + 5) as u8;
+        for (i, byte) in salt.iter_mut().enumerate() {
+            *byte = (i + 5) as u8;
         }
-        let mk = derive_master_keys("MyStrongPass123!", "A3-ABCDEF-123456-GHIJKL-789012-MNOPQR", &salt).unwrap();
-        assert_eq!(B64.encode(mk.auth_ed25519_seed), "ufqkZSwlLH3rliGEds5/9PVx8jQsHmT7XGEAz3+Ttsg=");
-        assert_eq!(B64.encode(mk.auth_pubkey), "8DLvTP+1PFYGyT+V6c64LP0jXuFuVR1pJWCNzjjs9l0=");
-        assert_eq!(B64.encode(mk.approval_mac_key), "t5eABHVh4oTWJWy67c5OF+8gpFT4N6Y4rouzZvNAI9I=");
-        assert_eq!(B64.encode(mk.kek), "ZAfrh9NsTCNiOjQigKIwfYQCzoYkC4AmUxfuZMsDqyI=");
+        let mk = derive_master_keys(
+            "MyStrongPass123!",
+            "A3-ABCDEF-123456-GHIJKL-789012-MNOPQR",
+            &salt,
+        )
+        .unwrap();
+        assert_eq!(
+            B64.encode(mk.auth_ed25519_seed),
+            "ufqkZSwlLH3rliGEds5/9PVx8jQsHmT7XGEAz3+Ttsg="
+        );
+        assert_eq!(
+            B64.encode(mk.auth_pubkey),
+            "8DLvTP+1PFYGyT+V6c64LP0jXuFuVR1pJWCNzjjs9l0="
+        );
+        assert_eq!(
+            B64.encode(mk.approval_mac_key),
+            "t5eABHVh4oTWJWy67c5OF+8gpFT4N6Y4rouzZvNAI9I="
+        );
+        assert_eq!(
+            B64.encode(mk.kek),
+            "ZAfrh9NsTCNiOjQigKIwfYQCzoYkC4AmUxfuZMsDqyI="
+        );
 
-        let sig = sign_auth_challenge(&mk.auth_ed25519_seed, "vector@aegis.dev", "FIXED_V2_CHALLENGE_2026").unwrap();
+        let sig = sign_auth_challenge(
+            &mk.auth_ed25519_seed,
+            "vector@aegis.dev",
+            "FIXED_V2_CHALLENGE_2026",
+        )
+        .unwrap();
         assert_eq!(
             sig,
             "tLfxHDVlGF+NNmZRhdbK2KdWa7mPsPB2RZKro50WHrQJjlWkPzznSbPZZoike28Ey2V9uLumFQ+vYdVWIg8OBA=="
@@ -670,10 +677,18 @@ mod tests {
     fn v2_vault_key_wrap_and_dual_aead_tamper_resistance() {
         let mut salt = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut salt);
-        let mk = derive_master_keys("VaultPass#2026!", "A3-ABCDEF-123456-GHIJKL-789012-MNOPQR", &salt).unwrap();
+        let mk = derive_master_keys(
+            "VaultPass#2026!",
+            "A3-ABCDEF-123456-GHIJKL-789012-MNOPQR",
+            &salt,
+        )
+        .unwrap();
         let vk = generate_vault_key();
         let wrapped = wrap_vault_key(&vk, &mk.kek, "alice@aegis.dev").unwrap();
-        assert_eq!(unwrap_vault_key(&wrapped, &mk.kek, "ALICE@AEGIS.DEV").unwrap(), vk);
+        assert_eq!(
+            unwrap_vault_key(&wrapped, &mk.kek, "ALICE@AEGIS.DEV").unwrap(),
+            vk
+        );
         assert!(unwrap_vault_key(&wrapped, &mk.kek, "eve@aegis.dev").is_err());
 
         let ring = VaultKeyRing {
@@ -681,7 +696,12 @@ mod tests {
             approval_mac_key: mk.approval_mac_key,
             vault_key: vk,
         };
-        let env = encrypt_envelope(r#"{"title":"GitHub","pw":"UltraSecret#9"}"#, "item-A", &ring).unwrap();
+        let env = encrypt_envelope(
+            r#"{"title":"GitHub","pw":"UltraSecret#9"}"#,
+            "item-A",
+            &ring,
+        )
+        .unwrap();
         assert_eq!(env.v, 2);
         assert_eq!(env.alg, "XCHACHA20P1305+AES256GCMSIV");
         assert_eq!(
@@ -697,7 +717,10 @@ mod tests {
         let mut raw = B64.decode(&env.ciphertext).unwrap();
         raw[0] ^= 0x01;
         bad_ct.ciphertext = B64.encode(&raw);
-        assert_eq!(decrypt_envelope_for_item(&bad_ct, "item-A", &ring).unwrap_err(), "解密认证失败");
+        assert_eq!(
+            decrypt_envelope_for_item(&bad_ct, "item-A", &ring).unwrap_err(),
+            "解密认证失败"
+        );
     }
 
     #[test]
@@ -710,12 +733,19 @@ mod tests {
             .to_bytes();
         let hk = Hkdf::<Sha512>::new(Some(challenge.as_bytes()), &shared);
         let mut wrap_key = [0u8; 32];
-        hk.expand(b"aegis-remote-login-wrap-v2", &mut wrap_key).unwrap();
+        hk.expand(b"aegis-remote-login-wrap-v2", &mut wrap_key)
+            .unwrap();
         let nonce = [7u8; 12];
         let vault_key = generate_vault_key();
         let aad = format!("aegis-remote-login-aad-v2|{}", challenge);
         let ct = Aes256Gcm::new((&wrap_key).into())
-            .encrypt(AesNonce::from_slice(&nonce), Payload { msg: &vault_key, aad: aad.as_bytes() })
+            .encrypt(
+                AesNonce::from_slice(&nonce),
+                Payload {
+                    msg: &vault_key,
+                    aad: aad.as_bytes(),
+                },
+            )
             .unwrap();
 
         let bundle = AuthOnlyBundle {
