@@ -36,6 +36,35 @@ pub struct VaultKeyRing {
     pub vault_key: [u8; 32],
 }
 
+impl VaultKeyRing {
+    pub const BYTE_LEN: usize = 96;
+
+    pub fn to_bytes(&self) -> [u8; Self::BYTE_LEN] {
+        let mut raw = [0u8; Self::BYTE_LEN];
+        raw[0..32].copy_from_slice(&self.auth_ed25519_seed);
+        raw[32..64].copy_from_slice(&self.approval_mac_key);
+        raw[64..96].copy_from_slice(&self.vault_key);
+        raw
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, String> {
+        if raw.len() != Self::BYTE_LEN {
+            return Err("Invalid VaultKeyRing length".into());
+        }
+        let mut auth_ed25519_seed = [0u8; 32];
+        let mut approval_mac_key = [0u8; 32];
+        let mut vault_key = [0u8; 32];
+        auth_ed25519_seed.copy_from_slice(&raw[0..32]);
+        approval_mac_key.copy_from_slice(&raw[32..64]);
+        vault_key.copy_from_slice(&raw[64..96]);
+        Ok(Self {
+            auth_ed25519_seed,
+            approval_mac_key,
+            vault_key,
+        })
+    }
+}
+
 /// Device-only passwordless login credentials (64 bytes sealed in DPAPI `ak.dpapi`).
 /// Contains ZERO vault decryption keys (`vault_key` / `kek`).
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -762,5 +791,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unwrapped.vault_key, vault_key);
+    }
+
+    #[test]
+    fn vault_key_ring_bytes_roundtrip() {
+        let mut auth_ed25519_seed = [0u8; 32];
+        let mut approval_mac_key = [0u8; 32];
+        let mut vault_key = [0u8; 32];
+        for i in 0..32 {
+            auth_ed25519_seed[i] = i as u8;
+            approval_mac_key[i] = (i + 32) as u8;
+            vault_key[i] = (i + 64) as u8;
+        }
+        let ring = VaultKeyRing {
+            auth_ed25519_seed,
+            approval_mac_key,
+            vault_key,
+        };
+
+        let packed = ring.to_bytes();
+        assert_eq!(packed.len(), VaultKeyRing::BYTE_LEN);
+        assert_eq!(&packed[0..32], &auth_ed25519_seed);
+        assert_eq!(&packed[32..64], &approval_mac_key);
+        assert_eq!(&packed[64..96], &vault_key);
+
+        let unpacked = VaultKeyRing::from_bytes(&packed).unwrap();
+        assert_eq!(unpacked.auth_ed25519_seed, auth_ed25519_seed);
+        assert_eq!(unpacked.approval_mac_key, approval_mac_key);
+        assert_eq!(unpacked.vault_key, vault_key);
+    }
+
+    #[test]
+    fn vault_key_ring_from_bytes_rejects_invalid_length() {
+        assert!(VaultKeyRing::from_bytes(&[]).is_err());
+        assert!(VaultKeyRing::from_bytes(&[0u8; 95]).is_err());
+        assert!(VaultKeyRing::from_bytes(&[0u8; 97]).is_err());
     }
 }

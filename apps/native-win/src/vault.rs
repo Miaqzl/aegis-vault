@@ -208,10 +208,7 @@ pub struct VaultSession {
 
 impl VaultSession {
     pub fn from_ring(ring: &VaultKeyRing) -> Result<Self, String> {
-        let mut raw = [0u8; 96];
-        raw[0..32].copy_from_slice(&ring.auth_ed25519_seed);
-        raw[32..64].copy_from_slice(&ring.approval_mac_key);
-        raw[64..96].copy_from_slice(&ring.vault_key);
+        let mut raw = ring.to_bytes();
         let sealed = ProtectedRamBuffer::seal(&raw);
         raw.zeroize();
         Ok(Self {
@@ -286,17 +283,8 @@ impl VaultSession {
         F: FnOnce(&VaultKeyRing) -> Result<R, String>,
     {
         self.sealed_keys.with_unsealed(|raw| {
-            if raw.len() != 96 {
-                return Err("Corrupted key buffer".into());
-            }
-            let mut ring = VaultKeyRing {
-                auth_ed25519_seed: [0u8; 32],
-                approval_mac_key: [0u8; 32],
-                vault_key: [0u8; 32],
-            };
-            ring.auth_ed25519_seed.copy_from_slice(&raw[0..32]);
-            ring.approval_mac_key.copy_from_slice(&raw[32..64]);
-            ring.vault_key.copy_from_slice(&raw[64..96]);
+            let ring =
+                VaultKeyRing::from_bytes(raw).map_err(|_| "Corrupted key buffer".to_string())?;
             f(&ring)
         })?
     }

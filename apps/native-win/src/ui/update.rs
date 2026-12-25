@@ -105,14 +105,52 @@ impl AegisApp {
         Some((svc, acc))
     }
 
-    fn set_trashed(&mut self, id: &str, trashed_at: Option<i64>) {
+    fn complete_unlock(
+        &mut self,
+        mut sess: VaultSession,
+        recs: Vec<StoredEncryptedRecord>,
+        toast_key: &str,
+    ) {
+        let sums = sess.build_summaries(&recs);
+        self.selected_service_id = sums.first().map(|s| s.id.clone());
+        self.records = recs;
+        self.summaries = sums;
+        self.session = Some(sess);
+        set_session_unlocked(true);
+        self.master_pw_input.zeroize();
+        self.secret_key_input.zeroize();
+        self.auth_error = None;
+        self.last_activity = Instant::now();
+        self.set_toast(t(self.lang, toast_key));
+    }
+
+    fn expire_timers(&mut self, now: Instant) {
+        if let Some(until) = self.clipboard_until {
+            if now >= until {
+                self.clipboard_until = None;
+                self.clipboard_label = None;
+            }
+        }
+        if let Some(ref jit) = self.jit_reveal {
+            if now >= jit.expires_at {
+                self.jit_reveal = None;
+            }
+        }
+        if let Some((_, exp)) = &self.toast {
+            if now >= *exp {
+                self.toast = None;
+            }
+        }
+    }
+
+    fn mutate_service(&mut self, id: &str, mutate: impl FnOnce(&mut VaultServiceSecret)) {
         if self.decoy_mode {
             return;
         }
         if let Some(rec) = self.records.iter().find(|r| r.item_id == id).cloned() {
             if let Some(sess) = self.session.as_mut() {
                 if let Ok(mut svc) = sess.decrypt_record_jit(&rec.item_id, &rec.envelope) {
-                    svc.trashed_at = trashed_at;
+                    mutate(&mut svc);
                     svc.updated_at = now_ms();
                     if let Ok(env) = sess.encrypt_service(&svc) {
                         if let Some(slot) = self.records.iter_mut().find(|r| r.item_id == id) {
@@ -126,6 +164,10 @@ impl AegisApp {
                 }
             }
         }
+    }
+
+    fn set_trashed(&mut self, id: &str, trashed_at: Option<i64>) {
+        self.mutate_service(id, |svc| svc.trashed_at = trashed_at);
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -154,42 +196,11 @@ impl AegisApp {
             }
             Message::Tick(now) => {
                 self.strength_spring.step(0.033);
-                if let Some(until) = self.clipboard_until {
-                    if now >= until {
-                        self.clipboard_until = None;
-                        self.clipboard_label = None;
-                    }
-                }
-                if let Some(ref jit) = self.jit_reveal {
-                    if now >= jit.expires_at {
-                        self.jit_reveal = None;
-                    }
-                }
-                if let Some((_, exp)) = &self.toast {
-                    if now >= *exp {
-                        self.toast = None;
-                    }
-                }
+                self.expire_timers(now);
                 Task::none()
             }
             Message::CountdownTick => {
-                let now = Instant::now();
-                if let Some(until) = self.clipboard_until {
-                    if now >= until {
-                        self.clipboard_until = None;
-                        self.clipboard_label = None;
-                    }
-                }
-                if let Some(ref jit) = self.jit_reveal {
-                    if now >= jit.expires_at {
-                        self.jit_reveal = None;
-                    }
-                }
-                if let Some((_, exp)) = &self.toast {
-                    if now >= *exp {
-                        self.toast = None;
-                    }
-                }
+                self.expire_timers(Instant::now());
                 Task::none()
             }
             Message::SecurityLockTriggered(reason_key) => {
@@ -333,20 +344,9 @@ impl AegisApp {
                                 unlocked = Some(sess);
                             }
                         }
-                        if let Some(mut sess) = unlocked {
+                        if let Some(sess) = unlocked {
                             vault::reset_lockout_state(&mut self.lockout);
-                            let recs = vault::load_records();
-                            let sums = sess.build_summaries(&recs);
-                            self.selected_service_id = sums.first().map(|s| s.id.clone());
-                            self.records = recs;
-                            self.summaries = sums;
-                            self.session = Some(sess);
-                            set_session_unlocked(true);
-                            self.master_pw_input.zeroize();
-                            self.secret_key_input.zeroize();
-                            self.auth_error = None;
-                            self.last_activity = Instant::now();
-                            self.set_toast(t(self.lang, "toast.pin_unlocked"));
+                            self.complete_unlock(sess, vault::load_records(), "toast.pin_unlocked");
                         } else {
                             let _ = platform::dpapi_clear_pin_ring();
                             self.has_dpapi_pin_ring = false;
@@ -456,19 +456,12 @@ impl AegisApp {
                 ) {
                     match vault::poll_remote_login_status(meta, bundle, priv_k, handle) {
                         Ok(RemoteLoginPollResult::Pending) => {}
-                        Ok(RemoteLoginPollResult::Unlocked(mut sess)) => {
-                            let recs = vault::load_records();
-                            let sums = sess.build_summaries(&recs);
-                            self.selected_service_id = sums.first().map(|s| s.id.clone());
-                            self.records = recs;
-                            self.summaries = sums;
-                            self.session = Some(sess);
-                            set_session_unlocked(true);
+                        Ok(RemoteLoginPollResult::Unlocked(sess)) => {
                             self.remote_login_pending = false;
                             self.remote_login_handle = None;
                             self.remote_login_priv = None;
                             self.remote_login_bundle = None;
-                            self.set_toast(t(self.lang, "toast.remote_ok"));
+                            self.complete_unlock(sess, vault::load_records(), "toast.remote_ok");
                         }
                         Ok(RemoteLoginPollResult::Denied) => {
                             self.remote_login_pending = false;
@@ -532,28 +525,7 @@ impl AegisApp {
                 Task::none()
             }
             Message::ToggleFavorite(id) => {
-                if self.decoy_mode {
-                    return Task::none();
-                }
-                if let Some(rec) = self.records.iter().find(|r| r.item_id == id).cloned() {
-                    if let Some(sess) = self.session.as_mut() {
-                        if let Ok(mut svc) = sess.decrypt_record_jit(&rec.item_id, &rec.envelope) {
-                            svc.favorite = !svc.favorite;
-                            svc.updated_at = now_ms();
-                            if let Ok(env) = sess.encrypt_service(&svc) {
-                                if let Some(slot) =
-                                    self.records.iter_mut().find(|r| r.item_id == id)
-                                {
-                                    slot.envelope = env;
-                                    slot.updated_at = svc.updated_at;
-                                    slot.dirty = true;
-                                }
-                                let _ = vault::save_records(&self.records);
-                                self.summaries = sess.build_summaries(&self.records);
-                            }
-                        }
-                    }
-                }
+                self.mutate_service(&id, |svc| svc.favorite = !svc.favorite);
                 Task::none()
             }
             Message::ToggleRevealAccount(sid, aid) => {
@@ -1192,23 +1164,15 @@ impl AegisApp {
                 &self.secret_key_input,
                 self.save_dpapi_opt,
             ) {
-                Ok((meta, mut sess, recs)) => {
-                    let sums = sess.build_summaries(&recs);
-                    self.master_pw_input.zeroize();
-                    self.secret_key_input.zeroize();
+                Ok((meta, sess, recs)) => {
                     self.has_dpapi_sk = platform::dpapi_has_secret_key();
                     self.has_dpapi_auth_bundle = platform::dpapi_has_auth_bundle();
                     self.settings_server_url = meta.server_url.clone();
                     self.settings_local_only = meta.local_only;
                     self.settings_allow_insecure = meta.allow_insecure_local;
-                    self.selected_service_id = sums.first().map(|s| s.id.clone());
                     self.meta = Some(meta);
-                    self.session = Some(sess);
-                    set_session_unlocked(true);
-                    self.records = recs;
-                    self.summaries = sums;
                     self.sync_status = t(self.lang, "vault.sync_done").to_string();
-                    self.set_toast(t(self.lang, "toast.restored"));
+                    self.complete_unlock(sess, recs, "toast.restored");
                 }
                 Err(e) => {
                     self.auth_error = Some(e);
@@ -1317,18 +1281,7 @@ impl AegisApp {
             vault::reset_lockout_state(&mut self.lockout);
             sess.save_dpapi_auth_bundle();
             self.has_dpapi_auth_bundle = platform::dpapi_has_auth_bundle();
-            let recs = vault::load_records();
-            let sums = sess.build_summaries(&recs);
-            self.selected_service_id = sums.first().map(|s| s.id.clone());
-            self.records = recs;
-            self.summaries = sums;
-            self.session = Some(sess);
-            set_session_unlocked(true);
-            self.master_pw_input.zeroize();
-            self.secret_key_input.zeroize();
-            self.auth_error = None;
-            self.last_activity = Instant::now();
-            self.set_toast(t(self.lang, "toast.unlocked"));
+            self.complete_unlock(sess, vault::load_records(), "toast.unlocked");
         } else {
             let (fails, _, destroyed) = vault::record_unlock_failure(&mut self.lockout);
             self.error_shake_at = Some(Instant::now());
