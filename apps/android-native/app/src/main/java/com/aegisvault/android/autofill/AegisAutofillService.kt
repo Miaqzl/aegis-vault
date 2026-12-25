@@ -8,9 +8,11 @@ import android.os.Build
 import android.os.CancellationSignal
 import android.service.autofill.AutofillService
 import android.service.autofill.Dataset
+import android.service.autofill.Field
 import android.service.autofill.FillCallback
 import android.service.autofill.FillRequest
 import android.service.autofill.FillResponse
+import android.service.autofill.Presentations
 import android.service.autofill.SaveCallback
 import android.service.autofill.SaveInfo
 import android.service.autofill.SaveRequest
@@ -313,8 +315,16 @@ class AegisAutofillService : AutofillService() {
                 setTextViewText(android.R.id.text2, "点击验证生物识别或锁屏密码")
             }
             val builder = FillResponse.Builder()
-            @Suppress("DEPRECATION")
-            builder.setAuthentication(allIds, createPendingIntent(context, authIntent).intentSender, presentation)
+            val intentSender = createPendingIntent(context, authIntent).intentSender
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val presentations = Presentations.Builder()
+                    .setMenuPresentation(presentation)
+                    .build()
+                builder.setAuthentication(allIds, intentSender, presentations)
+            } else {
+                @Suppress("DEPRECATION")
+                builder.setAuthentication(allIds, intentSender, presentation)
+            }
             buildSaveInfo(usernameIds, passwordIds)?.let { builder.setSaveInfo(it) }
             return builder.build()
         }
@@ -330,18 +340,53 @@ class AegisAutofillService : AutofillService() {
                 setTextViewText(android.R.id.text1, entry.title)
                 setTextViewText(android.R.id.text2, entry.username.ifBlank { "AegisVault 凭证" })
             }
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val presentations = Presentations.Builder()
+                    .setMenuPresentation(presentation)
+                    .build()
+                val ds = Dataset.Builder(presentations)
+                var hasField = false
+                if (entry.username.isNotBlank()) {
+                    for (uid in usernameIds) {
+                        ds.setField(
+                            uid,
+                            Field.Builder().setValue(AutofillValue.forText(entry.username)).build(),
+                        )
+                        hasField = true
+                    }
+                }
+                if (entry.password.isNotBlank()) {
+                    for (pid in passwordIds) {
+                        ds.setField(
+                            pid,
+                            Field.Builder().setValue(AutofillValue.forText(entry.password)).build(),
+                        )
+                        hasField = true
+                    }
+                }
+                if (hasField) ds.build() else null
+            } else {
+                buildLegacyCredentialDataset(entry, usernameIds, passwordIds, presentation)
+            }
+        }
+
+        @Suppress("DEPRECATION")
+        private fun buildLegacyCredentialDataset(
+            entry: AutofillCredentialEntry,
+            usernameIds: List<AutofillId>,
+            passwordIds: List<AutofillId>,
+            presentation: RemoteViews,
+        ): Dataset? {
             val ds = Dataset.Builder()
             var hasField = false
             if (entry.username.isNotBlank()) {
                 for (uid in usernameIds) {
-                    @Suppress("DEPRECATION")
                     ds.setValue(uid, AutofillValue.forText(entry.username), presentation)
                     hasField = true
                 }
             }
             if (entry.password.isNotBlank()) {
                 for (pid in passwordIds) {
-                    @Suppress("DEPRECATION")
                     ds.setValue(pid, AutofillValue.forText(entry.password), presentation)
                     hasField = true
                 }
@@ -370,10 +415,31 @@ class AegisAutofillService : AutofillService() {
                 setTextViewText(android.R.id.text1, "在 AegisVault 中搜索...")
                 setTextViewText(android.R.id.text2, "手动选择密码库中的其他账号")
             }
+            val intentSender = createPendingIntent(context, pickerIntent).intentSender
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val presentations = Presentations.Builder()
+                    .setMenuPresentation(presentation)
+                    .build()
+                val ds = Dataset.Builder(presentations)
+                ds.setAuthentication(intentSender)
+                for (id in allIds) {
+                    ds.setField(id, Field.Builder().build())
+                }
+                ds.build()
+            } else {
+                buildLegacyPickerDataset(allIds, intentSender, presentation)
+            }
+        }
+
+        @Suppress("DEPRECATION")
+        private fun buildLegacyPickerDataset(
+            allIds: List<AutofillId>,
+            intentSender: android.content.IntentSender,
+            presentation: RemoteViews,
+        ): Dataset {
             val ds = Dataset.Builder()
-            ds.setAuthentication(createPendingIntent(context, pickerIntent).intentSender)
+            ds.setAuthentication(intentSender)
             for (id in allIds) {
-                @Suppress("DEPRECATION")
                 ds.setValue(id, null, presentation)
             }
             return ds.build()
