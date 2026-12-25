@@ -797,17 +797,18 @@ impl AegisNativeApp {
                         }
                     }
 
-                    let remote_changed = if let Some(sess) = self.session.as_mut() {
-                        sess.merge_cloud_records(&mut self.records, res.remote)
+                    let changed_ids = if let Some(sess) = self.session.as_mut() {
+                        sess.merge_cloud_records_with_changes(&mut self.records, res.remote)
                     } else {
-                        false
+                        Vec::new()
                     };
+                    let remote_changed = !changed_ids.is_empty();
                     if local_updated && !remote_changed {
                         let _ = vault::save_records(&self.records);
                     }
                     if remote_changed {
                         if let Some(sess) = self.session.as_mut() {
-                            self.summaries = sess.build_summaries(&self.records);
+                            sess.patch_summaries(&mut self.summaries, &self.records, &changed_ids);
                             if self.selected_service_id.is_none() {
                                 self.selected_service_id = self.summaries.iter().find(|s| s.trashed_at.is_none()).map(|s| s.id.clone());
                                 self.selected_account_id = self.summaries.iter().find(|s| s.trashed_at.is_none()).and_then(|s| s.accounts.first()).map(|a| a.id.clone());
@@ -2076,7 +2077,7 @@ impl AegisNativeApp {
                                     r.dirty = true;
                                 }
                                 let _ = vault::save_records(&self.records);
-                                self.summaries = sess.build_summaries(&self.records);
+                                sess.patch_summaries(&mut self.summaries, &self.records, &[svc.id.clone()]);
                                 self.selected_service_id = None;
                                 self.set_toast("已彻底粉碎原密文并销毁");
                                 self.do_auto_sync();
@@ -2096,7 +2097,7 @@ impl AegisNativeApp {
                                             r.dirty = true;
                                         }
                                         let _ = vault::save_records(&self.records);
-                                        self.summaries = sess.build_summaries(&self.records);
+                                        sess.patch_summaries(&mut self.summaries, &self.records, &[svc.id.clone()]);
                                         self.rail_tab = RailTab::All;
                                         self.set_toast("已从回收站还原");
                                         self.do_auto_sync();
@@ -2556,7 +2557,7 @@ impl AegisNativeApp {
                 r.dirty = true;
             }
             let _ = vault::save_records(&self.records);
-            self.summaries = sess.build_summaries(&self.records);
+            sess.patch_summaries(&mut self.summaries, &self.records, &[service_id.to_string()]);
             self.set_toast(if is_fav { "已加入星标收藏" } else { "已取消星标" });
             self.do_auto_sync();
         }
@@ -2595,7 +2596,7 @@ impl AegisNativeApp {
             toast_msg = "已删除该子账户";
         }
         let _ = vault::save_records(&self.records);
-        self.summaries = sess.build_summaries(&self.records);
+        sess.patch_summaries(&mut self.summaries, &self.records, &[service_id.to_string()]);
         // If the entire service was moved to Trash, immediately advance selection to the next active item!
         if full.accounts.is_empty() {
             let next_svc = self.summaries.iter().find(|s| s.trashed_at.is_none());
@@ -2816,7 +2817,7 @@ impl AegisNativeApp {
                     });
                 }
                 let _ = vault::save_records(&self.records);
-                self.summaries = sess.build_summaries(&self.records);
+                sess.patch_summaries(&mut self.summaries, &self.records, &[svc_id.clone()]);
                 self.selected_service_id = Some(svc_id);
                 self.selected_account_id = Some(acc.id.clone());
                 self.form.zeroize_secrets();
