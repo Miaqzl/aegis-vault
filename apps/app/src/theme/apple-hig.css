@@ -96,6 +96,13 @@ a:focus-visible,
   background: rgba(16, 16, 18, 0.8);
 }
 
+.privacy-curtain .privacy-curtain-btn {
+  width: auto;
+  min-width: 136px;
+  margin-top: 6px;
+  padding: 10px 22px;
+}
+
 /* Auth / Unlock Screen */
 .auth-shell {
   height: 100%;
