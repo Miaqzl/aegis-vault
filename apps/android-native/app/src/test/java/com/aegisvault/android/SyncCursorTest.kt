@@ -5,7 +5,6 @@ import com.aegisvault.android.crypto.DerivedKeyRing
 import com.aegisvault.android.net.CloudVaultRecord
 import com.aegisvault.android.net.CloudflareSyncClient
 import com.aegisvault.android.security.AndroidSecurity
-import com.aegisvault.android.sync.SyncMergeEngine
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.json.JSONArray
@@ -83,8 +82,8 @@ class SyncCursorTest {
             val req1Body = JSONObject(server.takeRequest().body.readUtf8())
             assertEquals(0L, req1Body.getLong("since"))
 
-            val merge1 = SyncMergeEngine.mergeAuthenticatedRecordsWithCursor(emptyList(), pulled1, ring)
-            assertTrue(merge1.changed)
+            val merge1 = mergeAuthenticatedRecords(emptyList(), pulled1, ring)
+            assertTrue(merge1.hasChanges)
             assertEquals(2500L, merge1.maxAcceptedUpdatedAt)
 
             val pulled2 = client.pullAllRecords("tok-1", merge1.maxAcceptedUpdatedAt)
@@ -92,8 +91,8 @@ class SyncCursorTest {
             val req2Body = JSONObject(server.takeRequest().body.readUtf8())
             assertEquals(2500L, req2Body.getLong("since"))
 
-            val merge2 = SyncMergeEngine.mergeAuthenticatedRecordsWithCursor(merge1.records, pulled2, ring)
-            assertFalse(merge2.changed)
+            val merge2 = mergeAuthenticatedRecords(merge1.records, pulled2, ring)
+            assertFalse(merge2.hasChanges)
             assertEquals(0L, merge2.maxAcceptedUpdatedAt)
         } finally {
             server.shutdown()
@@ -113,23 +112,23 @@ class SyncCursorTest {
                 it.copy(envelope = it.envelope.copy(ciphertext = "AAAA"))
             }
 
-            val malRes = SyncMergeEngine.mergeAuthenticatedRecordsWithCursor(
+            val malRes = mergeAuthenticatedRecords(
                 currentLocal,
                 listOf(rollbackRec, fakeDeleteRec, tamperedRec),
                 ring,
             )
-            assertFalse(malRes.changed)
+            assertFalse(malRes.hasChanges)
             assertEquals(0L, malRes.maxAcceptedUpdatedAt)
             assertEquals(1, malRes.records.size)
             assertEquals(2L, malRes.records[0].revision)
 
             val validUpdate = makeRecord(ring, "svc-1", 4500L, 3L, innerUpdatedAt = 4000L)
-            val okRes = SyncMergeEngine.mergeAuthenticatedRecordsWithCursor(
+            val okRes = mergeAuthenticatedRecords(
                 currentLocal,
                 listOf(validUpdate),
                 ring,
             )
-            assertTrue(okRes.changed)
+            assertTrue(okRes.hasChanges)
             assertEquals(4500L, okRes.maxAcceptedUpdatedAt)
         } finally {
             ring.wipe()
