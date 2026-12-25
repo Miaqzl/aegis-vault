@@ -8,9 +8,11 @@ import android.os.Build
 import android.os.CancellationSignal
 import android.service.autofill.AutofillService
 import android.service.autofill.Dataset
+import android.service.autofill.Field
 import android.service.autofill.FillCallback
 import android.service.autofill.FillRequest
 import android.service.autofill.FillResponse
+import android.service.autofill.Presentations
 import android.service.autofill.SaveCallback
 import android.service.autofill.SaveInfo
 import android.service.autofill.SaveRequest
@@ -214,6 +216,30 @@ class AegisAutofillService : AutofillService() {
         callback.onFailure("请先在 AegisVault 中开启持久化登录以保存凭证")
     }
 
+    @Suppress("DEPRECATION")
+    private fun buildLegacyDataset(
+        form: ParsedForm,
+        user: String,
+        pass: String,
+        presentation: RemoteViews,
+    ): Dataset? {
+        val ds = Dataset.Builder()
+        var hasField = false
+        if (user.isNotBlank()) {
+            for (uid in form.usernameIds) {
+                ds.setValue(uid, AutofillValue.forText(user), presentation)
+                hasField = true
+            }
+        }
+        if (pass.isNotBlank()) {
+            for (pid in form.passwordIds) {
+                ds.setValue(pid, AutofillValue.forText(pass), presentation)
+                hasField = true
+            }
+        }
+        return if (hasField) ds.build() else null
+    }
+
     private fun traverseNode(node: AssistStructure.ViewNode?, out: ParsedForm) {
         if (node == null) return
         if (!node.webDomain.isNullOrBlank() && out.webDomain.isBlank()) {
@@ -329,6 +355,26 @@ class AegisAutofillService : AutofillService() {
             val presentation = RemoteViews(context.packageName, android.R.layout.simple_list_item_2).apply {
                 setTextViewText(android.R.id.text1, entry.title)
                 setTextViewText(android.R.id.text2, entry.username.ifBlank { "AegisVault 凭证" })
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val presentations = Presentations.Builder()
+                    .setMenuPresentation(presentation)
+                    .build()
+                val ds = Dataset.Builder(presentations)
+                var hasField = false
+                if (entry.username.isNotBlank()) {
+                    for (uid in usernameIds) {
+                        ds.setField(uid, Field.Builder().setValue(AutofillValue.forText(entry.username)).build())
+                        hasField = true
+                    }
+                }
+                if (entry.password.isNotBlank()) {
+                    for (pid in passwordIds) {
+                        ds.setField(pid, Field.Builder().setValue(AutofillValue.forText(entry.password)).build())
+                        hasField = true
+                    }
+                }
+                return if (hasField) ds.build() else null
             }
             val ds = Dataset.Builder()
             var hasField = false

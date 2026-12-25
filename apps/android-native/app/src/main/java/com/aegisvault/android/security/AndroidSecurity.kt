@@ -22,6 +22,8 @@ import com.aegisvault.android.crypto.DerivedKeyRing
 import com.aegisvault.android.crypto.EncryptedEnvelope
 import com.aegisvault.android.crypto.WrappedVaultKey
 import com.aegisvault.android.net.CloudVaultRecord
+import com.aegisvault.android.sync.OutboxEntry
+import com.aegisvault.android.sync.OutboxFileData
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -49,6 +51,7 @@ object AndroidSecurity {
     private const val RING_BLOB = "ring_hw_blob_v2"
     private const val RING_AUTH_BLOB = "ring_hw_auth_blob_v2"
     private const val OFFLINE_CACHE_FILE = "vault_cache_v2.json"
+    private const val WRITE_OUTBOX_FILE = "vault_outbox_v2.json"
 
     private const val UI_PREF_NAME = "aegis_ui_prefs_v2"
     val DEFAULT_SERVER_URL: String = com.aegisvault.android.BuildConfig.DEFAULT_SERVER_URL
@@ -426,16 +429,91 @@ object AndroidSecurity {
         return null
     }
 
+    fun saveWriteOutbox(context: Context, email: String, entries: List<OutboxEntry>) {
+        saveWriteOutboxToFile(File(context.filesDir, WRITE_OUTBOX_FILE), email, entries)
+    }
+
+    internal fun saveWriteOutboxToFile(file: File, email: String, entries: List<OutboxEntry>) {
+        try {
+            val arr = JSONArray()
+            for (e in entries) {
+                arr.put(
+                    JSONObject()
+                        .put("itemId", e.itemId)
+                        .put("envelope", e.envelope.toJson())
+                        .put("baseRevision", e.baseRevision)
+                        .put("deleted", e.deleted)
+                        .put("updatedAt", e.updatedAt)
+                )
+            }
+            val root = JSONObject()
+                .put("email", email.trim().lowercase())
+                .put("updatedAt", System.currentTimeMillis())
+                .put("entries", arr)
+            atomicWriteFile(file, root.toString())
+        } catch (_: Exception) {}
+    }
+
+    fun loadWriteOutbox(context: Context): OutboxFileData? =
+        loadWriteOutboxFromFile(File(context.filesDir, WRITE_OUTBOX_FILE))
+
+    internal fun loadWriteOutboxFromFile(file: File): OutboxFileData? {
+        val candidates = listOf(file, File(file.parentFile, "${file.name}.bak"))
+        for (cand in candidates) {
+            if (!cand.exists()) continue
+            try {
+                val root = JSONObject(cand.readText(Charsets.UTF_8))
+                val email = root.optString("email", "")
+                val arr = root.optJSONArray("entries") ?: JSONArray()
+                val out = ArrayList<OutboxEntry>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val itemId = o.getString("itemId")
+                    val env = EncryptedEnvelope.fromJson(o.getJSONObject("envelope"))
+                    if (itemId != env.itemId) continue
+                    out.add(
+                        OutboxEntry(
+                            itemId = itemId,
+                            envelope = env,
+                            baseRevision = o.optLong("baseRevision", 0L),
+                            deleted = o.optBoolean("deleted", false),
+                            updatedAt = o.optLong("updatedAt", 0L),
+                        )
+                    )
+                }
+                return OutboxFileData(email = email, entries = out)
+            } catch (_: Exception) {
+                continue
+            }
+        }
+        return null
+    }
+
+    fun clearWriteOutbox(context: Context) {
+        clearWriteOutboxFiles(File(context.filesDir, WRITE_OUTBOX_FILE))
+    }
+
+    internal fun clearWriteOutboxFiles(file: File) {
+        try {
+            file.delete()
+            File(file.parentFile, "${file.name}.bak").delete()
+            File(file.parentFile, "${file.name}.tmp").delete()
+        } catch (_: Exception) {}
+    }
+
     fun clearOfflineCache(context: Context) {
         try {
             File(context.filesDir, OFFLINE_CACHE_FILE).delete()
             File(context.filesDir, "$OFFLINE_CACHE_FILE.bak").delete()
+            File(context.filesDir, "$OFFLINE_CACHE_FILE.tmp").delete()
         } catch (_: Exception) {}
+        clearWriteOutbox(context)
     }
 
     fun clearAccountData(context: Context) {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().clear().commit()
         clearOfflineCache(context)
+        clearWriteOutbox(context)
         try {
             val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
             if (ks.containsAlias(KEYSTORE_ALIAS)) ks.deleteEntry(KEYSTORE_ALIAS)
