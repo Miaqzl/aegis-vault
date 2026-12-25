@@ -124,8 +124,16 @@
   "vault.strength_very_strong": "极强",
   "vault.sync_ready": "就绪 (v2)",
   "vault.sync_local_only": "纯本地模式",
+  "vault.sync_running": "正在同步...",
+  "vault.sync_canceled": "已取消同步",
   "vault.sync_done": "刚刚已同步",
   "vault.sync_offline": "离线/待重试",
+  "vault.cancel": "取消",
+
+  "storage.err_title": "本地写入失败",
+  "storage.err_banner": "保存保险库数据到磁盘失败：{0}",
+  "storage.retry": "重试",
+  "storage.dismiss": "关闭",
 
   "editor.title_new": "新建加密条目",
   "editor.title_edit": "编辑加密条目",
@@ -148,6 +156,7 @@
   "audit.subtitle": "zxcvbn 真实熵分析 + HIBP k-Anonymity 匿名泄露核查（明文永不出本机）",
   "audit.run_btn": "启动 HIBP 泄露核查",
   "audit.running": "匿名核查中...",
+  "audit.cancel_btn": "取消核查",
   "audit.stat_total": "已保护账号总数",
   "audit.stat_weak": "zxcvbn 弱密码条目",
   "audit.stat_no2fa": "未开启 2FA 登录项",
@@ -225,6 +234,7 @@
   "settings.backup_title": "紧急恢复与加密冷备份",
   "settings.shamir_btn": "生成 2-of-3 Shamir 碎片",
   "settings.export_btn": "导出全密文冷备份 (.json)",
+  "settings.export_busy": "正在导出备份...",
   "settings.purge_btn": "清理云端粉碎墓碑",
   "settings.shard_label": "碎片 {0}: {1}",
 

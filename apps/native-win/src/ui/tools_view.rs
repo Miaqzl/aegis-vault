@@ -35,40 +35,48 @@ pub fn view_audit<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
         .count();
 
     let mut col = Column::new().spacing(14).padding(22);
-    col = col.push(
-        row![
-            column![
-                text(t(lang, "audit.title")).size(22).color(p.text),
-                text(t(lang, "audit.subtitle")).size(12).color(p.text_muted),
-            ]
-            .spacing(4)
-            .width(Length::Fill),
-            button(
-                row![
-                    icon_svg(Icon::Shield, 15.0, p.on_primary),
-                    text(t(
-                        lang,
-                        if app.breach_scanning {
-                            "audit.running"
-                        } else {
-                            "audit.run_btn"
-                        }
-                    ))
-                    .size(13),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .padding([9, 16])
-            .style(pill_primary_btn(p))
-            .on_press_maybe(if app.breach_scanning {
-                None
-            } else {
-                Some(Message::RunBreachAudit)
-            }),
+    let mut header_row = row![
+        column![
+            text(t(lang, "audit.title")).size(22).color(p.text),
+            text(t(lang, "audit.subtitle")).size(12).color(p.text_muted),
         ]
-        .align_y(Alignment::Center),
-    );
+        .spacing(4)
+        .width(Length::Fill),
+        button(
+            row![
+                icon_svg(Icon::Shield, 15.0, p.on_primary),
+                text(t(
+                    lang,
+                    if app.breach_scanning {
+                        "audit.running"
+                    } else {
+                        "audit.run_btn"
+                    }
+                ))
+                .size(13),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([9, 16])
+        .style(pill_primary_btn(p))
+        .on_press_maybe(if app.breach_scanning {
+            None
+        } else {
+            Some(Message::RunBreachAudit)
+        }),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    if app.breach_scanning {
+        header_row = header_row.push(
+            button(text(t(lang, "audit.cancel_btn")).size(13))
+                .padding([9, 14])
+                .style(pill_danger_btn(p))
+                .on_press(Message::CancelBreachAudit),
+        );
+    }
+    col = col.push(header_row);
 
     let stat_card = |label_key: &'static str, val: String, accent: Color| {
         container(
@@ -651,14 +659,32 @@ pub fn view_settings<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> 
                 .padding([8, 14])
                 .style(pill_tonal_btn(p))
                 .on_press(Message::GenerateShamir),
-            button(text(t(lang, "settings.export_btn")).size(12))
-                .padding([8, 14])
-                .style(pill_ghost_btn(p, false))
-                .on_press(Message::ExportColdBackup),
+            button(
+                text(t(
+                    lang,
+                    if app.backup_inflight {
+                        "settings.export_busy"
+                    } else {
+                        "settings.export_btn"
+                    }
+                ))
+                .size(12)
+            )
+            .padding([8, 14])
+            .style(pill_ghost_btn(p, false))
+            .on_press_maybe(if app.backup_inflight {
+                None
+            } else {
+                Some(Message::ExportColdBackup)
+            }),
             button(text(t(lang, "settings.purge_btn")).size(12))
                 .padding([8, 14])
                 .style(pill_ghost_btn(p, false))
-                .on_press(Message::PurgeCloudTombstones),
+                .on_press_maybe(if app.busy {
+                    None
+                } else {
+                    Some(Message::PurgeCloudTombstones)
+                }),
         ]
         .spacing(8),
     );
