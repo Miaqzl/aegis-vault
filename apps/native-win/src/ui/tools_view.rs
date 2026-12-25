@@ -35,40 +35,48 @@ pub fn view_audit<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
         .count();
 
     let mut col = Column::new().spacing(14).padding(22);
-    col = col.push(
-        row![
-            column![
-                text(t(lang, "audit.title")).size(22).color(p.text),
-                text(t(lang, "audit.subtitle")).size(12).color(p.text_muted),
-            ]
-            .spacing(4)
-            .width(Length::Fill),
-            button(
-                row![
-                    icon_svg(Icon::Shield, 15.0, p.on_primary),
-                    text(t(
-                        lang,
-                        if app.breach_scanning {
-                            "audit.running"
-                        } else {
-                            "audit.run_btn"
-                        }
-                    ))
-                    .size(13),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .padding([9, 16])
-            .style(pill_primary_btn(p))
-            .on_press_maybe(if app.breach_scanning {
-                None
-            } else {
-                Some(Message::RunBreachAudit)
-            }),
+    let mut header_row = row![
+        column![
+            text(t(lang, "audit.title")).size(22).color(p.text),
+            text(t(lang, "audit.subtitle")).size(12).color(p.text_muted),
         ]
-        .align_y(Alignment::Center),
-    );
+        .spacing(4)
+        .width(Length::Fill),
+        button(
+            row![
+                icon_svg(Icon::Shield, 15.0, p.on_primary),
+                text(t(
+                    lang,
+                    if app.breach_scanning {
+                        "audit.running"
+                    } else {
+                        "audit.run_btn"
+                    }
+                ))
+                .size(13),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([9, 16])
+        .style(pill_primary_btn(p))
+        .on_press_maybe(if app.breach_scanning {
+            None
+        } else {
+            Some(Message::RunBreachAudit)
+        }),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    if app.breach_scanning {
+        header_row = header_row.push(
+            button(text(t(lang, "audit.cancel_btn")).size(13))
+                .padding([9, 14])
+                .style(pill_danger_btn(p))
+                .on_press(Message::CancelBreachAudit),
+        );
+    }
+    col = col.push(header_row);
 
     let stat_card = |label_key: &'static str, val: String, accent: Color| {
         container(
@@ -435,6 +443,75 @@ pub fn view_settings<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> 
     .padding(18)
     .style(card_style(p, 14.0));
 
+    let self_destruct_on = app.lockout.self_destruct_enabled;
+    let self_destruct_card = container(
+        column![
+            row![
+                icon_svg(
+                    Icon::AlertTriangle,
+                    17.0,
+                    if self_destruct_on {
+                        p.danger
+                    } else {
+                        p.text_muted
+                    }
+                ),
+                text(t(lang, "settings.self_destruct_title"))
+                    .size(15)
+                    .color(p.text),
+                Space::with_width(Length::Fill),
+                status_pill(
+                    t(
+                        lang,
+                        if self_destruct_on {
+                            "settings.self_destruct_status_on"
+                        } else {
+                            "settings.self_destruct_status_off"
+                        }
+                    ),
+                    if self_destruct_on {
+                        p.danger
+                    } else {
+                        p.text_muted
+                    },
+                    if self_destruct_on {
+                        p.danger_bg
+                    } else {
+                        p.surface_rail
+                    },
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(t(lang, "settings.self_destruct_desc"))
+                .size(12)
+                .color(p.text_muted),
+            row![if self_destruct_on {
+                button(text(t(lang, "settings.self_destruct_disable_btn")).size(12))
+                    .padding([9, 16])
+                    .style(pill_tonal_btn(p))
+                    .on_press_maybe(if app.decoy_mode {
+                        None
+                    } else {
+                        Some(Message::ToggleSelfDestruct(false))
+                    })
+            } else {
+                button(text(t(lang, "settings.self_destruct_enable_btn")).size(12))
+                    .padding([9, 16])
+                    .style(pill_danger_btn(p))
+                    .on_press_maybe(if app.decoy_mode {
+                        None
+                    } else {
+                        Some(Message::ToggleSelfDestruct(true))
+                    })
+            }],
+        ]
+        .spacing(10),
+    )
+    .width(Length::Fill)
+    .padding(18)
+    .style(card_style(p, 14.0));
+
     let sync_card = container(
         column![
             text(t(lang, "settings.sync_title")).size(15).color(p.text),
@@ -586,10 +663,24 @@ pub fn view_settings<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> 
                 .padding([8, 14])
                 .style(pill_ghost_btn(p, app.show_shamir_recovery))
                 .on_press(Message::ToggleShamirRecovery),
-            button(text(t(lang, "settings.export_btn")).size(12))
-                .padding([8, 14])
-                .style(pill_ghost_btn(p, false))
-                .on_press(Message::ExportColdBackup),
+            button(
+                text(t(
+                    lang,
+                    if app.backup_inflight {
+                        "settings.export_busy"
+                    } else {
+                        "settings.export_btn"
+                    }
+                ))
+                .size(12)
+            )
+            .padding([8, 14])
+            .style(pill_ghost_btn(p, false))
+            .on_press_maybe(if app.backup_inflight {
+                None
+            } else {
+                Some(Message::ExportColdBackup)
+            }),
             button(text(t(lang, "settings.import_btn")).size(12))
                 .padding([8, 14])
                 .style(pill_ghost_btn(p, app.pending_backup_import.is_some()))
@@ -597,7 +688,11 @@ pub fn view_settings<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> 
             button(text(t(lang, "settings.purge_btn")).size(12))
                 .padding([8, 14])
                 .style(pill_ghost_btn(p, false))
-                .on_press(Message::PurgeCloudTombstones),
+                .on_press_maybe(if app.busy {
+                    None
+                } else {
+                    Some(Message::PurgeCloudTombstones)
+                }),
         ]
         .spacing(8),
     );
@@ -779,6 +874,7 @@ pub fn view_settings<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> 
         text(t(lang, "settings.title")).size(22).color(p.text),
         appearance_card,
         pin_card,
+        self_destruct_card,
         sync_card,
         shield_card,
         rekey_card,
