@@ -797,8 +797,17 @@ impl AegisNativeApp {
                         }
                     }
 
-                    let remote_changed = if let Some(sess) = self.session.as_mut() {
-                        sess.merge_cloud_records(&mut self.records, res.remote)
+                    let remote_changed = if res.remote.is_empty() {
+                        false
+                    } else if let Some(sess) = self.session.as_mut() {
+                        let merge_res = sess.merge_cloud_records_with_cursor(&mut self.records, res.remote);
+                        if let Some(m) = self.meta.as_mut() {
+                            if merge_res.max_accepted_updated_at > m.last_pull_since {
+                                m.last_pull_since = merge_res.max_accepted_updated_at;
+                                let _ = vault::save_meta(m);
+                            }
+                        }
+                        merge_res.changed
                     } else {
                         false
                     };
@@ -1005,6 +1014,7 @@ impl AegisNativeApp {
                                 require_phone_approval: false,
                                 meta_policy_mac: String::new(),
                                 duress_hash: String::new(),
+                                last_pull_since: 0,
                                 canary_envelope: canary,
                             };
                             meta.meta_policy_mac = sess.sign_meta_policy(&meta);
@@ -3136,6 +3146,7 @@ impl AegisNativeApp {
                 if m3::filled_btn(ui, p, "立即同步", false).clicked() {
                     if let (Some(m), Some(sess)) = (self.meta.as_mut(), self.session.as_mut()) {
                         m.server_url = self.server_url.trim().to_string();
+                        m.last_pull_since = 0;
                         m.meta_policy_mac = sess.sign_meta_policy(m);
                         let _ = vault::save_meta(m);
                     }

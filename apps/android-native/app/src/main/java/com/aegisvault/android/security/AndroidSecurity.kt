@@ -34,6 +34,7 @@ data class OfflineVaultCache(
     val saltB64: String,
     val canaryEnvelope: EncryptedEnvelope?,
     val records: List<CloudVaultRecord>,
+    val lastPullSince: Long = 0L,
 )
 
 object AndroidSecurity {
@@ -282,10 +283,14 @@ object AndroidSecurity {
 
     fun saveServerUrl(context: Context, url: String) {
         val clean = url.trim().ifBlank { DEFAULT_SERVER_URL }
+        val prev = loadServerUrl(context)
         context.getSharedPreferences(UI_PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString("server_url", clean)
             .commit()
+        if (prev.trimEnd('/') != clean.trimEnd('/')) {
+            resetOfflineCacheCursor(context)
+        }
     }
 
     fun loadServerUrl(context: Context): String {
@@ -327,6 +332,25 @@ object AndroidSecurity {
         saltB64: String,
         canaryEnvelope: EncryptedEnvelope?,
         records: List<CloudVaultRecord>,
+        lastPullSince: Long = 0L,
+    ) {
+        saveOfflineCacheToFile(
+            File(context.filesDir, OFFLINE_CACHE_FILE),
+            email,
+            saltB64,
+            canaryEnvelope,
+            records,
+            lastPullSince,
+        )
+    }
+
+    internal fun saveOfflineCacheToFile(
+        file: File,
+        email: String,
+        saltB64: String,
+        canaryEnvelope: EncryptedEnvelope?,
+        records: List<CloudVaultRecord>,
+        lastPullSince: Long = 0L,
     ) {
         try {
             val arr = JSONArray()
@@ -344,21 +368,38 @@ object AndroidSecurity {
                 .put("email", email.trim().lowercase())
                 .put("saltB64", saltB64)
                 .put("updatedAt", System.currentTimeMillis())
+                .put("lastPullSince", lastPullSince.coerceAtLeast(0L))
                 .put("records", arr)
             if (canaryEnvelope != null) {
                 root.put("canaryEnvelope", canaryEnvelope.toJson())
             }
-            File(context.filesDir, OFFLINE_CACHE_FILE).writeText(root.toString(), Charsets.UTF_8)
+            file.writeText(root.toString(), Charsets.UTF_8)
         } catch (_: Exception) {}
     }
 
-    fun loadOfflineCache(context: Context): OfflineVaultCache? {
+    fun resetOfflineCacheCursor(context: Context) {
+        resetOfflineCacheCursorInFile(File(context.filesDir, OFFLINE_CACHE_FILE))
+    }
+
+    internal fun resetOfflineCacheCursorInFile(file: File) {
+        try {
+            if (!file.exists()) return
+            val root = JSONObject(file.readText(Charsets.UTF_8))
+            root.put("lastPullSince", 0L)
+            file.writeText(root.toString(), Charsets.UTF_8)
+        } catch (_: Exception) {}
+    }
+
+    fun loadOfflineCache(context: Context): OfflineVaultCache? =
+        loadOfflineCacheFromFile(File(context.filesDir, OFFLINE_CACHE_FILE))
+
+    internal fun loadOfflineCacheFromFile(file: File): OfflineVaultCache? {
         return try {
-            val f = File(context.filesDir, OFFLINE_CACHE_FILE)
-            if (!f.exists()) return null
-            val root = JSONObject(f.readText(Charsets.UTF_8))
+            if (!file.exists()) return null
+            val root = JSONObject(file.readText(Charsets.UTF_8))
             val email = root.optString("email", "")
             val saltB64 = root.optString("saltB64", "")
+            val lastPullSince = root.optLong("lastPullSince", 0L).coerceAtLeast(0L)
             val canaryObj = root.optJSONObject("canaryEnvelope")
             val canary = canaryObj?.let { EncryptedEnvelope.fromJson(it) }
             val arr = root.optJSONArray("records") ?: JSONArray()
@@ -375,7 +416,7 @@ object AndroidSecurity {
                     )
                 )
             }
-            OfflineVaultCache(email, saltB64, canary, recs)
+            OfflineVaultCache(email, saltB64, canary, recs, lastPullSince)
         } catch (_: Exception) {
             null
         }

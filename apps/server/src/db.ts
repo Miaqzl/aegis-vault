@@ -50,6 +50,9 @@ export function createDatabase(dbPath: string): DatabaseSync {
       PRIMARY KEY (user_id, item_id),
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
+
+    CREATE INDEX IF NOT EXISTS idx_vault_items_user_updated
+      ON vault_items (user_id, updated_at);
   `);
 
   return db;

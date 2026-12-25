@@ -1,6 +1,5 @@
 package com.aegisvault.android.crypto
 
-import android.util.Base64
 import org.bouncycastle.crypto.digests.Blake3Digest
 import org.bouncycastle.crypto.digests.SHA512Digest
 import org.bouncycastle.crypto.engines.AESEngine
@@ -77,8 +76,8 @@ object AegisCrypto {
     private val rng = SecureRandom()
 
     fun randomBytes(len: Int): ByteArray = ByteArray(len).also { rng.nextBytes(it) }
-    fun b64Encode(b: ByteArray): String = Base64.encodeToString(b, Base64.NO_WRAP)
-    fun b64Decode(s: String): ByteArray = Base64.decode(s, Base64.DEFAULT)
+    fun b64Encode(b: ByteArray): String = java.util.Base64.getEncoder().encodeToString(b)
+    fun b64Decode(s: String): ByteArray = java.util.Base64.getMimeDecoder().decode(s)
 
     private fun blake3Xof(key: ByteArray?, outLen: Int, vararg inputs: ByteArray): ByteArray {
         val digest = Blake3Digest(256)

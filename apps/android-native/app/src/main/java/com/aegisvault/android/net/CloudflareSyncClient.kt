@@ -164,7 +164,7 @@ class CloudflareSyncClient(private val baseUrl: String) {
             val sig = AegisCrypto.signAuthChallenge(ring.authKey, cleanEmail, ch.getString("challenge"))
             val ver = postJson("/api/auth/verify", JSONObject().put("email", cleanEmail).put("signature", sig))
             val token = ver.getString("token")
-            val records = pullAllRecords(token)
+            val records = pullAllRecords(token, 0L)
             return AuthLoginResult(ring, token, saltB64, records)
         } catch (e: Exception) {
             ring.wipe()
@@ -172,8 +172,8 @@ class CloudflareSyncClient(private val baseUrl: String) {
         }
     }
 
-    fun pullAllRecords(token: String): List<CloudVaultRecord> {
-        val pull = postJson("/api/sync/pull", JSONObject().put("since", 0), token)
+    fun pullAllRecords(token: String, since: Long = 0L): List<CloudVaultRecord> {
+        val pull = postJson("/api/sync/pull", JSONObject().put("since", since.coerceAtLeast(0L)), token)
         val arr = pull.getJSONArray("items")
         val records = mutableListOf<CloudVaultRecord>()
         for (i in 0 until arr.length()) {
