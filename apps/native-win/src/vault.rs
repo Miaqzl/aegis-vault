@@ -23,10 +23,22 @@ pub enum RemoteLoginPollResult {
     Expired,
 }
 
+#[derive(Debug, Clone)]
 pub struct BgSyncResult {
     pub token: String,
     pub accepted: Vec<(String, i64, i64)>,
     pub remote: Vec<StoredEncryptedRecord>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BreachCandidate {
+    pub service_id: String,
+    pub service_title: String,
+    pub account_id: String,
+    pub account_label: String,
+    pub username: String,
+    pub sha1_prefix: String,
+    pub sha1_suffix: String,
 }
 
 // ===== Persistence Helpers (Atomic + Backup + Registry Guard) =====
@@ -424,96 +436,15 @@ impl VaultSession {
         .unwrap_or_default()
     }
 
-    pub fn register_on_server(&mut self, meta: &VaultMeta) -> Result<(), String> {
-        if meta.local_only || meta.server_url.trim().is_empty() {
-            return Ok(());
-        }
-        let base = meta.server_url.trim_end_matches('/');
-        let pubkey = self.with_ring(|r| Ok(crypto::auth_pubkey_b64(&r.auth_ed25519_seed)))?;
-        let res = net_sync::post_json_sync(
-            &format!("{}/api/auth/register", base),
-            None,
-            &json!({
-                "email": meta.email,
-                "saltB64": meta.salt_b64,
-                "kdfParams": { "m": 65536, "t": 3, "p": 4 },
-                "authPubKey": pubkey,
-                "wrappedVaultKey": meta.wrapped_vault_key
-            }),
-            meta.allow_insecure_local,
-        );
-        match res {
-            Ok(_) => Ok(()),
-            Err(e) if e.contains("409") || e.contains("already") => {
-                Err("Account already exists on sync server".into())
-            }
-            Err(e) => Err(e),
-        }
+    pub fn auth_pubkey_b64(&mut self) -> Result<String, String> {
+        self.with_ring(|r| Ok(crypto::auth_pubkey_b64(&r.auth_ed25519_seed)))
     }
 
-    pub fn authenticate_server(&mut self, meta: &VaultMeta) -> Result<String, String> {
-        let bundle = self.auth_bundle()?;
-        authenticate_with_bundle(meta, &bundle)
+    pub fn vault_key_copy(&mut self) -> Result<[u8; 32], String> {
+        self.with_ring(|r| Ok(r.vault_key))
     }
 
-    pub fn pull_with_token(
-        server_url: &str,
-        token: &str,
-        since: i64,
-        allow_insecure_local: bool,
-    ) -> Result<Vec<StoredEncryptedRecord>, String> {
-        let base = server_url.trim_end_matches('/');
-        let pull_res = net_sync::post_json_sync(
-            &format!("{}/api/sync/pull", base),
-            Some(token),
-            &json!({ "since": since.max(0) }),
-            allow_insecure_local,
-        )?;
-        let mut out = Vec::new();
-        if let Some(items) = pull_res.get("items").and_then(|v| v.as_array()) {
-            for v in items {
-                if let Ok(mut sr) = serde_json::from_value::<StoredEncryptedRecord>(v.clone()) {
-                    if sr.item_id != sr.envelope.item_id {
-                        continue;
-                    }
-                    sr.dirty = false;
-                    out.push(sr);
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn inspect_record(rec: &StoredEncryptedRecord, ring: &VaultKeyRing) -> Option<(bool, i64)> {
-        if rec.item_id != rec.envelope.item_id {
-            return None;
-        }
-        let mut plain =
-            crypto::decrypt_envelope_for_item(&rec.envelope, &rec.item_id, ring).ok()?;
-        let parsed = serde_json::from_str::<serde_json::Value>(&plain).ok();
-        plain.zeroize();
-        let val = parsed?;
-
-        if val
-            .get("deleted")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            return Some((
-                true,
-                val.get("shreddedAt").and_then(|v| v.as_i64()).unwrap_or(0),
-            ));
-        }
-        if rec.deleted {
-            return None; // Anti-fake-delete
-        }
-        Some((
-            false,
-            val.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0),
-        ))
-    }
-
-    pub fn merge_cloud_records_with_cursor(
+    pub fn merge_cloud_records_in_memory(
         &mut self,
         local_records: &mut Vec<StoredEncryptedRecord>,
         remote_records: Vec<StoredEncryptedRecord>,
@@ -591,116 +522,30 @@ impl VaultSession {
         });
 
         *local_records = merged.into_values().collect();
-        let changed = !changed_seen.is_empty();
-        if changed {
-            let _ = save_records(local_records);
-        }
         MergeCloudResult {
-            changed,
+            changed: !changed_seen.is_empty(),
             max_accepted_updated_at,
         }
     }
 
-    pub fn rekey_and_sync(
+    #[allow(dead_code)]
+    pub fn merge_cloud_records_with_cursor(
         &mut self,
-        meta: &mut VaultMeta,
-        new_master_pw: &str,
-        secret_key: &str,
-    ) -> Result<bool, String> {
-        let old_token = if meta.local_only || meta.server_url.trim().is_empty() {
-            None
-        } else {
-            self.authenticate_server(meta).ok()
-        };
-
-        let new_salt_b64 = password_tools::generate_salt_b64();
-        let new_salt = B64.decode(&new_salt_b64).map_err(|e| e.to_string())?;
-        let new_mk = crypto::derive_master_keys(new_master_pw, secret_key, &new_salt)?;
-        let mut existing_vk = self.with_ring(|r| Ok(r.vault_key))?;
-        let new_wrapped_vk = crypto::wrap_vault_key(&existing_vk, &new_mk.kek, &meta.email)?;
-        let new_ring = VaultKeyRing {
-            auth_ed25519_seed: new_mk.auth_ed25519_seed,
-            approval_mac_key: new_mk.approval_mac_key,
-            vault_key: existing_vk,
-        };
-        existing_vk.zeroize();
-        let mut new_session = Self::from_ring(&new_ring)?;
-        let new_auth_pubkey = B64.encode(new_mk.auth_pubkey);
-
-        let mut synced = false;
-        if let Some(tok) = old_token {
-            let base = meta.server_url.trim_end_matches('/');
-            let email = meta.email.trim().to_lowercase();
-            let ch = net_sync::post_json_sync(
-                &format!("{}/api/auth/challenge", base),
-                Some(&tok),
-                &json!({ "email": email }),
-                meta.allow_insecure_local,
-            )?;
-            let challenge = ch
-                .get("challenge")
-                .and_then(|v| v.as_str())
-                .ok_or("Missing challenge")?;
-            let current_signature = self.with_ring(|r| {
-                crypto::sign_auth_challenge(&r.auth_ed25519_seed, &email, challenge)
-            })?;
-            net_sync::post_json_sync(
-                &format!("{}/api/auth/rekey", base),
-                Some(&tok),
-                &json!({
-                    "currentSignature": current_signature,
-                    "newSaltB64": new_salt_b64,
-                    "newAuthPubKey": new_auth_pubkey,
-                    "newWrappedVaultKey": new_wrapped_vk
-                }),
-                meta.allow_insecure_local,
-            )?;
-            synced = true;
-        }
-
-        meta.salt_b64 = new_salt_b64;
-        meta.wrapped_vault_key = new_wrapped_vk;
-        meta.meta_policy_mac = new_session.sign_meta_policy(meta);
-        save_meta(meta)?;
-        self.sealed_keys = new_session.sealed_keys;
-        self.save_dpapi_auth_bundle();
-        if platform::dpapi_has_pin_ring() {
-            let _ = self.save_dpapi_pin_ring();
-        }
-        Ok(synced)
-    }
-
-    pub fn purge_server_tombstones(
-        &mut self,
-        meta: &VaultMeta,
         local_records: &mut Vec<StoredEncryptedRecord>,
-    ) -> Result<u64, String> {
-        if meta.local_only || meta.server_url.trim().is_empty() {
-            let before = local_records.len();
-            local_records.retain(|r| !r.deleted);
-            save_records(local_records)?;
-            return Ok((before - local_records.len()) as u64);
+        remote_records: Vec<StoredEncryptedRecord>,
+    ) -> MergeCloudResult {
+        let res = self.merge_cloud_records_in_memory(local_records, remote_records);
+        if res.changed {
+            let _ = save_records(local_records);
         }
-        let base = meta.server_url.trim_end_matches('/');
-        let token = self.authenticate_server(meta)?;
-        let res = net_sync::post_json_sync(
-            &format!("{}/api/sync/purge", base),
-            Some(&token),
-            &json!({}),
-            meta.allow_insecure_local,
-        )?;
-        let purged = res.get("purged").and_then(|v| v.as_u64()).unwrap_or(0);
-        local_records.retain(|r| !r.deleted);
-        save_records(local_records)?;
-        Ok(purged)
+        res
     }
 
-    pub fn run_breach_audit(
+    pub fn collect_breach_candidates(
         &mut self,
         records: &[StoredEncryptedRecord],
-    ) -> Result<Vec<BreachHit>, String> {
-        let mut cache: HashMap<String, String> = HashMap::new();
-        let mut hits = Vec::new();
+    ) -> Vec<BreachCandidate> {
+        let mut out = Vec::new();
         for rec in records {
             if rec.deleted || rec.item_id != rec.envelope.item_id {
                 continue;
@@ -717,151 +562,464 @@ impl VaultSession {
                 }
                 let digest = Sha1::digest(acc.password.as_bytes());
                 let hex: String = digest.iter().map(|b| format!("{:02X}", b)).collect();
-                let (prefix, suffix) = (&hex[0..5], &hex[5..]);
-                let range_text = if let Some(c) = cache.get(prefix) {
-                    c.clone()
-                } else {
-                    let fetched = net_sync::fetch_hibp_range_padded(prefix)?;
-                    cache.insert(prefix.to_string(), fetched.clone());
-                    fetched
-                };
-                for line in range_text.lines() {
-                    if let Some((suf, cnt_str)) = line.split_once(':') {
-                        if suf.trim().eq_ignore_ascii_case(suffix) {
-                            let cnt: u64 = cnt_str.trim().parse().unwrap_or(0);
-                            if cnt > 0 {
-                                hits.push(BreachHit {
-                                    service_id: svc.id.clone(),
-                                    service_title: svc.title.clone(),
-                                    account_id: acc.id.clone(),
-                                    account_label: acc.label.clone(),
-                                    username: acc.username.clone(),
-                                    pwn_count: cnt,
-                                });
-                            }
-                            break;
-                        }
-                    }
-                }
+                out.push(BreachCandidate {
+                    service_id: svc.id.clone(),
+                    service_title: svc.title.clone(),
+                    account_id: acc.id.clone(),
+                    account_label: acc.label.clone(),
+                    username: acc.username.clone(),
+                    sha1_prefix: hex[0..5].to_string(),
+                    sha1_suffix: hex[5..].to_string(),
+                });
             }
         }
-        Ok(hits)
+        out
+    }
+
+    fn inspect_record(rec: &StoredEncryptedRecord, ring: &VaultKeyRing) -> Option<(bool, i64)> {
+        if rec.item_id != rec.envelope.item_id {
+            return None;
+        }
+        let mut plain =
+            crypto::decrypt_envelope_for_item(&rec.envelope, &rec.item_id, ring).ok()?;
+        let parsed = serde_json::from_str::<serde_json::Value>(&plain).ok();
+        plain.zeroize();
+        let val = parsed?;
+
+        if val
+            .get("deleted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            return Some((
+                true,
+                val.get("shreddedAt").and_then(|v| v.as_i64()).unwrap_or(0),
+            ));
+        }
+        if rec.deleted {
+            return None; // Anti-fake-delete
+        }
+        Some((
+            false,
+            val.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0),
+        ))
     }
 }
 
-// ===== Remote Sync & X25519 Remote Login Helpers =====
+// ===== Async Remote Sync, Rekey, Breach Audit & X25519 Remote Login Helpers =====
 
-pub fn authenticate_with_bundle(
+pub async fn register_on_server_async(meta: &VaultMeta, pubkey: &str) -> Result<(), String> {
+    if meta.local_only || meta.server_url.trim().is_empty() {
+        return Ok(());
+    }
+    let base = meta.server_url.trim_end_matches('/');
+    let res = net_sync::post_json(
+        &format!("{}/api/auth/register", base),
+        None,
+        &json!({
+            "email": meta.email,
+            "saltB64": meta.salt_b64,
+            "kdfParams": { "m": 65536, "t": 3, "p": 4 },
+            "authPubKey": pubkey,
+            "wrappedVaultKey": meta.wrapped_vault_key
+        }),
+        meta.allow_insecure_local,
+    )
+    .await;
+    match res {
+        Ok(_) => Ok(()),
+        Err(e) if e.contains("409") || e.contains("already") => {
+            Err("Account already exists on sync server".into())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub async fn pull_with_token_async(
+    server_url: &str,
+    token: &str,
+    since: i64,
+    allow_insecure_local: bool,
+) -> Result<Vec<StoredEncryptedRecord>, String> {
+    let base = server_url.trim_end_matches('/');
+    let pull_res = net_sync::post_json(
+        &format!("{}/api/sync/pull", base),
+        Some(token),
+        &json!({ "since": since.max(0) }),
+        allow_insecure_local,
+    )
+    .await?;
+    let mut out = Vec::new();
+    if let Some(items) = pull_res.get("items").and_then(|v| v.as_array()) {
+        for v in items {
+            if let Ok(mut sr) = serde_json::from_value::<StoredEncryptedRecord>(v.clone()) {
+                if sr.item_id != sr.envelope.item_id {
+                    continue;
+                }
+                sr.dirty = false;
+                out.push(sr);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub async fn authenticate_with_bundle_async(
     meta: &VaultMeta,
     bundle: &AuthOnlyBundle,
 ) -> Result<String, String> {
     let base = meta.server_url.trim_end_matches('/');
     let email = meta.email.trim().to_lowercase();
-    let ch = net_sync::post_json_sync(
+    let ch = net_sync::post_json(
         &format!("{}/api/auth/challenge", base),
         None,
         &json!({ "email": email }),
         meta.allow_insecure_local,
-    )?;
+    )
+    .await?;
     let challenge = ch
         .get("challenge")
         .and_then(|v| v.as_str())
         .ok_or("Missing challenge")?;
     let sig = crypto::sign_auth_challenge(&bundle.auth_ed25519_seed, &email, challenge)?;
-    let ver = net_sync::post_json_sync(
+    let ver = net_sync::post_json(
         &format!("{}/api/auth/verify", base),
         None,
         &json!({ "email": email, "signature": sig }),
         meta.allow_insecure_local,
-    )?;
+    )
+    .await?;
     ver.get("token")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .ok_or_else(|| "Ed25519 authentication failed".into())
 }
 
-pub fn restore_from_server(
-    email: &str,
-    server_url: &str,
+pub async fn rekey_and_sync_async(
+    mut meta: VaultMeta,
+    mut existing_vk: [u8; 32],
+    old_bundle: AuthOnlyBundle,
+    mut new_master_pw: String,
+    mut secret_key: String,
+) -> Result<(VaultMeta, VaultSession, bool), String> {
+    let old_token = if meta.local_only || meta.server_url.trim().is_empty() {
+        None
+    } else {
+        authenticate_with_bundle_async(&meta, &old_bundle)
+            .await
+            .ok()
+    };
+
+    let email_for_kdf = meta.email.clone();
+    let (new_salt_b64, new_wrapped_vk, mut new_session, new_auth_pubkey) =
+        tokio::task::spawn_blocking(move || {
+            let new_salt_b64 = password_tools::generate_salt_b64();
+            let new_salt = B64.decode(&new_salt_b64).map_err(|e| e.to_string())?;
+            let derived = crypto::derive_master_keys(&new_master_pw, &secret_key, &new_salt);
+            new_master_pw.zeroize();
+            secret_key.zeroize();
+            let new_mk = match derived {
+                Ok(mk) => mk,
+                Err(e) => {
+                    existing_vk.zeroize();
+                    return Err(e);
+                }
+            };
+            let new_wrapped_vk =
+                match crypto::wrap_vault_key(&existing_vk, &new_mk.kek, &email_for_kdf) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        existing_vk.zeroize();
+                        return Err(e);
+                    }
+                };
+            let new_ring = VaultKeyRing {
+                auth_ed25519_seed: new_mk.auth_ed25519_seed,
+                approval_mac_key: new_mk.approval_mac_key,
+                vault_key: existing_vk,
+            };
+            existing_vk.zeroize();
+            let new_session = VaultSession::from_ring(&new_ring)?;
+            let new_auth_pubkey = B64.encode(new_mk.auth_pubkey);
+            Ok::<_, String>((new_salt_b64, new_wrapped_vk, new_session, new_auth_pubkey))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+    let mut synced = false;
+    if let Some(tok) = old_token {
+        let base = meta.server_url.trim_end_matches('/');
+        let email = meta.email.trim().to_lowercase();
+        let ch = net_sync::post_json(
+            &format!("{}/api/auth/challenge", base),
+            Some(&tok),
+            &json!({ "email": email }),
+            meta.allow_insecure_local,
+        )
+        .await?;
+        let challenge = ch
+            .get("challenge")
+            .and_then(|v| v.as_str())
+            .ok_or("Missing challenge")?;
+        let current_signature =
+            crypto::sign_auth_challenge(&old_bundle.auth_ed25519_seed, &email, challenge)?;
+        net_sync::post_json(
+            &format!("{}/api/auth/rekey", base),
+            Some(&tok),
+            &json!({
+                "currentSignature": current_signature,
+                "newSaltB64": new_salt_b64,
+                "newAuthPubKey": new_auth_pubkey,
+                "newWrappedVaultKey": new_wrapped_vk
+            }),
+            meta.allow_insecure_local,
+        )
+        .await?;
+        synced = true;
+    }
+
+    meta.salt_b64 = new_salt_b64;
+    meta.wrapped_vault_key = new_wrapped_vk;
+    meta.meta_policy_mac = new_session.sign_meta_policy(&meta);
+    let meta_to_save = meta.clone();
+    tokio::task::spawn_blocking(move || save_meta(&meta_to_save))
+        .await
+        .map_err(|e| e.to_string())??;
+
+    new_session.save_dpapi_auth_bundle();
+    if platform::dpapi_has_pin_ring() {
+        let _ = new_session.save_dpapi_pin_ring();
+    }
+    Ok((meta, new_session, synced))
+}
+
+pub async fn purge_server_tombstones_async(
+    meta: VaultMeta,
+    bundle: AuthOnlyBundle,
+) -> Result<u64, String> {
+    let base = meta.server_url.trim_end_matches('/');
+    let token = authenticate_with_bundle_async(&meta, &bundle).await?;
+    let res = net_sync::post_json(
+        &format!("{}/api/sync/purge", base),
+        Some(&token),
+        &json!({}),
+        meta.allow_insecure_local,
+    )
+    .await?;
+    Ok(res.get("purged").and_then(|v| v.as_u64()).unwrap_or(0))
+}
+
+pub async fn run_breach_audit_async(
+    candidates: Vec<BreachCandidate>,
+) -> Result<Vec<BreachHit>, String> {
+    let mut cache: HashMap<String, String> = HashMap::new();
+    let mut hits = Vec::new();
+    for item in candidates {
+        let range_text = if let Some(c) = cache.get(&item.sha1_prefix) {
+            c.clone()
+        } else {
+            let fetched = net_sync::fetch_hibp_range_padded(&item.sha1_prefix).await?;
+            cache.insert(item.sha1_prefix.clone(), fetched.clone());
+            fetched
+        };
+        for line in range_text.lines() {
+            if let Some((suf, cnt_str)) = line.split_once(':') {
+                if suf.trim().eq_ignore_ascii_case(&item.sha1_suffix) {
+                    let cnt: u64 = cnt_str.trim().parse().unwrap_or(0);
+                    if cnt > 0 {
+                        hits.push(BreachHit {
+                            service_id: item.service_id.clone(),
+                            service_title: item.service_title.clone(),
+                            account_id: item.account_id.clone(),
+                            account_label: item.account_label.clone(),
+                            username: item.username.clone(),
+                            pwn_count: cnt,
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    Ok(hits)
+}
+
+pub async fn restore_from_server_async(
+    email: String,
+    server_url: String,
     allow_insecure_local: bool,
-    master_pw: &str,
-    secret_key: &str,
+    mut master_pw: String,
+    mut secret_key: String,
     save_dpapi: bool,
-) -> Result<(VaultMeta, VaultSession, Vec<StoredEncryptedRecord>), String> {
-    let base = server_url.trim_end_matches('/');
+) -> Result<
+    (
+        VaultMeta,
+        VaultSession,
+        Vec<StoredEncryptedRecord>,
+        Vec<VaultServiceSummary>,
+    ),
+    String,
+> {
+    let base = server_url.trim_end_matches('/').to_string();
     let email_clean = email.trim().to_lowercase();
-    let ch = net_sync::post_json_sync(
+    let ch = net_sync::post_json(
         &format!("{}/api/auth/challenge", base),
         None,
         &json!({ "email": email_clean }),
         allow_insecure_local,
-    )?;
+    )
+    .await;
+    let ch = match ch {
+        Ok(v) => v,
+        Err(e) => {
+            master_pw.zeroize();
+            secret_key.zeroize();
+            return Err(e);
+        }
+    };
     let challenge = ch
         .get("challenge")
         .and_then(|v| v.as_str())
-        .ok_or("Missing challenge")?;
+        .ok_or_else(|| {
+            master_pw.zeroize();
+            secret_key.zeroize();
+            "Missing challenge".to_string()
+        })?
+        .to_string();
     let salt_b64 = ch
         .get("saltB64")
         .and_then(|v| v.as_str())
-        .ok_or("Missing salt")?;
-    let wrapped_vk: WrappedVaultKey = serde_json::from_value(
-        ch.get("wrappedVaultKey")
-            .cloned()
-            .ok_or("Missing v2 wrappedVaultKey")?,
-    )
-    .map_err(|_| "Invalid wrappedVaultKey".to_string())?;
+        .ok_or_else(|| {
+            master_pw.zeroize();
+            secret_key.zeroize();
+            "Missing salt".to_string()
+        })?
+        .to_string();
+    let wrapped_vk: WrappedVaultKey = match ch
+        .get("wrappedVaultKey")
+        .cloned()
+        .ok_or_else(|| "Missing v2 wrappedVaultKey".to_string())
+        .and_then(|v| serde_json::from_value(v).map_err(|_| "Invalid wrappedVaultKey".to_string()))
+    {
+        Ok(w) => w,
+        Err(e) => {
+            master_pw.zeroize();
+            secret_key.zeroize();
+            return Err(e);
+        }
+    };
 
-    let mut session = VaultSession::unlock_from_wrapped(
-        &email_clean,
-        master_pw,
-        secret_key,
-        salt_b64,
-        &wrapped_vk,
-    )?;
-    let sig = session.with_ring(|r| {
-        crypto::sign_auth_challenge(&r.auth_ed25519_seed, &email_clean, challenge)
-    })?;
-    let ver = net_sync::post_json_sync(
+    let email_kdf = email_clean.clone();
+    let salt_kdf = salt_b64.clone();
+    let wrapped_kdf = wrapped_vk.clone();
+    let challenge_kdf = challenge.clone();
+    let (mut session, sig) = tokio::task::spawn_blocking(move || {
+        let unlocked = VaultSession::unlock_from_wrapped(
+            &email_kdf,
+            &master_pw,
+            &secret_key,
+            &salt_kdf,
+            &wrapped_kdf,
+        );
+        master_pw.zeroize();
+        let mut session = match unlocked {
+            Ok(s) => s,
+            Err(e) => {
+                secret_key.zeroize();
+                return Err(e);
+            }
+        };
+        if save_dpapi {
+            let _ = platform::dpapi_save_secret_key(&secret_key);
+        }
+        secret_key.zeroize();
+        let sig = session.with_ring(|r| {
+            crypto::sign_auth_challenge(&r.auth_ed25519_seed, &email_kdf, &challenge_kdf)
+        })?;
+        Ok::<_, String>((session, sig))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let ver = net_sync::post_json(
         &format!("{}/api/auth/verify", base),
         None,
         &json!({ "email": email_clean, "signature": sig }),
         allow_insecure_local,
-    )?;
+    )
+    .await?;
     let token = ver
         .get("token")
         .and_then(|v| v.as_str())
         .ok_or("Missing token")?;
 
-    let pulled = VaultSession::pull_with_token(base, token, 0, allow_insecure_local)?;
-    let mut records = Vec::new();
-    let merge_res = session.merge_cloud_records_with_cursor(&mut records, pulled);
+    let pulled = pull_with_token_async(&base, token, 0, allow_insecure_local).await?;
 
-    if save_dpapi {
-        let _ = platform::dpapi_save_secret_key(secret_key);
-    }
-    session.save_dpapi_auth_bundle();
+    tokio::task::spawn_blocking(move || {
+        let mut records = Vec::new();
+        let merge_res = session.merge_cloud_records_in_memory(&mut records, pulled);
+        session.save_dpapi_auth_bundle();
 
-    let mut meta = VaultMeta {
-        email: email_clean,
-        salt_b64: salt_b64.to_string(),
-        server_url: base.to_string(),
-        local_only: false,
-        allow_insecure_local,
-        wrapped_vault_key: wrapped_vk,
-        auto_sync: true,
-        require_phone_approval: false,
-        meta_policy_mac: String::new(),
-        duress_hash: String::new(),
-        last_pull_since: merge_res.max_accepted_updated_at,
-        canary_envelope: session.create_canary()?,
-    };
-    meta.meta_policy_mac = session.sign_meta_policy(&meta);
-    save_meta(&meta)?;
-    save_records(&records)?;
-    Ok((meta, session, records))
+        let mut meta = VaultMeta {
+            email: email_clean,
+            salt_b64,
+            server_url: base,
+            local_only: false,
+            allow_insecure_local,
+            wrapped_vault_key: wrapped_vk,
+            auto_sync: true,
+            require_phone_approval: false,
+            meta_policy_mac: String::new(),
+            duress_hash: String::new(),
+            last_pull_since: merge_res.max_accepted_updated_at,
+            canary_envelope: session.create_canary()?,
+        };
+        meta.meta_policy_mac = session.sign_meta_policy(&meta);
+        save_meta(&meta)?;
+        save_records(&records)?;
+        let summaries = session.build_summaries(&records);
+        Ok((meta, session, records, summaries))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
-pub fn run_bg_sync_job(
+async fn auth_or_register_async(
+    meta: &VaultMeta,
+    bundle: &AuthOnlyBundle,
+) -> Result<String, String> {
+    let base = meta.server_url.trim_end_matches('/');
+    let allow_http = meta.allow_insecure_local;
+    match authenticate_with_bundle_async(meta, bundle).await {
+        Ok(t) => Ok(t),
+        Err(e)
+            if e.contains("404") || e.contains("not found") || e.contains("Account not found") =>
+        {
+            let email = meta.email.trim().to_lowercase();
+            let pubkey = crypto::auth_pubkey_b64(&bundle.auth_ed25519_seed);
+            let reg = net_sync::post_json(
+                &format!("{}/api/auth/register", base),
+                None,
+                &json!({
+                    "email": email,
+                    "saltB64": meta.salt_b64,
+                    "kdfParams": { "m": 65536, "t": 3, "p": 4 },
+                    "authPubKey": pubkey,
+                    "wrappedVaultKey": meta.wrapped_vault_key
+                }),
+                allow_http,
+            )
+            .await?;
+            reg.get("token")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .ok_or_else(|| "Missing token".into())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub async fn run_bg_sync_job_async(
     meta: VaultMeta,
     bundle: AuthOnlyBundle,
     cached_token: Option<String>,
@@ -873,40 +1031,9 @@ pub fn run_bg_sync_job(
     let base = meta.server_url.trim_end_matches('/');
     let allow_http = meta.allow_insecure_local;
 
-    let auth_or_register = |b: &AuthOnlyBundle| -> Result<String, String> {
-        match authenticate_with_bundle(&meta, b) {
-            Ok(t) => Ok(t),
-            Err(e)
-                if e.contains("404")
-                    || e.contains("not found")
-                    || e.contains("Account not found") =>
-            {
-                let email = meta.email.trim().to_lowercase();
-                let pubkey = crypto::auth_pubkey_b64(&b.auth_ed25519_seed);
-                let reg = net_sync::post_json_sync(
-                    &format!("{}/api/auth/register", base),
-                    None,
-                    &json!({
-                        "email": email,
-                        "saltB64": meta.salt_b64,
-                        "kdfParams": { "m": 65536, "t": 3, "p": 4 },
-                        "authPubKey": pubkey,
-                        "wrappedVaultKey": meta.wrapped_vault_key
-                    }),
-                    allow_http,
-                )?;
-                reg.get("token")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .ok_or("Missing token".into())
-            }
-            Err(e) => Err(e),
-        }
-    };
-
     let mut token = match cached_token {
         Some(t) => t,
-        None => auth_or_register(&bundle)?,
+        None => auth_or_register_async(&meta, &bundle).await?,
     };
 
     let mut accepted_out = Vec::new();
@@ -919,12 +1046,12 @@ pub fn run_bg_sync_job(
         let push_url = format!("{}/api/sync/push", base);
         let push_body = json!({ "items": dirty_items });
         let push_res =
-            match net_sync::post_json_sync(&push_url, Some(&token), &push_body, allow_http) {
+            match net_sync::post_json(&push_url, Some(&token), &push_body, allow_http).await {
                 Ok(v) => v,
                 Err(e) if e.contains("revoked") || e.contains("kill-switch") => return Err(e),
                 Err(e) if e.contains("401") || e.contains("Unauthorized") => {
-                    token = auth_or_register(&bundle)?;
-                    net_sync::post_json_sync(&push_url, Some(&token), &push_body, allow_http)?
+                    token = auth_or_register_async(&meta, &bundle).await?;
+                    net_sync::post_json(&push_url, Some(&token), &push_body, allow_http).await?
                 }
                 Err(e) => return Err(e),
             };
@@ -951,12 +1078,12 @@ pub fn run_bg_sync_job(
     } else {
         meta.last_pull_since.max(0)
     };
-    let remote = match VaultSession::pull_with_token(base, &token, pull_since, allow_http) {
+    let remote = match pull_with_token_async(base, &token, pull_since, allow_http).await {
         Ok(r) => r,
         Err(e) if e.contains("revoked") || e.contains("kill-switch") => return Err(e),
         Err(e) if e.contains("401") || e.contains("Unauthorized") => {
-            token = auth_or_register(&bundle)?;
-            VaultSession::pull_with_token(base, &token, pull_since, allow_http)?
+            token = auth_or_register_async(&meta, &bundle).await?;
+            pull_with_token_async(base, &token, pull_since, allow_http).await?
         }
         Err(e) => return Err(e),
     };
@@ -968,15 +1095,15 @@ pub fn run_bg_sync_job(
     })
 }
 
-pub fn create_remote_login_request(
-    meta: &VaultMeta,
-    bundle: &AuthOnlyBundle,
+pub async fn create_remote_login_request_async(
+    meta: VaultMeta,
+    bundle: AuthOnlyBundle,
 ) -> Result<(ApprovalRequestHandle, [u8; 32]), String> {
     if meta.local_only || meta.server_url.trim().is_empty() {
         return Err("Sync server not configured".into());
     }
     let base = meta.server_url.trim_end_matches('/');
-    let token = authenticate_with_bundle(meta, bundle)?;
+    let token = authenticate_with_bundle_async(&meta, &bundle).await?;
     let mut nonce_raw = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut nonce_raw);
     let challenge_nonce = B64.encode(nonce_raw);
@@ -991,7 +1118,7 @@ pub fn create_remote_login_request(
     let action_digest = crypto::compute_remote_login_action_digest(&win_pub_b64, &hmac_sig);
     let host_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into());
 
-    let res = net_sync::post_json_sync(
+    let res = net_sync::post_json(
         &format!("{}/api/approval/create", base),
         Some(&token),
         &json!({
@@ -1006,7 +1133,8 @@ pub fn create_remote_login_request(
             }
         }),
         meta.allow_insecure_local,
-    )?;
+    )
+    .await?;
 
     Ok((
         ApprovalRequestHandle {
@@ -1027,20 +1155,28 @@ pub fn create_remote_login_request(
     ))
 }
 
-pub fn poll_remote_login_status(
-    meta: &VaultMeta,
-    bundle: &AuthOnlyBundle,
-    win_priv: &[u8; 32],
-    handle: &ApprovalRequestHandle,
+pub async fn poll_remote_login_status_async(
+    meta: VaultMeta,
+    bundle: AuthOnlyBundle,
+    mut win_priv: [u8; 32],
+    handle: ApprovalRequestHandle,
 ) -> Result<RemoteLoginPollResult, String> {
     let base = meta.server_url.trim_end_matches('/');
-    let res = net_sync::post_json_sync(
+    let res = net_sync::post_json(
         &format!("{}/api/approval/status", base),
         Some(&handle.token),
         &json!({ "requestId": handle.request_id }),
         meta.allow_insecure_local,
-    )?;
-    match res
+    )
+    .await;
+    let res = match res {
+        Ok(v) => v,
+        Err(e) => {
+            win_priv.zeroize();
+            return Err(e);
+        }
+    };
+    let out = match res
         .get("status")
         .and_then(|v| v.as_str())
         .unwrap_or("pending")
@@ -1048,7 +1184,7 @@ pub fn poll_remote_login_status(
         "pending" => Ok(RemoteLoginPollResult::Pending),
         "denied" => Ok(RemoteLoginPollResult::Denied),
         "expired" => Ok(RemoteLoginPollResult::Expired),
-        "approved" => {
+        "approved" => (|| {
             let sig = res
                 .get("approverSignature")
                 .and_then(|v| v.as_str())
@@ -1084,21 +1220,23 @@ pub fn poll_remote_login_status(
                 .and_then(|v| v.as_str())
                 .ok_or("Missing wrappedKey")?;
             let ring = crypto::unwrap_remote_login_vault_key(
-                win_priv,
+                &win_priv,
                 and_pub,
                 nonce,
                 wrapped,
                 &handle.challenge_nonce,
-                bundle,
+                &bundle,
             )?;
             let mut session = VaultSession::from_ring(&ring)?;
             if !session.verify_canary(&meta.canary_envelope) {
                 return Err("Canary verification failed".into());
             }
             Ok(RemoteLoginPollResult::Unlocked(session))
-        }
+        })(),
         _ => Ok(RemoteLoginPollResult::Pending),
-    }
+    };
+    win_priv.zeroize();
+    out
 }
 
 pub fn report_security_event_bg(
@@ -1111,10 +1249,13 @@ pub fn report_security_event_bg(
     if meta.local_only || meta.server_url.trim().is_empty() {
         return;
     }
-    std::thread::spawn(move || {
+    let fut = async move {
         let base = meta.server_url.trim_end_matches('/').to_string();
         let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into());
-        let token = cached_token.or_else(|| authenticate_with_bundle(&meta, &bundle).ok());
+        let token = match cached_token {
+            Some(t) => Some(t),
+            None => authenticate_with_bundle_async(&meta, &bundle).await.ok(),
+        };
         if let Some(tok) = token {
             let body = json!({
                 "eventType": event_type,
@@ -1122,9 +1263,21 @@ pub fn report_security_event_bg(
                 "detail": detail,
             });
             let url = format!("{}/api/security/report", base);
-            let _ = net_sync::post_json_sync(&url, Some(&tok), &body, meta.allow_insecure_local);
+            let _ = net_sync::post_json(&url, Some(&tok), &body, meta.allow_insecure_local).await;
         }
-    });
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(fut);
+    } else {
+        std::thread::spawn(move || {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                rt.block_on(fut);
+            }
+        });
+    }
 }
 
 #[cfg(test)]
