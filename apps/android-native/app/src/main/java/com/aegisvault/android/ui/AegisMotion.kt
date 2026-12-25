@@ -81,6 +81,20 @@ fun TotpCountdownRing(
     m3: M3Tokens,
     modifier: Modifier = Modifier,
 ) {
+    val validSecret = remember(secretBase32) { AegisCrypto.isValidTotpSecret(secretBase32) }
+    if (!validSecret) {
+        Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("动态 2FA 验证码", fontSize = 11.sp, color = m3.textMuted)
+            Text(
+                text = "无效的 TOTP Base32 密钥，请编辑修正",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                color = m3.error,
+            )
+        }
+        return
+    }
+
     var totpState by remember(secretBase32) { mutableStateOf(AegisCrypto.generateTotpSmooth(secretBase32)) }
     LaunchedEffect(secretBase32) {
         while (true) {

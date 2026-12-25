@@ -81,4 +81,26 @@ class AegisCryptoV2Test {
             unwrapped.fill(0)
         }
     }
+
+    @Test
+    fun parsesOtpauthTotpUriAndValidatesBase32() {
+        assertEquals("", AegisCrypto.parseTotpSecret("   ").getOrThrow())
+        assertEquals("JBSWY3DPEHPK3PXP", AegisCrypto.parseTotpSecret("jbsw y3dp-ehpk3pxp==").getOrThrow())
+        val uri = "otpauth://totp/GitHub:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=GitHub"
+        assertEquals("JBSWY3DPEHPK3PXP", AegisCrypto.parseTotpSecret(uri).getOrThrow())
+        assertTrue(AegisCrypto.isValidTotpSecret(uri))
+
+        assertTrue(AegisCrypto.parseTotpSecret("INVALID!1890").isFailure)
+        assertTrue(AegisCrypto.parseTotpSecret("otpauth://hotp/Test?secret=JBSWY3DPEHPK3PXP").isFailure)
+        assertTrue(AegisCrypto.parseTotpSecret("otpauth://totp/Test?issuer=GitHub").isFailure)
+        assertFalse(AegisCrypto.isValidTotpSecret("INVALID!1890"))
+        assertTrue(AegisCrypto.validateTotpError("INVALID!1890") != null)
+        assertEquals(null, AegisCrypto.validateTotpError(""))
+        assertEquals(null, AegisCrypto.validateTotpError("JBSWY3DPEHPK3PXP"))
+
+        val (code, rem, frac) = AegisCrypto.generateTotpSmooth("JBSWY3DPEHPK3PXP")
+        assertEquals(7, code.length) // "123 456"
+        assertTrue(rem in 1..30)
+        assertTrue(frac in 0f..1f)
+    }
 }

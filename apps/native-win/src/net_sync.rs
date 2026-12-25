@@ -2,7 +2,7 @@ use crate::i18n::{t, tf, Lang};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
-use reqwest::blocking::Client;
+use reqwest::Client;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -176,7 +176,7 @@ fn build_anti_replay_headers(
 
 /// Sends a zero-knowledge signed POST request to any v2-compatible sync server
 /// (Cloudflare Workers, self-hosted VPS/Docker HTTPS, or opt-in LAN/localhost HTTP).
-pub fn post_json_sync(
+pub async fn post_json(
     url: &str,
     bearer_token: Option<&str>,
     body: &Value,
@@ -205,10 +205,12 @@ pub fn post_json_sync(
 
     let resp = req
         .send()
+        .await
         .map_err(|e| NetSyncError::Network(e.to_string()))?;
     let status = resp.status();
     let json: Value = resp
         .json()
+        .await
         .map_err(|e| NetSyncError::InvalidJson(e.to_string()))?;
     if !status.is_success() {
         let msg = json
@@ -223,7 +225,7 @@ pub fn post_json_sync(
     Ok(json)
 }
 
-pub fn fetch_hibp_range_padded(prefix5: &str) -> Result<String, NetSyncError> {
+pub async fn fetch_hibp_range_padded(prefix5: &str) -> Result<String, NetSyncError> {
     if prefix5.len() != 5 || !prefix5.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(NetSyncError::InvalidHibpPrefix);
     }
@@ -236,11 +238,13 @@ pub fn fetch_hibp_range_padded(prefix5: &str) -> Result<String, NetSyncError> {
         .get(&url)
         .header("Add-Padding", "true")
         .send()
+        .await
         .map_err(|e| NetSyncError::HibpRequest(e.to_string()))?;
     if !resp.status().is_success() {
         return Err(NetSyncError::HibpHttpStatus(resp.status().as_u16()));
     }
     resp.text()
+        .await
         .map_err(|e| NetSyncError::HibpRead(e.to_string()))
 }
 
@@ -255,5 +259,40 @@ mod tests {
         assert_eq!(c1, c2);
         assert!(is_local_or_lan_http("http://192.168.1.50:8787/api/health"));
         assert!(!is_local_or_lan_http("http://example.com/api/health"));
+    }
+
+    #[test]
+    fn post_json_enforces_https_policy_and_lan_opt_in() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            let body = serde_json::json!({ "ping": true });
+
+            // Remote HTTP must always be rejected even when allow_insecure_local = true
+            let err_remote = post_json("http://example.com/api/v2/sync", None, &body, true)
+                .await
+                .expect_err("remote HTTP must be rejected");
+            assert_eq!(err_remote, NetSyncError::HttpsRequired);
+
+            // LAN HTTP must be rejected when allow_insecure_local = false
+            let err_lan = post_json("http://192.168.1.50:8787/api/v2/sync", None, &body, false)
+                .await
+                .expect_err("LAN HTTP without opt-in must be rejected");
+            assert_eq!(err_lan, NetSyncError::HttpsRequired);
+        });
+    }
+
+    #[test]
+    fn fetch_hibp_range_padded_rejects_invalid_prefix() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            assert!(fetch_hibp_range_padded("1234").await.is_err());
+            assert!(fetch_hibp_range_padded("ZZZZZ").await.is_err());
+        });
     }
 }

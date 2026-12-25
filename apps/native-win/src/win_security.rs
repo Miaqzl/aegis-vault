@@ -127,7 +127,8 @@ pub mod platform {
     use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         RegisterHotKey, SendInput, UnregisterHotKey, HOT_KEY_MODIFIERS, INPUT, INPUT_0,
-        INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOD_CONTROL,
+        INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOD_CONTROL, VIRTUAL_KEY,
+        VK_RETURN, VK_TAB,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetMessageW, SetWindowDisplayAffinity, MSG, WDA_EXCLUDEFROMCAPTURE, WM_HOTKEY,
@@ -139,16 +140,32 @@ pub mod platform {
     const DPAPI_AUTHKEY_ENTROPY: &[u8] = b"AegisVault-Win32-DPAPI-AuthBundle-v2-2026-Ed25519";
     const DPAPI_PIN_RING_ENTROPY: &[u8] = b"AegisVault-Win32-DPAPI-WindowsHelloPIN-v2-2026";
 
-    fn dpapi_file_path() -> Result<std::path::PathBuf, SecurityError> {
-        Ok(storage::data_dir()?.join("sk.dpapi"))
+    struct DpapiBlobSpec {
+        file_name: &'static str,
+        entropy: &'static [u8],
+        missing_err: SecurityError,
     }
 
-    fn dpapi_auth_bundle_path() -> Result<std::path::PathBuf, SecurityError> {
-        Ok(storage::data_dir()?.join("ak_v2.dpapi"))
-    }
+    const DPAPI_SECRET_KEY_SPEC: DpapiBlobSpec = DpapiBlobSpec {
+        file_name: "sk.dpapi",
+        entropy: DPAPI_ENTROPY,
+        missing_err: SecurityError::SecretKeyNotSaved,
+    };
 
-    fn dpapi_pin_ring_path() -> Result<std::path::PathBuf, SecurityError> {
-        Ok(storage::data_dir()?.join("pin_v2.dpapi"))
+    const DPAPI_AUTH_BUNDLE_SPEC: DpapiBlobSpec = DpapiBlobSpec {
+        file_name: "ak_v2.dpapi",
+        entropy: DPAPI_AUTHKEY_ENTROPY,
+        missing_err: SecurityError::AuthBundleNotBound,
+    };
+
+    const DPAPI_PIN_RING_SPEC: DpapiBlobSpec = DpapiBlobSpec {
+        file_name: "pin_v2.dpapi",
+        entropy: DPAPI_PIN_RING_ENTROPY,
+        missing_err: SecurityError::PinNotEnrolled,
+    };
+
+    fn dpapi_blob_path(spec: &DpapiBlobSpec) -> Result<std::path::PathBuf, SecurityError> {
+        Ok(storage::data_dir()?.join(spec.file_name))
     }
 
     fn dpapi_protect_bytes(
@@ -220,31 +237,47 @@ pub mod platform {
         }
     }
 
-    pub fn dpapi_save_secret_key(secret_key: &str) -> Result<(), SecurityError> {
-        let encrypted = dpapi_protect_bytes(secret_key.as_bytes().to_vec(), DPAPI_ENTROPY)?;
-        let path = dpapi_file_path()?;
+    fn dpapi_save_blob(spec: &DpapiBlobSpec, plaintext: Vec<u8>) -> Result<(), SecurityError> {
+        let encrypted = dpapi_protect_bytes(plaintext, spec.entropy)?;
+        let path = dpapi_blob_path(spec)?;
         storage::atomic_write_with_backups(&path, &encrypted, 0)?;
         Ok(())
     }
 
+    fn dpapi_has_blob(spec: &DpapiBlobSpec) -> bool {
+        dpapi_blob_path(spec).map(|p| p.exists()).unwrap_or(false)
+    }
+
+    fn dpapi_load_blob(spec: &DpapiBlobSpec) -> Result<Vec<u8>, SecurityError> {
+        let path = dpapi_blob_path(spec)?;
+        let encrypted = std::fs::read(&path).map_err(|_| spec.missing_err.clone())?;
+        dpapi_unprotect_bytes(encrypted, spec.entropy)
+    }
+
+    fn dpapi_clear_blob(spec: &DpapiBlobSpec) -> Result<(), SecurityError> {
+        let path = dpapi_blob_path(spec)?;
+        storage::shred_file(&path);
+        Ok(())
+    }
+
+    pub fn dpapi_save_secret_key(secret_key: &str) -> Result<(), SecurityError> {
+        dpapi_save_blob(&DPAPI_SECRET_KEY_SPEC, secret_key.as_bytes().to_vec())
+    }
+
     pub fn dpapi_has_secret_key() -> bool {
-        dpapi_file_path().map(|p| p.exists()).unwrap_or(false)
+        dpapi_has_blob(&DPAPI_SECRET_KEY_SPEC)
     }
 
     pub fn dpapi_load_secret_key() -> Result<String, SecurityError> {
-        let path = dpapi_file_path()?;
-        let encrypted = std::fs::read(&path).map_err(|_| SecurityError::SecretKeyNotSaved)?;
-        let mut plain = dpapi_unprotect_bytes(encrypted, DPAPI_ENTROPY)?;
-        let s = String::from_utf8(plain.clone())
-            .map_err(|e| SecurityError::InvalidUtf8(e.to_string()))?;
+        let mut plain = dpapi_load_blob(&DPAPI_SECRET_KEY_SPEC)?;
+        let s =
+            String::from_utf8(plain.clone()).map_err(|e| SecurityError::InvalidUtf8(e.to_string()));
         plain.zeroize();
-        Ok(s)
+        s
     }
 
     pub fn dpapi_clear_secret_key() -> Result<(), SecurityError> {
-        let path = dpapi_file_path()?;
-        storage::shred_file(&path);
-        Ok(())
+        dpapi_clear_blob(&DPAPI_SECRET_KEY_SPEC)
     }
 
     /// Seals ONLY the 64-byte AuthOnlyBundle (`auth_ed25519_seed || approval_mac_key`) via Windows DPAPI.
@@ -253,22 +286,15 @@ pub mod platform {
         let mut raw = Vec::with_capacity(64);
         raw.extend_from_slice(&bundle.auth_ed25519_seed);
         raw.extend_from_slice(&bundle.approval_mac_key);
-        let encrypted = dpapi_protect_bytes(raw, DPAPI_AUTHKEY_ENTROPY)?;
-        let path = dpapi_auth_bundle_path()?;
-        storage::atomic_write_with_backups(&path, &encrypted, 0)?;
-        Ok(())
+        dpapi_save_blob(&DPAPI_AUTH_BUNDLE_SPEC, raw)
     }
 
     pub fn dpapi_has_auth_bundle() -> bool {
-        dpapi_auth_bundle_path()
-            .map(|p| p.exists())
-            .unwrap_or(false)
+        dpapi_has_blob(&DPAPI_AUTH_BUNDLE_SPEC)
     }
 
     pub fn dpapi_load_auth_bundle() -> Result<AuthOnlyBundle, SecurityError> {
-        let path = dpapi_auth_bundle_path()?;
-        let encrypted = std::fs::read(&path).map_err(|_| SecurityError::AuthBundleNotBound)?;
-        let mut plain = dpapi_unprotect_bytes(encrypted, DPAPI_AUTHKEY_ENTROPY)?;
+        let mut plain = dpapi_load_blob(&DPAPI_AUTH_BUNDLE_SPEC)?;
         if plain.len() != 64 {
             plain.zeroize();
             return Err(SecurityError::InvalidAuthBundleLength);
@@ -285,54 +311,31 @@ pub mod platform {
     }
 
     pub fn dpapi_clear_auth_bundle() -> Result<(), SecurityError> {
-        let path = dpapi_auth_bundle_path()?;
-        storage::shred_file(&path);
-        Ok(())
+        dpapi_clear_blob(&DPAPI_AUTH_BUNDLE_SPEC)
     }
 
     /// Seals the 96-byte VaultKeyRing via Windows DPAPI for Windows Hello PIN quick-unlock.
     /// Must only be unsealed immediately after `verify_windows_hello_pin` returns `Ok(())`.
     pub fn dpapi_save_pin_ring(ring: &VaultKeyRing) -> Result<(), SecurityError> {
-        let mut raw = Vec::with_capacity(96);
-        raw.extend_from_slice(&ring.auth_ed25519_seed);
-        raw.extend_from_slice(&ring.approval_mac_key);
-        raw.extend_from_slice(&ring.vault_key);
-        let encrypted = dpapi_protect_bytes(raw, DPAPI_PIN_RING_ENTROPY)?;
-        let path = dpapi_pin_ring_path()?;
-        storage::atomic_write_with_backups(&path, &encrypted, 0)?;
-        Ok(())
+        let mut raw = ring.to_bytes();
+        let res = dpapi_save_blob(&DPAPI_PIN_RING_SPEC, raw.to_vec());
+        raw.zeroize();
+        res
     }
 
     pub fn dpapi_has_pin_ring() -> bool {
-        dpapi_pin_ring_path().map(|p| p.exists()).unwrap_or(false)
+        dpapi_has_blob(&DPAPI_PIN_RING_SPEC)
     }
 
     pub fn dpapi_load_pin_ring() -> Result<VaultKeyRing, SecurityError> {
-        let path = dpapi_pin_ring_path()?;
-        let encrypted = std::fs::read(&path).map_err(|_| SecurityError::PinNotEnrolled)?;
-        let mut plain = dpapi_unprotect_bytes(encrypted, DPAPI_PIN_RING_ENTROPY)?;
-        if plain.len() != 96 {
-            plain.zeroize();
-            return Err(SecurityError::CorruptedPinBlob);
-        }
-        let mut auth_ed25519_seed = [0u8; 32];
-        let mut approval_mac_key = [0u8; 32];
-        let mut vault_key = [0u8; 32];
-        auth_ed25519_seed.copy_from_slice(&plain[0..32]);
-        approval_mac_key.copy_from_slice(&plain[32..64]);
-        vault_key.copy_from_slice(&plain[64..96]);
+        let mut plain = dpapi_load_blob(&DPAPI_PIN_RING_SPEC)?;
+        let ring = VaultKeyRing::from_bytes(&plain).map_err(|_| SecurityError::CorruptedPinBlob);
         plain.zeroize();
-        Ok(VaultKeyRing {
-            auth_ed25519_seed,
-            approval_mac_key,
-            vault_key,
-        })
+        ring
     }
 
     pub fn dpapi_clear_pin_ring() -> Result<(), SecurityError> {
-        let path = dpapi_pin_ring_path()?;
-        storage::shred_file(&path);
-        Ok(())
+        dpapi_clear_blob(&DPAPI_PIN_RING_SPEC)
     }
 
     /// Prompts the native Windows Security dialog (Windows Hello PIN / Fingerprint / Face)
@@ -590,11 +593,8 @@ pub mod platform {
             .ok();
     }
 
-    /// Safe Unicode Auto-Type via Win32 `SendInput` (bypasses clipboard completely).
-    pub fn auto_type_text(text: &str) {
-        let units: Vec<u16> = text.encode_utf16().collect();
-        let mut inputs: Vec<INPUT> = Vec::with_capacity(units.len() * 2);
-        for code in units {
+    fn push_unicode_inputs(inputs: &mut Vec<INPUT>, text: &str) {
+        for code in text.encode_utf16() {
             inputs.push(INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
@@ -620,6 +620,62 @@ pub mod platform {
                 },
             });
         }
+    }
+
+    fn push_vk_inputs(inputs: &mut Vec<INPUT>, vk: VIRTUAL_KEY) {
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: Default::default(),
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+
+    /// Safe Unicode Auto-Type via Win32 `SendInput` (bypasses clipboard completely).
+    #[allow(dead_code)]
+    pub fn auto_type_text(text: &str) {
+        let mut inputs: Vec<INPUT> = Vec::with_capacity(text.len() * 2);
+        push_unicode_inputs(&mut inputs, text);
+        if !inputs.is_empty() {
+            unsafe {
+                let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+            }
+        }
+    }
+
+    /// Full credential Auto-Type via Win32 `SendInput`:
+    /// sends `username -> Tab -> password -> Enter`, or `password -> Enter` when username is empty.
+    pub fn auto_type_credentials(username: &str, password: &str) {
+        if username.is_empty() && password.is_empty() {
+            return;
+        }
+        let mut inputs: Vec<INPUT> = Vec::with_capacity((username.len() + password.len() + 2) * 2);
+        if !username.is_empty() {
+            push_unicode_inputs(&mut inputs, username);
+            push_vk_inputs(&mut inputs, VK_TAB);
+        }
+        if !password.is_empty() {
+            push_unicode_inputs(&mut inputs, password);
+        }
+        push_vk_inputs(&mut inputs, VK_RETURN);
         if !inputs.is_empty() {
             unsafe {
                 let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
@@ -759,7 +815,9 @@ pub mod platform {
         false
     }
     pub fn spawn_global_hotkey_listener(_tx: std::sync::mpsc::Sender<()>) {}
+    #[allow(dead_code)]
     pub fn auto_type_text(_text: &str) {}
+    pub fn auto_type_credentials(_username: &str, _password: &str) {}
     pub fn copy_secret_protected(_secret: &str) -> Result<(), SecurityError> {
         Ok(())
     }

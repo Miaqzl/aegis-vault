@@ -4,31 +4,35 @@ use rand::RngCore;
 use std::fmt;
 use zeroize::Zeroize;
 
-#[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShamirError {
+    EmptyInput,
     InvalidFormat,
     CorruptedStructure,
     InvalidIndex,
     DecodeFailed,
-    DuplicateShares,
+    DuplicateShard,
     LengthMismatch,
     InvalidUtf8,
 }
 
-#[allow(dead_code)]
 impl ShamirError {
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            ShamirError::EmptyInput => "shamir.err_empty",
+            ShamirError::InvalidFormat => "shamir.err_format",
+            ShamirError::CorruptedStructure => "shamir.err_structure",
+            ShamirError::InvalidIndex => "shamir.err_index",
+            ShamirError::DecodeFailed => "shamir.err_decode",
+            ShamirError::DuplicateShard => "shamir.err_duplicate",
+            ShamirError::LengthMismatch => "shamir.err_length",
+            ShamirError::InvalidUtf8 => "shamir.err_utf8",
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn localized(&self, lang: Lang) -> String {
-        let key = match self {
-            ShamirError::InvalidFormat => "err.shamir_invalid_format",
-            ShamirError::CorruptedStructure => "err.shamir_corrupted",
-            ShamirError::InvalidIndex => "err.shamir_invalid_index",
-            ShamirError::DecodeFailed => "err.shamir_decode_failed",
-            ShamirError::DuplicateShares => "err.shamir_duplicate",
-            ShamirError::LengthMismatch => "err.shamir_length_mismatch",
-            ShamirError::InvalidUtf8 => "err.shamir_invalid_utf8",
-        };
-        t(lang, key).to_string()
+        t(lang, self.i18n_key()).to_string()
     }
 }
 
@@ -71,7 +75,6 @@ impl Gf256 {
         self.exp[self.log[a as usize] as usize + self.log[b as usize] as usize]
     }
 
-    #[allow(dead_code)]
     fn div(&self, a: u8, b: u8) -> u8 {
         if a == 0 {
             return 0;
@@ -101,34 +104,44 @@ pub fn split_secret_2of3(secret: &str) -> Vec<String> {
     shares
 }
 
-#[allow(dead_code)]
 pub fn combine_shares(s1: &str, s2: &str) -> Result<String, ShamirError> {
+    if s1.trim().is_empty() || s2.trim().is_empty() {
+        return Err(ShamirError::EmptyInput);
+    }
     let parse = |s: &str| -> Result<(u8, Vec<u8>), ShamirError> {
         let trimmed = s.trim();
         let rest = trimmed
             .strip_prefix("AEGIS-SHARD-")
             .ok_or(ShamirError::InvalidFormat)?;
         let parts: Vec<&str> = rest.splitn(3, '-').collect();
-        if parts.len() != 3 {
+        if parts.len() != 3 || parts[2].is_empty() {
             return Err(ShamirError::CorruptedStructure);
         }
         let x: u8 = parts[0]
             .split("OF")
             .next()
             .and_then(|n| n.parse().ok())
+            .filter(|&n| (1..=3).contains(&n))
             .ok_or(ShamirError::InvalidIndex)?;
         let y = B64URL
             .decode(parts[2])
             .map_err(|_| ShamirError::DecodeFailed)?;
+        if y.is_empty() {
+            return Err(ShamirError::CorruptedStructure);
+        }
         Ok((x, y))
     };
 
     let (x1, mut y1) = parse(s1)?;
     let (x2, mut y2) = parse(s2)?;
     if x1 == x2 {
-        return Err(ShamirError::DuplicateShares);
+        y1.zeroize();
+        y2.zeroize();
+        return Err(ShamirError::DuplicateShard);
     }
     if y1.len() != y2.len() {
+        y1.zeroize();
+        y2.zeroize();
         return Err(ShamirError::LengthMismatch);
     }
     let gf = Gf256::new();
@@ -158,5 +171,32 @@ mod tests {
         assert_eq!(combine_shares(&shares[0], &shares[1]).unwrap(), secret);
         assert_eq!(combine_shares(&shares[0], &shares[2]).unwrap(), secret);
         assert_eq!(combine_shares(&shares[1], &shares[2]).unwrap(), secret);
+    }
+
+    #[test]
+    fn combine_shares_rejects_duplicate_and_malformed_inputs() {
+        let secret = "A3-ABCDEF-123456-GHIJKL-789012-MNOPQR";
+        let shares = split_secret_2of3(secret);
+        assert_eq!(
+            combine_shares("", &shares[1]).unwrap_err(),
+            ShamirError::EmptyInput
+        );
+        assert_eq!(
+            combine_shares(&shares[0], &shares[0]).unwrap_err(),
+            ShamirError::DuplicateShard
+        );
+        assert_eq!(
+            combine_shares("NOT-A-SHARD", &shares[1]).unwrap_err(),
+            ShamirError::InvalidFormat
+        );
+        assert_eq!(
+            combine_shares("AEGIS-SHARD-1OF3-T2-!!!invalid!!!", &shares[1]).unwrap_err(),
+            ShamirError::DecodeFailed
+        );
+        let short_shares = split_secret_2of3("A3-SHORT");
+        assert_eq!(
+            combine_shares(&shares[0], &short_shares[1]).unwrap_err(),
+            ShamirError::LengthMismatch
+        );
     }
 }
