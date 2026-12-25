@@ -31,9 +31,9 @@ vi.mock('../src/lib/nativeBridge', () => ({
   encryptEnvelopeSession: vi.fn(async (payload: unknown, itemId: string) =>
     encryptEnvelope(payload, itemId, activeRing)
   ),
-  decryptEnvelopeSession: vi.fn(async (envelope: EncryptedEnvelope) => {
+  decryptEnvelopeSession: vi.fn(async (envelope: EncryptedEnvelope, expectedItemId?: string) => {
     const { decryptEnvelope } = await import('@aegis/crypto-core');
-    return decryptEnvelope(envelope, activeRing);
+    return decryptEnvelope(envelope, activeRing, expectedItemId);
   }),
   unlockCryptoSession: vi.fn(async () => {}),
   lockCryptoSession: vi.fn(async () => {}),

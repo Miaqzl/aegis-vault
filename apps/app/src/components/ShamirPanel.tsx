@@ -3,6 +3,7 @@ import QRCode from 'qrcode';
 import { Copy, Download, QrCode, ShieldCheck, Wand2 } from 'lucide-react';
 import { combineShamirShares, splitSecretShamir, type ShamirShare } from '@aegis/crypto-core';
 import { copySecretProtected, dpapiExportSecretKey, isTauriRuntime } from '../lib/nativeBridge';
+import { FormField } from './FormField';
 
 interface ShamirPanelProps {
   hasDpapiKey: boolean;
@@ -112,15 +113,20 @@ ${shares
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
             {!hasDpapiKey && (
-              <input
-                className="apple-input mono"
-                style={{ width: 220, padding: '7px 10px', fontSize: 12 }}
-                type="password"
-                autoComplete="off"
-                placeholder="输入 Secret Key 生成碎片"
-                value={manualSk}
-                onChange={(e) => setManualSk(e.target.value)}
-              />
+              <FormField label="256-bit Secret Key（用于生成碎片）" hideLabel bare>
+                {(id) => (
+                  <input
+                    id={id}
+                    className="apple-input mono"
+                    style={{ width: 220, padding: '7px 10px', fontSize: 12 }}
+                    type="password"
+                    autoComplete="off"
+                    placeholder="输入 Secret Key 生成碎片"
+                    value={manualSk}
+                    onChange={(e) => setManualSk(e.target.value)}
+                  />
+                )}
+              </FormField>
             )}
             <button type="button" className="btn-secondary" onClick={handleGenerate}>
               <Wand2 size={14} /> 生成 3 份碎片二维码
@@ -166,20 +172,30 @@ ${shares
         <details style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
           <summary style={{ cursor: 'pointer', fontWeight: 600 }}>验证 / 用任意 2 份碎片还原根密钥</summary>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 10 }}>
-            <input
-              className="apple-input mono"
-              style={{ fontSize: 12 }}
-              placeholder="粘贴碎片 A (AEGIS-SHARD-1OF3-...)"
-              value={combine1}
-              onChange={(e) => setCombine1(e.target.value)}
-            />
-            <input
-              className="apple-input mono"
-              style={{ fontSize: 12 }}
-              placeholder="粘贴碎片 B (AEGIS-SHARD-2OF3-...)"
-              value={combine2}
-              onChange={(e) => setCombine2(e.target.value)}
-            />
+            <FormField label="恢复碎片 A" hideLabel bare>
+              {(id) => (
+                <input
+                  id={id}
+                  className="apple-input mono"
+                  style={{ fontSize: 12 }}
+                  placeholder="粘贴碎片 A (AEGIS-SHARD-1OF3-...)"
+                  value={combine1}
+                  onChange={(e) => setCombine1(e.target.value)}
+                />
+              )}
+            </FormField>
+            <FormField label="恢复碎片 B" hideLabel bare>
+              {(id) => (
+                <input
+                  id={id}
+                  className="apple-input mono"
+                  style={{ fontSize: 12 }}
+                  placeholder="粘贴碎片 B (AEGIS-SHARD-2OF3-...)"
+                  value={combine2}
+                  onChange={(e) => setCombine2(e.target.value)}
+                />
+              )}
+            </FormField>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
               <button type="button" className="btn-secondary" onClick={handleCombineTest}>
                 还原根密钥

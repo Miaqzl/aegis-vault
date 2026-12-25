@@ -136,7 +136,7 @@ export async function createCanaryEnvelopeSession(): Promise<EncryptedEnvelope> 
 
 export async function verifyCanaryEnvelopeSession(meta: VaultMeta): Promise<boolean> {
   try {
-    const res = await decryptEnvelopeSession<{ magic: string }>(meta.canaryEnvelope);
+    const res = await decryptEnvelopeSession<{ magic: string }>(meta.canaryEnvelope, '__canary__');
     return res.magic === 'AEGIS_VAULT_OK_V1';
   } catch {
     return false;
@@ -177,8 +177,10 @@ export async function buildServiceSummariesSession(
   const summaries: VaultServiceSummary[] = [];
   for (const rec of records) {
     if (rec.deleted) continue;
+    if (!rec.itemId || !rec.envelope || rec.itemId !== rec.envelope.itemId) continue;
     try {
-      const raw = await decryptEnvelopeSession<Record<string, unknown>>(rec.envelope);
+      const raw = await decryptEnvelopeSession<Record<string, unknown>>(rec.envelope, rec.itemId);
+      if (raw.deleted === true) continue;
       const svc = normalizeToServiceSecret(raw);
       summaries.push({
         id: svc.id,
@@ -212,13 +214,130 @@ export async function decryptServiceJITSession(
   serviceId: string
 ): Promise<VaultServiceSecret | null> {
   const rec = records.find((r) => r.itemId === serviceId && !r.deleted);
-  if (!rec) return null;
+  if (!rec || !rec.envelope || rec.itemId !== rec.envelope.itemId) return null;
   try {
-    const raw = await decryptEnvelopeSession<Record<string, unknown>>(rec.envelope);
+    const raw = await decryptEnvelopeSession<Record<string, unknown>>(rec.envelope, rec.itemId);
+    if (raw.deleted === true) return null;
     return normalizeToServiceSecret(raw);
   } catch {
     return null;
   }
+}
+
+export interface AuthenticatedRecordInspection {
+  isShreddedTombstone: boolean;
+  authenticatedUpdatedAt: number;
+}
+
+/**
+ * Decrypts and authenticates a sync record's inner payload, mirroring native-win's
+ * `inspect_authenticated_record`:
+ * - Rejects records whose outer `itemId` does not match `envelope.itemId`
+ * - Detects genuine shredded tombstones (`{ deleted: true, shreddedAt }`)
+ * - Rejects live envelopes where an untrusted server flipped outer `deleted = true`
+ * - Extracts the authenticated inner `updatedAt` (or `shreddedAt`) timestamp
+ */
+export async function inspectAuthenticatedRecord(
+  rec: StoredEncryptedRecord
+): Promise<AuthenticatedRecordInspection | null> {
+  if (!rec || !rec.itemId || !rec.envelope || rec.itemId !== rec.envelope.itemId) {
+    return null;
+  }
+  let raw: Record<string, unknown>;
+  try {
+    raw = await decryptEnvelopeSession<Record<string, unknown>>(rec.envelope, rec.itemId);
+  } catch {
+    return null;
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+
+  if (raw.deleted === true) {
+    const shreddedTs =
+      typeof raw.shreddedAt === 'number' && Number.isFinite(raw.shreddedAt) ? raw.shreddedAt : 0;
+    return { isShreddedTombstone: true, authenticatedUpdatedAt: shreddedTs };
+  }
+
+  // Anti-fake-delete: if server flipped outer `deleted = true` on a LIVE encrypted item, reject it!
+  if (rec.deleted) {
+    return null;
+  }
+
+  const innerTs =
+    typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0;
+  return { isShreddedTombstone: false, authenticatedUpdatedAt: innerTs };
+}
+
+async function mergeAuthenticatedCloudRecords(
+  localRecords: StoredEncryptedRecord[],
+  remoteRecords: StoredEncryptedRecord[]
+): Promise<{ records: StoredEncryptedRecord[]; changed: boolean; maxAcceptedUpdatedAt: number }> {
+  if (remoteRecords.length === 0) {
+    return { records: localRecords, changed: false, maxAcceptedUpdatedAt: 0 };
+  }
+
+  const merged = new Map<string, StoredEncryptedRecord>();
+  for (const r of localRecords) merged.set(r.itemId, r);
+
+  let changed = false;
+  let maxAcceptedUpdatedAt = 0;
+
+  for (const sr of remoteRecords) {
+    const srInfo = await inspectAuthenticatedRecord(sr);
+    if (!srInfo) {
+      // Skip undecryptable, transplanted, or fake-deleted record! Never advance cursor from it.
+      continue;
+    }
+    const normalizedSr: StoredEncryptedRecord = srInfo.isShreddedTombstone
+      ? { ...sr, deleted: true }
+      : sr;
+
+    const existing = merged.get(normalizedSr.itemId);
+    let take = false;
+    let rejectedRollback = false;
+    if (!existing) {
+      take = true;
+    } else {
+      const exInfo = await inspectAuthenticatedRecord(existing);
+      if (!exInfo) {
+        take = true;
+      } else if (srInfo.authenticatedUpdatedAt < exInfo.authenticatedUpdatedAt) {
+        // Anti-rollback: never overwrite a newer authenticated state with an older ciphertext,
+        // and never advance cursor from it!
+        rejectedRollback = true;
+        take = false;
+      } else if (srInfo.authenticatedUpdatedAt > exInfo.authenticatedUpdatedAt) {
+        take = true;
+      } else if (srInfo.isShreddedTombstone && !exInfo.isShreddedTombstone) {
+        // Prefer genuine shredded tombstone on timestamp tie
+        take = true;
+      } else if (!srInfo.isShreddedTombstone && exInfo.isShreddedTombstone) {
+        // Never resurrect a shredded tombstone on timestamp tie
+        take = false;
+      } else {
+        take = normalizedSr.revision > existing.revision;
+      }
+    }
+
+    if (rejectedRollback) {
+      continue;
+    }
+
+    if (typeof sr.updatedAt === 'number' && sr.updatedAt > maxAcceptedUpdatedAt) {
+      maxAcceptedUpdatedAt = sr.updatedAt;
+    }
+    if (take) {
+      merged.set(normalizedSr.itemId, normalizedSr);
+      changed = true;
+    }
+  }
+
+  return {
+    records: Array.from(merged.values()),
+    changed,
+    maxAcceptedUpdatedAt,
+  };
 }
 
 export async function shredDeletedEnvelopeSession(itemId: string): Promise<EncryptedEnvelope> {
@@ -244,80 +363,6 @@ async function authenticateServerSession(meta: VaultMeta): Promise<string> {
     });
     return reg.token;
   }
-}
-
-async function inspectAuthenticatedWebRecord(
-  rec: StoredEncryptedRecord
-): Promise<{ isShred: boolean; innerTs: number } | null> {
-  if (!rec.itemId || !rec.envelope || rec.itemId !== rec.envelope.itemId) {
-    return null;
-  }
-  try {
-    const raw = await decryptEnvelopeSession<Record<string, unknown>>(rec.envelope);
-    if (raw.deleted === true) {
-      const shreddedAt = typeof raw.shreddedAt === 'number' ? raw.shreddedAt : 0;
-      return { isShred: true, innerTs: shreddedAt };
-    }
-    // Anti-fake-delete: reject if server flipped outer deleted = true on a live item
-    if (rec.deleted) return null;
-    const updatedAt = typeof raw.updatedAt === 'number' ? raw.updatedAt : 0;
-    return { isShred: false, innerTs: updatedAt };
-  } catch {
-    return null;
-  }
-}
-
-async function mergeAuthenticatedWebRecords(
-  localRecords: StoredEncryptedRecord[],
-  remoteRecords: StoredEncryptedRecord[]
-): Promise<{ records: StoredEncryptedRecord[]; changed: boolean; maxAcceptedUpdatedAt: number }> {
-  if (remoteRecords.length === 0) {
-    return { records: localRecords, changed: false, maxAcceptedUpdatedAt: 0 };
-  }
-
-  const merged = new Map<string, StoredEncryptedRecord>();
-  for (const r of localRecords) merged.set(r.itemId, r);
-
-  let changed = false;
-  let maxAcceptedUpdatedAt = 0;
-
-  for (const sr of remoteRecords) {
-    const srMeta = await inspectAuthenticatedWebRecord(sr);
-    if (!srMeta) continue;
-
-    const normalized: StoredEncryptedRecord = srMeta.isShred ? { ...sr, deleted: true } : sr;
-    const existing = merged.get(sr.itemId);
-    let take = false;
-    if (!existing) {
-      take = true;
-    } else {
-      const exMeta = await inspectAuthenticatedWebRecord(existing);
-      if (!exMeta) {
-        take = true;
-      } else if (srMeta.innerTs < exMeta.innerTs) {
-        // Anti-rollback: reject older ciphertext and never advance cursor from it
-        continue;
-      } else if (srMeta.innerTs > exMeta.innerTs || (srMeta.isShred && !exMeta.isShred)) {
-        take = true;
-      } else {
-        take = normalized.revision > existing.revision;
-      }
-    }
-
-    if (typeof sr.updatedAt === 'number' && sr.updatedAt > maxAcceptedUpdatedAt) {
-      maxAcceptedUpdatedAt = sr.updatedAt;
-    }
-    if (take) {
-      merged.set(sr.itemId, normalized);
-      changed = true;
-    }
-  }
-
-  return {
-    records: Array.from(merged.values()),
-    changed,
-    maxAcceptedUpdatedAt,
-  };
 }
 
 export async function syncWithZeroKnowledgeServer(
@@ -379,7 +424,7 @@ export async function syncWithZeroKnowledgeServer(
     }
   }
 
-  const mergeRes = await mergeAuthenticatedWebRecords(localRecords, pullRes.items);
+  const mergeRes = await mergeAuthenticatedCloudRecords(localRecords, pullRes.items);
   const nextLastPullSince = Math.max(baseCursor, mergeRes.maxAcceptedUpdatedAt);
   const nextMeta: VaultMeta =
     nextLastPullSince !== (meta.lastPullSince ?? 0)
@@ -434,7 +479,7 @@ export async function restoreFromCloudflareServer(
       ver.token
     );
 
-    const mergeRes = await mergeAuthenticatedWebRecords([], pullRes.items);
+    const mergeRes = await mergeAuthenticatedCloudRecords([], pullRes.items);
     const newMeta: VaultMeta = {
       email,
       saltB64: ch.saltB64,
@@ -473,12 +518,18 @@ export async function changeMasterPasswordAndSync(
   newMasterPassword: string,
   secretKey?: string
 ): Promise<{ meta: VaultMeta; records: StoredEncryptedRecord[]; cloudSynced: boolean }> {
-  // Authenticate with OLD key first so we can push atomic rekey to Cloudflare
+  // Authenticate with OLD key first and sign a fresh rekey challenge before replacing the key ring
+  const baseUrl = meta.serverUrl.replace(/\/+$/, '');
+  const email = meta.email.toLowerCase().trim();
   let oldToken: string | null = null;
+  let currentSignature: string | null = null;
   try {
     oldToken = await authenticateServerSession(meta);
+    const ch = await hardenedPostJson<{ challenge: string }>(`${baseUrl}/api/auth/challenge`, { email }, oldToken);
+    currentSignature = await signAuthChallengeSession(email, ch.challenge);
   } catch {
     oldToken = null;
+    currentSignature = null;
   }
 
   const newSaltB64 = bytesToBase64(randomBytes(32));
@@ -510,11 +561,11 @@ export async function changeMasterPasswordAndSync(
   };
 
   let cloudSynced = false;
-  if (oldToken) {
-    const baseUrl = meta.serverUrl.replace(/\/+$/, '');
+  if (oldToken && currentSignature) {
     await hardenedPostJson(
       `${baseUrl}/api/auth/rekey`,
       {
+        currentSignature,
         newSaltB64,
         newAuthVerifier: res.newAuthVerifier,
         items: nextRecords.map((r) => ({

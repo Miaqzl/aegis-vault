@@ -13,6 +13,8 @@ interface UserRow {
   kdf_params_json: string;
   auth_verifier: string;
   session_version?: number;
+  login_locked?: number;
+  auth_locked_at?: number | null;
   created_at: number;
 }
 
@@ -84,6 +86,11 @@ function constantTimeEqualStr(a: string, b: string): boolean {
   let diff = 0;
   for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ bb[i];
   return diff === 0;
+}
+
+function isUserLoginLocked(user: Pick<UserRow, 'login_locked' | 'auth_locked_at'> | null | undefined): boolean {
+  if (!user) return false;
+  return Boolean(user.login_locked) || (typeof user.auth_locked_at === 'number' && user.auth_locked_at > 0);
 }
 
 function securityHeaders(origin: string): HeadersInit {
@@ -381,6 +388,32 @@ export default {
 
       const user = await env.DB.prepare('SELECT * FROM users WHERE email = ?').bind(email).first<UserRow>();
       if (!user) return jsonResp({ error: 'Account not found' }, 404, allowedOrigin);
+      if (isUserLoginLocked(user)) {
+        // Allow ONLY a surviving non-revoked trusted session (with valid anti-replay signature)
+        // to obtain a re-authentication challenge for /api/auth/rekey; /api/auth/verify remains 423-locked.
+        let trustedSurvivingSession = false;
+        const chAuthHeader = request.headers.get('Authorization');
+        const chSess = await verifySessionToken(chAuthHeader, env.SESSION_SIGNING_SECRET);
+        if (chSess && chSess.uid === user.id) {
+          const curSv = typeof user.session_version === 'number' ? user.session_version : 1;
+          const tokSv = typeof chSess.sv === 'number' ? chSess.sv : 1;
+          if (tokSv >= curSv) {
+            const rawTok = chAuthHeader!.slice(7).trim();
+            trustedSurvivingSession = await verifyAntiReplay(request, rawBody, rawTok, env.DB);
+          }
+        }
+        if (!trustedSurvivingSession) {
+          return jsonResp(
+            {
+              error: 'Account login is locked after security revocation. Rotate credentials via rekey or unlock from a trusted session.',
+              locked: true,
+              lockedAt: user.auth_locked_at ?? null,
+            },
+            423,
+            allowedOrigin
+          );
+        }
+      }
 
       const challenge = randomBase64Url(32);
       const expiresAt = Date.now() + 120_000;
@@ -408,6 +441,17 @@ export default {
       if (!email || !signature) return jsonResp({ error: 'Missing credentials' }, 400, allowedOrigin);
 
       const user = await env.DB.prepare('SELECT * FROM users WHERE email = ?').bind(email).first<UserRow>();
+      if (user && isUserLoginLocked(user)) {
+        return jsonResp(
+          {
+            error: 'Account login is locked after security revocation. Rotate credentials via rekey or unlock from a trusted session.',
+            locked: true,
+            lockedAt: user.auth_locked_at ?? null,
+          },
+          423,
+          allowedOrigin
+        );
+      }
       const ch = await env.DB.prepare('SELECT * FROM auth_challenges WHERE email = ?')
         .bind(email)
         .first<ChallengeRow>();
@@ -441,9 +485,11 @@ export default {
     if (!sess) {
       return jsonResp({ error: 'Unauthorized' }, 401, allowedOrigin);
     }
-    const userSvRow = await env.DB.prepare('SELECT session_version FROM users WHERE id = ?')
+    const userSvRow = await env.DB.prepare(
+      'SELECT session_version, login_locked, auth_locked_at FROM users WHERE id = ?'
+    )
       .bind(sess.uid)
-      .first<{ session_version?: number }>();
+      .first<{ session_version?: number; login_locked?: number; auth_locked_at?: number | null }>();
     const currentSv = typeof userSvRow?.session_version === 'number' ? userSvRow.session_version : 1;
     const tokenSv = typeof sess.sv === 'number' ? sess.sv : 1;
     if (tokenSv < currentSv) {
@@ -458,6 +504,63 @@ export default {
 
     // 4. Atomic Zero-Knowledge Re-Key (master password change)
     if (path === '/api/auth/rekey') {
+      const ua = request.headers.get('User-Agent') ?? 'Unknown Client';
+      const defaultDevLabel = ua.includes('Android')
+        ? 'Android 客户端'
+        : ua.includes('Native')
+          ? 'Windows 电脑端'
+          : '未知客户端';
+      const deviceName =
+        typeof body.deviceName === 'string' && body.deviceName.trim()
+          ? body.deviceName.trim()
+          : defaultDevLabel;
+
+      const currentSignature = typeof body.currentSignature === 'string' ? body.currentSignature : '';
+      if (!currentSignature) {
+        await recordSecurityEvent(
+          env.DB,
+          request,
+          sess.uid,
+          'rekey_fail',
+          deviceName,
+          '主密码重加密被拒绝：缺少当前凭证挑战签名'
+        );
+        return jsonResp({ error: 'Current credential re-authentication required' }, 401, allowedOrigin);
+      }
+
+      const normalizedEmail = sess.email.trim().toLowerCase();
+      const user = await env.DB.prepare('SELECT auth_verifier FROM users WHERE id = ?')
+        .bind(sess.uid)
+        .first<{ auth_verifier: string }>();
+      const ch = await env.DB.prepare('SELECT * FROM auth_challenges WHERE email = ?')
+        .bind(normalizedEmail)
+        .first<ChallengeRow>();
+
+      if (!user || !ch || ch.expires_at < Date.now()) {
+        await recordSecurityEvent(
+          env.DB,
+          request,
+          sess.uid,
+          'rekey_fail',
+          deviceName,
+          '主密码重加密被拒绝：重认证挑战不存在或已过期'
+        );
+        return jsonResp({ error: 'Rekey challenge expired or invalid' }, 401, allowedOrigin);
+      }
+
+      const validCurrentSig = await verifyChallengeResponse(user.auth_verifier, ch.challenge, currentSignature);
+      if (!validCurrentSig) {
+        await recordSecurityEvent(
+          env.DB,
+          request,
+          sess.uid,
+          'rekey_fail',
+          deviceName,
+          '主密码重加密被拒绝：当前凭证挑战签名验证失败'
+        );
+        return jsonResp({ error: 'Invalid current authentication signature' }, 401, allowedOrigin);
+      }
+
       const newSaltB64 = typeof body.newSaltB64 === 'string' ? body.newSaltB64 : '';
       const newAuthVerifier = typeof body.newAuthVerifier === 'string' ? body.newAuthVerifier : '';
       const items = Array.isArray(body.items) ? body.items : [];
@@ -471,9 +574,19 @@ export default {
         }
       }
 
+      // Consume the challenge only after verification and payload validation succeed
+      await env.DB.prepare('DELETE FROM auth_challenges WHERE email = ?').bind(normalizedEmail).run();
+
       const now = Date.now();
-      await env.DB.prepare('UPDATE users SET salt_b64 = ?, auth_verifier = ? WHERE id = ?')
-        .bind(newSaltB64, newAuthVerifier, sess.uid)
+      const nextSv = currentSv + 1;
+      const wasLocked = isUserLoginLocked(userSvRow);
+      await env.DB.prepare(
+        'UPDATE users SET salt_b64 = ?, auth_verifier = ?, session_version = ?, login_locked = 0, auth_locked_at = NULL WHERE id = ?'
+      )
+        .bind(newSaltB64, newAuthVerifier, nextSv, sess.uid)
+        .run();
+      await env.DB.prepare("UPDATE approval_requests SET status = 'denied' WHERE user_id = ? AND status = 'pending'")
+        .bind(sess.uid)
         .run();
       await env.DB.prepare('DELETE FROM vault_items WHERE user_id = ?').bind(sess.uid).run();
 
@@ -485,7 +598,27 @@ export default {
           .bind(sess.uid, item.itemId, JSON.stringify(item.envelope), item.deleted ? 1 : 0, now)
           .run();
       }
-      return jsonResp({ ok: true, count: items.length, serverTime: now }, 200, allowedOrigin);
+
+      await recordSecurityEvent(
+        env.DB,
+        request,
+        sess.uid,
+        'rekey',
+        deviceName,
+        wasLocked
+          ? `主密码重加密完成并解除登录锁定（会话版本升级至 v${nextSv}），所有历史会话已强制失效`
+          : `主密码重加密完成（会话版本升级至 v${nextSv}），所有历史会话已强制失效`
+      );
+
+      const freshToken = await createSessionToken(
+        { uid: sess.uid, email: sess.email, sv: nextSv, exp: now + 1000 * 60 * 60 * 12 },
+        env.SESSION_SIGNING_SECRET
+      );
+      return jsonResp(
+        { ok: true, count: items.length, serverTime: now, sessionVersion: nextSv, loginLocked: false, token: freshToken },
+        200,
+        allowedOrigin
+      );
     }
 
     // 5. Push Encrypted Envelopes (strictly rejects plaintext or mismatched itemId)
@@ -696,12 +829,14 @@ export default {
       );
     }
 
-    // 9. Active Defense: Remote Kill-Switch (Revoke All Other Sessions Immediately)
+    // 9. Active Defense: Remote Kill-Switch (Revoke All Other Sessions & Lock New Logins Immediately)
     if (path === '/api/security/revoke-all') {
+      const now = Date.now();
       const nextSv = currentSv + 1;
-      await env.DB.prepare('UPDATE users SET session_version = ? WHERE id = ?')
-        .bind(nextSv, sess.uid)
+      await env.DB.prepare('UPDATE users SET session_version = ?, login_locked = 1, auth_locked_at = ? WHERE id = ?')
+        .bind(nextSv, now, sess.uid)
         .run();
+      await env.DB.prepare('DELETE FROM auth_challenges WHERE email = ?').bind(sess.email).run();
       await env.DB.prepare("UPDATE approval_requests SET status = 'denied' WHERE user_id = ? AND status = 'pending'")
         .bind(sess.uid)
         .run();
@@ -713,13 +848,31 @@ export default {
         sess.uid,
         'remote_revoke',
         deviceName,
-        `已触发全网远程熔断（会话版本升级至 v${nextSv}），所有其他设备强制踢下线`
+        `已触发全网远程熔断（会话版本升级至 v${nextSv}），所有其他设备强制踢下线并锁定新设备登录`
       );
       const freshToken = await createSessionToken(
-        { uid: sess.uid, email: sess.email, sv: nextSv, exp: Date.now() + 1000 * 60 * 60 * 12 },
+        { uid: sess.uid, email: sess.email, sv: nextSv, exp: now + 1000 * 60 * 60 * 12 },
         env.SESSION_SIGNING_SECRET
       );
-      return jsonResp({ ok: true, sessionVersion: nextSv, token: freshToken }, 200, allowedOrigin);
+      return jsonResp({ ok: true, sessionVersion: nextSv, loginLocked: true, token: freshToken }, 200, allowedOrigin);
+    }
+
+    // 9b. Active Defense: Explicit Authenticated Login Unlock on Surviving Trusted Session
+    if (path === '/api/security/unlock-login') {
+      await env.DB.prepare('UPDATE users SET login_locked = 0, auth_locked_at = NULL WHERE id = ?')
+        .bind(sess.uid)
+        .run();
+      const deviceName =
+        typeof body.deviceName === 'string' && body.deviceName.trim() ? body.deviceName.trim() : 'Android 控制台';
+      await recordSecurityEvent(
+        env.DB,
+        request,
+        sess.uid,
+        'login_unlocked',
+        deviceName,
+        '受信任设备已手动解除账号登录锁定，恢复新设备零知识登录'
+      );
+      return jsonResp({ ok: true, sessionVersion: currentSv, loginLocked: false }, 200, allowedOrigin);
     }
 
     // 10. Active Defense: Fetch Security Audit Event Radar
@@ -732,6 +885,8 @@ export default {
       return jsonResp(
         {
           sessionVersion: currentSv,
+          loginLocked: isUserLoginLocked(userSvRow),
+          authLockedAt: userSvRow?.auth_locked_at ?? null,
           events: (rows.results ?? []).map((e) => ({
             id: e.id,
             eventType: e.event_type,
@@ -759,7 +914,14 @@ export default {
       }
       await recordSecurityEvent(env.DB, request, sess.uid, eventType, deviceName, detail);
       if (eventType === 'duress_triggered') {
-        await env.DB.prepare('UPDATE users SET session_version = session_version + 1 WHERE id = ?')
+        const now = Date.now();
+        await env.DB.prepare(
+          'UPDATE users SET session_version = session_version + 1, login_locked = 1, auth_locked_at = ? WHERE id = ?'
+        )
+          .bind(now, sess.uid)
+          .run();
+        await env.DB.prepare('DELETE FROM auth_challenges WHERE email = ?').bind(sess.email).run();
+        await env.DB.prepare("UPDATE approval_requests SET status = 'denied' WHERE user_id = ? AND status = 'pending'")
           .bind(sess.uid)
           .run();
       }

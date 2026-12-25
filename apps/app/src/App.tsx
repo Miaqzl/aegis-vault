@@ -81,6 +81,7 @@ import {
   type VaultServiceSummary,
 } from './lib/vaultStorage';
 import { SecureKeypad } from './components/SecureKeypad';
+import { FormField } from './components/FormField';
 
 type NavTab = 'all' | 'favorites' | 'login' | 'card' | 'note' | 'trash' | 'shield' | 'generator';
 
@@ -176,6 +177,9 @@ export const App: React.FC = () => {
   const csvInputRef = useRef<HTMLInputElement | null>(null);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const privacyRestoreBtnRef = useRef<HTMLButtonElement | null>(null);
+  const prevFocusedElRef = useRef<HTMLElement | null>(null);
+  const wasPrivacyBlurredRef = useRef(false);
 
   // Breach check (k-Anonymity) & Shamir restore helper states
   const [breachBusy, setBreachBusy] = useState(false);
@@ -229,13 +233,26 @@ export const App: React.FC = () => {
   // Privacy Blur Curtain when window loses focus
   useEffect(() => {
     if (!unlocked) return;
+    const saveFocusedElement = () => {
+      if (wasPrivacyBlurredRef.current || prevFocusedElRef.current) return;
+      const activeEl = document.activeElement;
+      if (
+        activeEl instanceof HTMLElement &&
+        activeEl !== document.body &&
+        activeEl !== document.documentElement
+      ) {
+        prevFocusedElRef.current = activeEl;
+      }
+    };
     const onBlur = () => {
+      saveFocusedElement();
       setPrivacyBlurred(true);
       setJitRevealed(null);
     };
     const onFocus = () => setPrivacyBlurred(false);
     const onVis = () => {
       if (document.hidden) {
+        saveFocusedElement();
         setPrivacyBlurred(true);
         setJitRevealed(null);
       } else {
@@ -251,6 +268,25 @@ export const App: React.FC = () => {
       document.removeEventListener('visibilitychange', onVis);
     };
   }, [unlocked]);
+
+  // Manage focus when privacy curtain opens or closes
+  useEffect(() => {
+    if (privacyBlurred) {
+      wasPrivacyBlurredRef.current = true;
+      privacyRestoreBtnRef.current?.focus();
+    } else if (wasPrivacyBlurredRef.current) {
+      wasPrivacyBlurredRef.current = false;
+      const prevEl = prevFocusedElRef.current;
+      prevFocusedElRef.current = null;
+      if (unlocked) {
+        if (prevEl && prevEl.isConnected && !prevEl.hasAttribute('disabled')) {
+          prevEl.focus();
+        } else {
+          searchInputRef.current?.focus();
+        }
+      }
+    }
+  }, [privacyBlurred, unlocked]);
 
   const lockVault = useCallback(async () => {
     await lockCryptoSession();
@@ -505,7 +541,7 @@ export const App: React.FC = () => {
 
   // Global keyboard shortcuts: Ctrl+K search, ArrowUp/Down list nav, Ctrl+Shift+C silent Rust copy
   useEffect(() => {
-    if (!unlocked) return;
+    if (!unlocked || privacyBlurred) return;
     const onShortcut = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const inInput = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
@@ -522,7 +558,7 @@ export const App: React.FC = () => {
           e.preventDefault();
           const rec = records.find((r) => r.itemId === selectedService.id && !r.deleted);
           if (rec) {
-            copyAccountFieldDirect(rec.envelope, selectedAccount.id, 'password', 20)
+            copyAccountFieldDirect(rec.envelope, rec.itemId, selectedAccount.id, 'password', 20)
               .then(() => showToastMsg('⚡ 快捷键已触发 Rust 直写复制密码（20秒后自毁）'))
               .catch(() => {});
           }
@@ -547,7 +583,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onShortcut);
     return () => window.removeEventListener('keydown', onShortcut);
-  }, [unlocked, activeTab, editing, filteredServices, selectedServiceId, selectedService, selectedAccount, records, showToastMsg]);
+  }, [unlocked, privacyBlurred, activeTab, editing, filteredServices, selectedServiceId, selectedService, selectedAccount, records, showToastMsg]);
 
   const handleJitReveal = async () => {
     if (!selectedService || !selectedAccount) return;
@@ -575,7 +611,7 @@ export const App: React.FC = () => {
     if (!rec) return;
     try {
       if (field === 'password' || field === 'username') {
-        await copyAccountFieldDirect(rec.envelope, selectedAccount.id, field, 20);
+        await copyAccountFieldDirect(rec.envelope, rec.itemId, selectedAccount.id, field, 20);
         showToastMsg(
           field === 'password'
             ? '🛡️ Rust 原生直写剪贴板（明文未进 JS 内存，20秒后自毁）'
@@ -777,11 +813,11 @@ export const App: React.FC = () => {
         ...meta,
         serverUrl: nextServerUrl,
         autoSync,
-        lastPullSince: serverChanged ? 0 : meta.lastPullSince,
+        lastPullSince: 0,
       };
       saveVaultMeta(updatedMeta);
       setMeta(updatedMeta);
-      const res = await syncWithZeroKnowledgeServer(updatedMeta, records, { forceFullPull: serverChanged });
+      const res = await syncWithZeroKnowledgeServer(updatedMeta, records, { forceFullPull: true });
       setMeta(res.meta);
       setRecords(res.records);
       if (res.changed || serverChanged) {
@@ -987,34 +1023,38 @@ export const App: React.FC = () => {
 
           <form onSubmit={handleSetupOrUnlock} autoComplete="off">
             {!meta && (
-              <div className="field-group">
-                <label className="field-label">账号标识（用于 Cloudflare 云同步）</label>
-                <input
-                  className="apple-input"
-                  type="email"
-                  autoComplete="off"
-                  spellCheck={false}
-                  placeholder="name@example.com"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  required
-                />
-              </div>
+              <FormField label="账号标识（用于 Cloudflare 云同步）">
+                {(id) => (
+                  <input
+                    id={id}
+                    className="apple-input"
+                    type="email"
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder="name@example.com"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    required
+                  />
+                )}
+              </FormField>
             )}
 
             {!meta && setupMode === 'restore' && (
-              <div className="field-group">
-                <label className="field-label">Cloudflare 同步服务器地址</label>
-                <input
-                  className="apple-input mono"
-                  type="url"
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={serverUrl}
-                  onChange={(e) => setServerUrl(e.target.value)}
-                  required
-                />
-              </div>
+              <FormField label="Cloudflare 同步服务器地址">
+                {(id) => (
+                  <input
+                    id={id}
+                    className="apple-input mono"
+                    type="url"
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={serverUrl}
+                    onChange={(e) => setServerUrl(e.target.value)}
+                    required
+                  />
+                )}
+              </FormField>
             )}
 
             {usingDpapiUnlock ? (
@@ -1029,92 +1069,105 @@ export const App: React.FC = () => {
                   手动输入
                 </button>
               </div>
-            ) : (
+            ) : !meta && setupMode === 'create' ? (
               <div className="field-group">
                 <div className="field-label">
                   <span>256-bit Secret Key（本地根密钥）</span>
-                  {!meta && setupMode === 'create' && (
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      style={{ padding: '2px 8px', fontSize: 11 }}
-                      onClick={() => downloadEmergencyKit()}
-                    >
-                      <Download size={12} /> 导出恢复卡
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ padding: '2px 8px', fontSize: 11 }}
+                    onClick={() => downloadEmergencyKit()}
+                  >
+                    <Download size={12} /> 导出恢复卡
+                  </button>
                 </div>
-                {!meta && setupMode === 'create' ? (
-                  <div className="secret-key-box mono">
-                    <span>{secretKey}</span>
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      style={{ padding: '4px 8px' }}
-                      onClick={() => {
-                        copySecretProtected(secretKey, 20);
-                        showToastMsg('📋 已复制 Secret Key（20秒后清空剪贴板）');
-                      }}
-                    >
-                      <Copy size={13} />
-                    </button>
-                  </div>
-                ) : (
-                  <input
-                    className="apple-input mono"
-                    type="password"
-                    autoComplete="off"
-                    spellCheck={false}
-                    placeholder="A3-XXXXXX-XXXXXX-..."
-                    value={secretKey}
-                    onChange={(e) => setSecretKey(e.target.value)}
-                    required
-                  />
-                )}
-                {!meta && setupMode === 'restore' && (
-                  <details style={{ marginTop: 6, fontSize: 12, color: 'var(--text-secondary)' }}>
-                    <summary style={{ cursor: 'pointer', fontWeight: 600 }}>用 2 份 Shamir 恢复碎片还原 Secret Key</summary>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 6 }}>
-                      <input
-                        className="apple-input mono"
-                        style={{ fontSize: 11, padding: '7px 10px' }}
-                        placeholder="碎片 A (AEGIS-SHARD-1OF3-...)"
-                        value={restoreShardA}
-                        onChange={(e) => setRestoreShardA(e.target.value)}
-                      />
-                      <input
-                        className="apple-input mono"
-                        style={{ fontSize: 11, padding: '7px 10px' }}
-                        placeholder="碎片 B (AEGIS-SHARD-2OF3-...)"
-                        value={restoreShardB}
-                        onChange={(e) => setRestoreShardB(e.target.value)}
-                      />
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        onClick={() => {
-                          try {
-                            const sk = combineShamirShares([restoreShardA, restoreShardB]);
-                            setSecretKey(sk);
-                            setRestoreShardA('');
-                            setRestoreShardB('');
-                            showToastMsg('✅ 已从 2 份碎片还原出 Secret Key 并自动填入');
-                          } catch (err) {
-                            showToastMsg(err instanceof Error ? err.message : '碎片无效');
-                          }
-                        }}
-                      >
-                        还原并填入 Secret Key
-                      </button>
-                    </div>
-                  </details>
-                )}
+                <div className="secret-key-box mono">
+                  <span>{secretKey}</span>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ padding: '4px 8px' }}
+                    onClick={() => {
+                      copySecretProtected(secretKey, 20);
+                      showToastMsg('📋 已复制 Secret Key（20秒后清空剪贴板）');
+                    }}
+                  >
+                    <Copy size={13} />
+                  </button>
+                </div>
               </div>
+            ) : (
+              <FormField label="256-bit Secret Key（本地根密钥）">
+                {(id) => (
+                  <>
+                    <input
+                      id={id}
+                      className="apple-input mono"
+                      type="password"
+                      autoComplete="off"
+                      spellCheck={false}
+                      placeholder="A3-XXXXXX-XXXXXX-..."
+                      value={secretKey}
+                      onChange={(e) => setSecretKey(e.target.value)}
+                      required
+                    />
+                    {!meta && setupMode === 'restore' && (
+                      <details style={{ marginTop: 6, fontSize: 12, color: 'var(--text-secondary)' }}>
+                        <summary style={{ cursor: 'pointer', fontWeight: 600 }}>用 2 份 Shamir 恢复碎片还原 Secret Key</summary>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 6 }}>
+                          <FormField label="恢复碎片 A" hideLabel bare>
+                            {(shardAId) => (
+                              <input
+                                id={shardAId}
+                                className="apple-input mono"
+                                style={{ fontSize: 11, padding: '7px 10px' }}
+                                placeholder="碎片 A (AEGIS-SHARD-1OF3-...)"
+                                value={restoreShardA}
+                                onChange={(e) => setRestoreShardA(e.target.value)}
+                              />
+                            )}
+                          </FormField>
+                          <FormField label="恢复碎片 B" hideLabel bare>
+                            {(shardBId) => (
+                              <input
+                                id={shardBId}
+                                className="apple-input mono"
+                                style={{ fontSize: 11, padding: '7px 10px' }}
+                                placeholder="碎片 B (AEGIS-SHARD-2OF3-...)"
+                                value={restoreShardB}
+                                onChange={(e) => setRestoreShardB(e.target.value)}
+                              />
+                            )}
+                          </FormField>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => {
+                              try {
+                                const sk = combineShamirShares([restoreShardA, restoreShardB]);
+                                setSecretKey(sk);
+                                setRestoreShardA('');
+                                setRestoreShardB('');
+                                showToastMsg('✅ 已从 2 份碎片还原出 Secret Key 并自动填入');
+                              } catch (err) {
+                                showToastMsg(err instanceof Error ? err.message : '碎片无效');
+                              }
+                            }}
+                          >
+                            还原并填入 Secret Key
+                          </button>
+                        </div>
+                      </details>
+                    )}
+                  </>
+                )}
+              </FormField>
             )}
 
-            <div className="field-group">
-              <div className="field-label">
-                <span>主密码（Master Password）</span>
+            <FormField
+              label="主密码（Master Password）"
+              actions={
                 <button
                   type="button"
                   className="btn-secondary"
@@ -1123,24 +1176,30 @@ export const App: React.FC = () => {
                 >
                   <Keyboard size={12} /> {showKeypad ? '收起安全键盘' : '防Hook安全键盘'}
                 </button>
-              </div>
-              <input
-                className="apple-input"
-                type="password"
-                autoComplete="off"
-                spellCheck={false}
-                placeholder="至少 8 位强密码"
-                value={masterPassword}
-                onChange={(e) => setMasterPassword(e.target.value)}
-                required
-              />
-              {showKeypad && (
-                <SecureKeypad
-                  onChar={(ch) => setMasterPassword((p) => p + ch)}
-                  onBackspace={() => setMasterPassword((p) => p.slice(0, -1))}
-                />
+              }
+            >
+              {(id) => (
+                <>
+                  <input
+                    id={id}
+                    className="apple-input"
+                    type="password"
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder="至少 8 位强密码"
+                    value={masterPassword}
+                    onChange={(e) => setMasterPassword(e.target.value)}
+                    required
+                  />
+                  {showKeypad && (
+                    <SecureKeypad
+                      onChar={(ch) => setMasterPassword((p) => p + ch)}
+                      onBackspace={() => setMasterPassword((p) => p.slice(0, -1))}
+                    />
+                  )}
+                </>
               )}
-            </div>
+            </FormField>
 
             {isTauriRuntime() && !usingDpapiUnlock && (
               <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--text-secondary)', marginBottom: 14 }}>
@@ -1210,16 +1269,45 @@ export const App: React.FC = () => {
       <input ref={backupInputRef} type="file" accept=".aegis,.json" style={{ display: 'none' }} onChange={handleImportColdBackup} />
 
       {privacyBlurred && (
-        <div className="privacy-curtain" onClick={() => setPrivacyBlurred(false)}>
-          <Shield size={44} color="var(--accent)" />
-          <div style={{ fontSize: 18, fontWeight: 700 }}>防窥屏隐私保护已激活</div>
-          <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-            窗口失焦已自动清除明文显示并模糊界面，点击恢复
-          </div>
+        <div
+          className="privacy-curtain"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="privacy-curtain-title"
+          aria-describedby="privacy-curtain-desc"
+          onClick={() => setPrivacyBlurred(false)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' || e.key === 'Enter') {
+              e.preventDefault();
+              setPrivacyBlurred(false);
+            } else if (e.key === 'Tab') {
+              e.preventDefault();
+              privacyRestoreBtnRef.current?.focus();
+            }
+          }}
+        >
+          <Shield size={44} color="var(--accent)" aria-hidden="true" />
+          <h2 id="privacy-curtain-title" style={{ fontSize: 18, fontWeight: 700 }}>
+            防窥屏隐私保护已激活
+          </h2>
+          <p id="privacy-curtain-desc" style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+            窗口失焦已自动清除明文显示并模糊界面，点击按钮或按 Esc / Enter 恢复
+          </p>
+          <button
+            ref={privacyRestoreBtnRef}
+            type="button"
+            className="btn-primary privacy-curtain-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              setPrivacyBlurred(false);
+            }}
+          >
+            恢复显示
+          </button>
         </div>
       )}
 
-      <div className="app-layout">
+      <div className="app-layout" inert={privacyBlurred}>
         <aside className="sidebar">
           <div className="sidebar-header">
             <div className="sidebar-brand">
@@ -1289,12 +1377,17 @@ export const App: React.FC = () => {
             <div className="list-toolbar">
               <div className="search-box">
                 <Search size={14} color="var(--text-tertiary)" />
-                <input
-                  ref={searchInputRef}
-                  placeholder="搜服务名、账号、标签..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                />
+                <FormField label="搜索服务名、账号、标签" hideLabel bare>
+                  {(id) => (
+                    <input
+                      id={id}
+                      ref={searchInputRef}
+                      placeholder="搜服务名、账号、标签..."
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                    />
+                  )}
+                </FormField>
                 <span className="kbd-hint">Ctrl K</span>
               </div>
               <button
@@ -1359,13 +1452,17 @@ export const App: React.FC = () => {
               <div className="inset-card">
                 <div className="inset-row">
                   <div>
-                    <div className="inset-row-label">Cloudflare 零知识同步地址</div>
-                    <input
-                      className="apple-input mono"
-                      style={{ marginTop: 4, width: 380, maxWidth: '100%' }}
-                      value={serverUrl}
-                      onChange={(e) => setServerUrl(e.target.value)}
-                    />
+                    <FormField label="Cloudflare 零知识同步地址" labelClassName="inset-row-label" bare>
+                      {(id) => (
+                        <input
+                          id={id}
+                          className="apple-input mono"
+                          style={{ marginTop: 4, width: 380, maxWidth: '100%' }}
+                          value={serverUrl}
+                          onChange={(e) => setServerUrl(e.target.value)}
+                        />
+                      )}
+                    </FormField>
                   </div>
                   <div style={{ display: 'flex', gap: 8 }}>
                     <button className="btn-secondary" onClick={handleSync} disabled={syncing}>
@@ -1505,25 +1602,35 @@ export const App: React.FC = () => {
                 <div className="inset-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 10 }}>
                   <div style={{ fontWeight: 700, fontSize: 14 }}>修改主密码（Rust 全库重加密 + 原子更新 Cloudflare）</div>
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                    <input
-                      className="apple-input"
-                      style={{ flex: 1, minWidth: 200 }}
-                      type="password"
-                      autoComplete="off"
-                      placeholder="输入新主密码（至少 8 位）"
-                      value={rekeyNewPw}
-                      onChange={(e) => setRekeyNewPw(e.target.value)}
-                    />
+                    <FormField label="新主密码（至少 8 位）" hideLabel bare>
+                      {(id) => (
+                        <input
+                          id={id}
+                          className="apple-input"
+                          style={{ flex: 1, minWidth: 200 }}
+                          type="password"
+                          autoComplete="off"
+                          placeholder="输入新主密码（至少 8 位）"
+                          value={rekeyNewPw}
+                          onChange={(e) => setRekeyNewPw(e.target.value)}
+                        />
+                      )}
+                    </FormField>
                     {!hasDpapiKey && (
-                      <input
-                        className="apple-input mono"
-                        style={{ flex: 1, minWidth: 200 }}
-                        type="password"
-                        autoComplete="off"
-                        placeholder="输入您的 256-bit Secret Key"
-                        value={rekeyManualSk}
-                        onChange={(e) => setRekeyManualSk(e.target.value)}
-                      />
+                      <FormField label="256-bit Secret Key" hideLabel bare>
+                        {(id) => (
+                          <input
+                            id={id}
+                            className="apple-input mono"
+                            style={{ flex: 1, minWidth: 200 }}
+                            type="password"
+                            autoComplete="off"
+                            placeholder="输入您的 256-bit Secret Key"
+                            value={rekeyManualSk}
+                            onChange={(e) => setRekeyManualSk(e.target.value)}
+                          />
+                        )}
+                      </FormField>
                     )}
                     <button className="btn-primary" style={{ width: 'auto', padding: '10px 16px' }} type="submit" disabled={rekeyBusy}>
                       <KeyRound size={14} /> {rekeyBusy ? '重加密中...' : '全库重加密'}
@@ -1634,26 +1741,30 @@ export const App: React.FC = () => {
                   </span>
                 </div>
                 <div className="inset-row">
-                  <span>长度：{genLen}</span>
-                  <input
-                    type="range"
-                    min={10}
-                    max={48}
-                    value={genLen}
-                    onChange={(e) => {
-                      const next = Number(e.target.value);
-                      setGenLen(next);
-                      setGenPreview(
-                        generatePassword({
-                          length: next,
-                          uppercase: genUpper,
-                          lowercase: genLower,
-                          numbers: genNum,
-                          symbols: genSym,
-                        })
-                      );
-                    }}
-                  />
+                  <FormField label={`长度：${genLen}`} bare>
+                    {(id) => (
+                      <input
+                        id={id}
+                        type="range"
+                        min={10}
+                        max={48}
+                        value={genLen}
+                        onChange={(e) => {
+                          const next = Number(e.target.value);
+                          setGenLen(next);
+                          setGenPreview(
+                            generatePassword({
+                              length: next,
+                              uppercase: genUpper,
+                              lowercase: genLower,
+                              numbers: genNum,
+                              symbols: genSym,
+                            })
+                          );
+                        }}
+                      />
+                    )}
+                  </FormField>
                 </div>
                 <div className="inset-row">
                   <label><input type="checkbox" checked={genUpper} onChange={(e) => setGenUpper(e.target.checked)} /> 大写</label>
@@ -1678,66 +1789,76 @@ export const App: React.FC = () => {
               </div>
 
               <div className="inset-card" style={{ padding: 18 }}>
-                <div className="field-group">
-                  <label className="field-label">服务分类</label>
-                  <select
-                    className="apple-input"
-                    value={form.category}
-                    onChange={(e) => setForm({ ...form, category: e.target.value as ItemCategory })}
-                  >
-                    <option value="login">网站与应用</option>
-                    <option value="card">银行卡</option>
-                    <option value="note">安全笔记</option>
-                  </select>
-                </div>
-                <div className="field-group">
-                  <label className="field-label">网站 / 软件名称 *</label>
-                  <input
-                    className="apple-input"
-                    autoComplete="off"
-                    placeholder="例如：GitHub / Google / Steam / 招商银行"
-                    value={form.title}
-                    onChange={(e) => setForm({ ...form, title: e.target.value })}
-                    required
-                  />
-                </div>
-                <div className="field-group">
-                  <label className="field-label">网站地址 (URL)</label>
-                  <input
-                    className="apple-input"
-                    autoComplete="off"
-                    placeholder="https://"
-                    value={form.url}
-                    onChange={(e) => setForm({ ...form, url: e.target.value })}
-                  />
-                </div>
+                <FormField label="服务分类">
+                  {(id) => (
+                    <select
+                      id={id}
+                      className="apple-input"
+                      value={form.category}
+                      onChange={(e) => setForm({ ...form, category: e.target.value as ItemCategory })}
+                    >
+                      <option value="login">网站与应用</option>
+                      <option value="card">银行卡</option>
+                      <option value="note">安全笔记</option>
+                    </select>
+                  )}
+                </FormField>
+                <FormField label="网站 / 软件名称 *">
+                  {(id) => (
+                    <input
+                      id={id}
+                      className="apple-input"
+                      autoComplete="off"
+                      placeholder="例如：GitHub / Google / Steam / 招商银行"
+                      value={form.title}
+                      onChange={(e) => setForm({ ...form, title: e.target.value })}
+                      required
+                    />
+                  )}
+                </FormField>
+                <FormField label="网站地址 (URL)">
+                  {(id) => (
+                    <input
+                      id={id}
+                      className="apple-input"
+                      autoComplete="off"
+                      placeholder="https://"
+                      value={form.url}
+                      onChange={(e) => setForm({ ...form, url: e.target.value })}
+                    />
+                  )}
+                </FormField>
 
                 <hr style={{ border: 'none', borderTop: '1px solid var(--border-subtle)', margin: '14px 0' }} />
 
-                <div className="field-group">
-                  <label className="field-label">子账户标签 *</label>
-                  <input
-                    className="apple-input"
-                    autoComplete="off"
-                    placeholder="例如：主力号 / 工作号 / 美区小号"
-                    value={form.label}
-                    onChange={(e) => setForm({ ...form, label: e.target.value })}
-                    required
-                  />
-                </div>
-                <div className="field-group">
-                  <label className="field-label">用户名 / 邮箱 / 卡号</label>
-                  <input
-                    className="apple-input"
-                    autoComplete="off"
-                    spellCheck={false}
-                    value={form.username}
-                    onChange={(e) => setForm({ ...form, username: e.target.value })}
-                  />
-                </div>
-                <div className="field-group">
-                  <div className="field-label">
-                    <span>密码 / 安全码</span>
+                <FormField label="子账户标签 *">
+                  {(id) => (
+                    <input
+                      id={id}
+                      className="apple-input"
+                      autoComplete="off"
+                      placeholder="例如：主力号 / 工作号 / 美区小号"
+                      value={form.label}
+                      onChange={(e) => setForm({ ...form, label: e.target.value })}
+                      required
+                    />
+                  )}
+                </FormField>
+                <FormField label="用户名 / 邮箱 / 卡号">
+                  {(id) => (
+                    <input
+                      id={id}
+                      className="apple-input"
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={form.username}
+                      onChange={(e) => setForm({ ...form, username: e.target.value })}
+                    />
+                  )}
+                </FormField>
+                <FormField
+                  label="密码 / 安全码"
+                  actions={
                     <div style={{ display: 'flex', gap: 6 }}>
                       <button
                         type="button"
@@ -1767,32 +1888,40 @@ export const App: React.FC = () => {
                         <Sparkles size={11} /> 随机强密码
                       </button>
                     </div>
-                  </div>
-                  <input
-                    className="apple-input mono"
-                    autoComplete="off"
-                    spellCheck={false}
-                    value={form.password}
-                    onChange={(e) => setForm({ ...form, password: e.target.value })}
-                  />
-                  {showEditKeypad && (
-                    <SecureKeypad
-                      onChar={(ch) => setForm((f) => ({ ...f, password: f.password + ch }))}
-                      onBackspace={() => setForm((f) => ({ ...f, password: f.password.slice(0, -1) }))}
+                  }
+                >
+                  {(id) => (
+                    <>
+                      <input
+                        id={id}
+                        className="apple-input mono"
+                        autoComplete="off"
+                        spellCheck={false}
+                        value={form.password}
+                        onChange={(e) => setForm({ ...form, password: e.target.value })}
+                      />
+                      {showEditKeypad && (
+                        <SecureKeypad
+                          onChar={(ch) => setForm((f) => ({ ...f, password: f.password + ch }))}
+                          onBackspace={() => setForm((f) => ({ ...f, password: f.password.slice(0, -1) }))}
+                        />
+                      )}
+                    </>
+                  )}
+                </FormField>
+                <FormField label="2FA TOTP 密钥（Base32，可选）">
+                  {(id) => (
+                    <input
+                      id={id}
+                      className="apple-input mono"
+                      autoComplete="off"
+                      spellCheck={false}
+                      placeholder="JBSWY3DPEHPK3PXP"
+                      value={form.totpSecret}
+                      onChange={(e) => setForm({ ...form, totpSecret: e.target.value })}
                     />
                   )}
-                </div>
-                <div className="field-group">
-                  <label className="field-label">2FA TOTP 密钥（Base32，可选）</label>
-                  <input
-                    className="apple-input mono"
-                    autoComplete="off"
-                    spellCheck={false}
-                    placeholder="JBSWY3DPEHPK3PXP"
-                    value={form.totpSecret}
-                    onChange={(e) => setForm({ ...form, totpSecret: e.target.value })}
-                  />
-                </div>
+                </FormField>
 
                 {/* 自定义加密字段 */}
                 <div className="field-group">
@@ -1814,28 +1943,38 @@ export const App: React.FC = () => {
                   </div>
                   {form.customFields.map((cf, idx) => (
                     <div key={idx} style={{ display: 'flex', gap: 6, marginBottom: 6 }}>
-                      <input
-                        className="apple-input"
-                        style={{ width: '38%' }}
-                        placeholder="字段名"
-                        value={cf.key}
-                        onChange={(e) => {
-                          const next = [...form.customFields];
-                          next[idx] = { ...next[idx], key: e.target.value };
-                          setForm({ ...form, customFields: next });
-                        }}
-                      />
-                      <input
-                        className="apple-input mono"
-                        style={{ flex: 1 }}
-                        placeholder="字段值（加密保存）"
-                        value={cf.value}
-                        onChange={(e) => {
-                          const next = [...form.customFields];
-                          next[idx] = { ...next[idx], value: e.target.value };
-                          setForm({ ...form, customFields: next });
-                        }}
-                      />
+                      <FormField label={`自定义字段 ${idx + 1} 名称`} hideLabel bare>
+                        {(id) => (
+                          <input
+                            id={id}
+                            className="apple-input"
+                            style={{ width: '38%' }}
+                            placeholder="字段名"
+                            value={cf.key}
+                            onChange={(e) => {
+                              const next = [...form.customFields];
+                              next[idx] = { ...next[idx], key: e.target.value };
+                              setForm({ ...form, customFields: next });
+                            }}
+                          />
+                        )}
+                      </FormField>
+                      <FormField label={`自定义字段 ${idx + 1} 值`} hideLabel bare>
+                        {(id) => (
+                          <input
+                            id={id}
+                            className="apple-input mono"
+                            style={{ flex: 1 }}
+                            placeholder="字段值（加密保存）"
+                            value={cf.value}
+                            onChange={(e) => {
+                              const next = [...form.customFields];
+                              next[idx] = { ...next[idx], value: e.target.value };
+                              setForm({ ...form, customFields: next });
+                            }}
+                          />
+                        )}
+                      </FormField>
                       <button
                         type="button"
                         className="btn-danger"
@@ -1852,14 +1991,16 @@ export const App: React.FC = () => {
                   ))}
                 </div>
 
-                <div className="field-group">
-                  <label className="field-label">该账户备注</label>
-                  <textarea
-                    className="apple-textarea"
-                    value={form.notes}
-                    onChange={(e) => setForm({ ...form, notes: e.target.value })}
-                  />
-                </div>
+                <FormField label="该账户备注">
+                  {(id) => (
+                    <textarea
+                      id={id}
+                      className="apple-textarea"
+                      value={form.notes}
+                      onChange={(e) => setForm({ ...form, notes: e.target.value })}
+                    />
+                  )}
+                </FormField>
                 <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
                   <input
                     type="checkbox"
@@ -2096,7 +2237,7 @@ export const App: React.FC = () => {
         </main>
       </div>
 
-      <nav className="mobile-tabbar">
+      <nav className="mobile-tabbar" inert={privacyBlurred}>
         <button className={`mobile-tab ${activeTab === 'all' ? 'active' : ''}`} onClick={() => setActiveTab('all')}>
           <KeyRound size={18} /> 服务
         </button>
