@@ -1,0 +1,315 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- App & Manifest -->
+    <string name="app_name">AegisVault Pro</string>
+    <string name="autofill_service_label">AegisVault Pro 自动填充</string>
+    <string name="autofill_credential_fallback">AegisVault 凭证</string>
+
+    <!-- Common Actions & Labels -->
+    <string name="action_copy">复制</string>
+    <string name="action_copy_all">复制全文</string>
+    <string name="action_close">关闭</string>
+    <string name="action_refresh">刷新</string>
+    <string name="action_sync">同步</string>
+    <string name="action_edit">编辑</string>
+    <string name="action_delete">删除</string>
+    <string name="action_fix">修复</string>
+    <string name="action_reject">拒绝</string>
+    <string name="action_reset_default">恢复默认</string>
+    <string name="action_save_and_sync">保存并同步</string>
+    <string name="action_add_item">新建条目</string>
+    <string name="action_open_url">打开网址</string>
+    <string name="action_large_type">大字模式</string>
+    <string name="action_generate_random">随机生成</string>
+    <string name="action_remove_field">删除字段</string>
+    <string name="action_add_field">+ 添加字段</string>
+
+    <!-- Theme Seeds -->
+    <string name="theme_seed_pure_white">纯净白</string>
+    <string name="theme_seed_dynamic">系统动态</string>
+    <string name="theme_seed_ocean">晴空蓝</string>
+    <string name="theme_seed_indigo">星暮紫</string>
+    <string name="theme_seed_sage">青竹绿</string>
+    <string name="theme_seed_terracotta">暖砂棕</string>
+
+    <!-- Relative Time -->
+    <string name="time_not_synced">尚未同步</string>
+    <string name="time_just_now">刚刚</string>
+    <string name="time_seconds_ago">%1$d 秒前</string>
+    <string name="time_minutes_ago">%1$d 分钟前</string>
+    <string name="time_hours_ago">%1$d 小时前</string>
+
+    <!-- Motion / Banners / Overlays -->
+    <string name="totp_code_label">动态 2FA 验证码</string>
+    <string name="clipboard_banner_countdown">已安全复制 · %1$ds 后自动清空</string>
+    <string name="clipboard_clear_now">立即清空</string>
+    <string name="clipboard_cleared_toast">已立即清空剪贴板</string>
+    <string name="clipboard_copied_toast">已复制 %1$s（20s 后自动清空）</string>
+    <string name="large_type_title">大字模式</string>
+
+    <!-- Password Strength & Crack Time -->
+    <string name="strength_very_weak">极弱</string>
+    <string name="strength_weak">较弱</string>
+    <string name="strength_fair">一般</string>
+    <string name="strength_strong">强</string>
+    <string name="strength_very_strong">极强</string>
+    <string name="crack_time_seconds">数秒内</string>
+    <string name="crack_time_hours">数小时内</string>
+    <string name="crack_time_months_years">数月至数年</string>
+    <string name="crack_time_centuries">数百年</string>
+    <string name="crack_time_millions_years">数百万年以上</string>
+
+    <!-- Auth & Quick Unlock -->
+    <string name="auth_subtitle">端到端加密的私人密码库</string>
+    <string name="auth_tab_signin">登录已有账号</string>
+    <string name="auth_tab_register">注册新账号</string>
+    <string name="auth_email_label">账号邮箱</string>
+    <string name="auth_secret_key_label">安全密钥 Secret Key（请务必备份）</string>
+    <string name="auth_master_password_label">主密码（至少 8 位）</string>
+    <string name="auth_server_toggle_show">自定义同步服务器地址</string>
+    <string name="auth_server_toggle_hide">收起自定义服务器地址</string>
+    <string name="auth_server_label">自定义同步服务器地址（支持自托管 / 云端）</string>
+    <string name="auth_validation_missing">请填写邮箱、安全密钥与至少 8 位主密码</string>
+    <string name="auth_register_success">账号注册并同步成功！</string>
+    <string name="auth_offline_unlocked">当前离线，已解密本地加密缓存（联网后自动同步）</string>
+    <string name="auth_offline_invalid_credentials">主密码或安全密钥不正确（离线校验失败）</string>
+    <string name="auth_btn_registering">正在注册并初始化加密...</string>
+    <string name="auth_btn_unlocking">正在解密密码库...</string>
+    <string name="auth_btn_register">注册账号并进入</string>
+    <string name="auth_btn_signin">登录并同步密码库</string>
+    <string name="auth_clear_local_btn">清除本机已存账号 / 切换账号</string>
+    <string name="auth_clear_local_toast">已清除本机保存的账号与设备密钥</string>
+
+    <string name="quick_unlock_ready">本机加密会话已就绪</string>
+    <string name="quick_unlock_prompt_title_hw">设备身份验证解锁</string>
+    <string name="quick_unlock_prompt_title_bio">扫脸 / 锁屏密码解锁 AegisVault</string>
+    <string name="quick_unlock_prompt_subtitle">验证身份以解锁本机保存的会话</string>
+    <string name="quick_unlock_btn_bio">扫脸 / 锁屏密码解锁</string>
+    <string name="quick_unlock_btn_direct">一键进入密码库</string>
+    <string name="quick_unlock_switch_account">改用主密码登录 / 切换账号</string>
+    <string name="auth_err_local_cred_unavailable">本机安全凭证不可用，请使用主密码登录</string>
+    <string name="auth_err_biometric_unavailable">当前设备未设置生物识别或锁屏密码，请先在系统安全设置中开启</string>
+    <string name="auth_err_verify_failed">身份验证未通过：%1$s</string>
+    <string name="auth_session_revoked_default">当前会话已被远程熔断吊销，已擦除内存密钥并锁定密码库</string>
+    <string name="auth_account_locked_renew">账号已处于安全锁定状态，无法自动续期，请先在受信任设备解除锁定或修改主密码</string>
+    <string name="auth_account_locked_bg">账号已处于安全锁定状态，已停止后台同步并锁定密码库</string>
+
+    <!-- Bottom Navigation -->
+    <string name="nav_vault">密码库</string>
+    <string name="nav_approve">批准</string>
+    <string name="nav_security">安全</string>
+    <string name="nav_generator">生成</string>
+    <string name="nav_settings">设置</string>
+
+    <!-- Vault Tab -->
+    <string name="vault_offline_banner">离线加密缓存模式 · 联网后自动双向同步</string>
+    <string name="vault_search_placeholder">搜索密码、银行卡、安全笔记...</string>
+    <string name="vault_sync_success">已从服务器同步 %1$d 条加密记录</string>
+    <string name="vault_sync_failed_offline">同步失败（当前显示离线加密缓存）：%1$s</string>
+    <string name="vault_cat_all">全部</string>
+    <string name="vault_cat_login">登录</string>
+    <string name="vault_cat_card">银行卡</string>
+    <string name="vault_cat_note">笔记</string>
+    <string name="vault_cat_fav">星标</string>
+    <string name="vault_cat_trash">回收站</string>
+    <string name="vault_cat_trash_count">回收站 (%1$d)</string>
+    <string name="vault_empty_title">暂无匹配条目</string>
+    <string name="vault_empty_hint">点击右下角「+」新建或点右上角同步云端</string>
+    <string name="vault_badge_card">银行卡</string>
+    <string name="vault_badge_note">笔记</string>
+    <string name="vault_badge_login">登录</string>
+    <string name="vault_badge_accounts_count">%1$d号</string>
+    <string name="vault_item_encrypted_fallback">加密条目</string>
+
+    <!-- Approvals Tab -->
+    <string name="approvals_title">电脑端协同审批</string>
+    <string name="approvals_subtitle">支持 Windows 一键免密登录授权与高敏操作审批（扫脸 / 锁屏验证）</string>
+    <string name="approvals_empty_title">暂无待审批的电脑端请求</string>
+    <string name="approvals_empty_hint">每 3 秒静默监听加密同步队列</string>
+    <string name="approvals_remote_login_badge">端到端免密登录授权</string>
+    <string name="approval_remote_login_title">Windows 电脑请求一键免密登录</string>
+    <string name="approval_remote_login_detail">验证扫脸或锁屏密码后，通过端到端加密通道安全传回密码库密钥</string>
+    <string name="approval_default_title">电脑端高敏操作请求</string>
+    <string name="approvals_rejected_toast">已拒绝该电脑端请求</string>
+    <string name="approvals_prompt_remote_login">扫脸授权电脑免密登录</string>
+    <string name="approvals_prompt_action">扫脸 / 锁屏批准电脑请求</string>
+    <string name="approvals_approved_remote_toast">已通过端到端加密通道安全放行电脑登录！</string>
+    <string name="approvals_approved_action_toast">已批准电脑端请求！</string>
+    <string name="approvals_btn_approve_login">扫脸放行登录</string>
+    <string name="approvals_btn_approve_action">扫脸 / 锁屏批准</string>
+
+    <!-- Security Radar Tab -->
+    <string name="security_title">安全雷达与主动防御</string>
+    <string name="security_health_score">安全健康评分</string>
+    <string name="security_health_summary">弱密码 %1$d · 未开 2FA %2$d · 总条目 %3$d</string>
+    <string name="security_revoke_title">远程一键熔断所有电脑</string>
+    <string name="security_session_version">会话 v%1$d</string>
+    <string name="security_revoke_desc">怀疑电脑离身未锁屏或遭入侵？一键吊销全网会话并清除电脑端快捷登录凭证，电脑将在 5 秒内强制锁屏（本机保持在线）。</string>
+    <string name="security_revoke_prompt_title">验证身份以执行远程一键熔断</string>
+    <string name="security_revoke_prompt_subtitle">将立即踢下线所有 Windows 电脑会话</string>
+    <string name="security_revoke_success">已触发全网远程熔断（v%1$d）并锁定新设备登录！所有电脑端将在 5 秒内强制锁屏</string>
+    <string name="security_revoke_failed">熔断失败：%1$s</string>
+    <string name="security_revoke_btn_busy">正在执行全网熔断...</string>
+    <string name="security_revoke_btn">扫脸 / 锁屏验证并一键熔断所有电脑</string>
+    <string name="security_unlock_prompt_title">验证身份以解除新设备登录锁定</string>
+    <string name="security_unlock_prompt_subtitle">建议在确认安全后解除锁定，或优先修改主密码</string>
+    <string name="security_unlock_success">已解除账号登录锁定，新设备现可正常验证登录</string>
+    <string name="security_unlock_failed">解除锁定失败：%1$s</string>
+    <string name="security_unlock_btn_busy">正在解除登录锁定...</string>
+    <string name="security_unlock_btn">当前已锁定新登录 · 点击解除锁定</string>
+    <string name="security_events_title">实时安全事件雷达</string>
+    <string name="security_events_subtitle">服务器实时审计</string>
+    <string name="security_events_empty">暂无安全事件记录（登录、失败尝试、蜜罐或熔断操作均会实时推送到此）</string>
+    <string name="event_honey_tripwire">蜜罐诱饵告警</string>
+    <string name="event_duress_triggered">胁迫密码触发</string>
+    <string name="event_runtime_tamper">运行时篡改拦截</string>
+    <string name="event_login_fail">密码 / 签名校验失败</string>
+    <string name="event_remote_revoke">远程一键熔断</string>
+    <string name="event_login_unlocked">手动解除登录锁定</string>
+    <string name="event_rekey_unlock">主密码轮换并解锁</string>
+    <string name="event_login_ok">安全登录通过</string>
+    <string name="event_edge_node">边缘节点</string>
+    <string name="event_source_region">来源地区：%1$s</string>
+    <string name="device_unknown">未知设备</string>
+    <string name="security_checkup_title">账密体检建议</string>
+    <string name="security_checkup_healthy">密码库健康状态优秀，未检测到弱密码风险！</string>
+    <string name="security_issue_weak">密码强度偏弱，建议升级</string>
+    <string name="security_issue_no_2fa">未开启 2FA 动态口令</string>
+
+    <!-- Generator Tab -->
+    <string name="gen_title">密码生成器</string>
+    <string name="gen_mode_random">随机字符密码</string>
+    <string name="gen_mode_passphrase">易记密码短语</string>
+    <string name="gen_copy_label">强密码</string>
+    <string name="gen_btn_copy">安全复制</string>
+    <string name="gen_entropy">密码熵：%1$d bits (%2$s)</string>
+    <string name="gen_crack_time">破解耗时：%1$s</string>
+    <string name="gen_length">密码长度</string>
+    <string name="gen_length_value">%1$d 位</string>
+    <string name="gen_upper">大写字母 A-Z</string>
+    <string name="gen_lower">小写字母 a-z</string>
+    <string name="gen_digits">数字 0-9</string>
+    <string name="gen_symbols">特殊符号 !@#$</string>
+    <string name="gen_word_count">单词数量</string>
+    <string name="gen_word_count_value">%1$d 词</string>
+    <string name="gen_capitalize">首字母大写</string>
+
+    <!-- Settings Tab -->
+    <string name="settings_title">安全与外观设置</string>
+    <string name="settings_sync_panel_title">同步健康状态</string>
+    <string name="settings_status_online">云端在线</string>
+    <string name="settings_status_offline">离线缓存</string>
+    <string name="settings_account_label">当前账号</string>
+    <string name="settings_account_unbound">未绑定</string>
+    <string name="settings_cache_label">本地加密缓存</string>
+    <string name="settings_cache_value">有效 %1$d 条 · 回收站 %2$d 条</string>
+    <string name="settings_last_sync_label">上次成功同步</string>
+    <string name="settings_integrity_label">加密完整性校验</string>
+    <string name="settings_integrity_value">逐条防篡改校验已启用</string>
+    <string name="settings_theme_title">Material You 动态取色</string>
+    <string name="settings_dark_mode">深色模式</string>
+    <string name="settings_session_title">持久化登录与扫脸认证</string>
+    <string name="settings_stay_signed_in">保持持久化登录</string>
+    <string name="settings_stay_signed_in_desc">由设备安全硬件加密托管会话密钥，手机打开即用免每次输入主密码</string>
+    <string name="settings_stay_signed_in_on">已开启持久化登录</string>
+    <string name="settings_stay_signed_in_off">已关闭持久化登录（后台将自动擦除会话）</string>
+    <string name="settings_require_bio">打开 App 时需设备身份验证</string>
+    <string name="settings_require_bio_desc">开启后由设备安全硬件强制校验，未通过生物识别或锁屏密码无法解封密钥</string>
+    <string name="settings_require_bio_prompt_title">启用设备身份验证保护</string>
+    <string name="settings_require_bio_prompt_subtitle">验证生物识别或锁屏密码以封存本机会话密钥</string>
+    <string name="settings_require_bio_on">已启用打开时设备身份验证</string>
+    <string name="settings_require_bio_failed">设备密钥封装失败：%1$s</string>
+    <string name="settings_require_bio_cancelled">未通过认证，保持原设置：%1$s</string>
+    <string name="settings_require_bio_off">已切换为打开即用</string>
+    <string name="settings_server_title">自定义同步服务器地址</string>
+    <string name="settings_server_desc">支持任意兼容的自托管服务器或云端中继，后台自动双向同步</string>
+    <string name="settings_server_reset_toast">已恢复默认同步节点</string>
+    <string name="settings_server_saved_synced">自定义同步地址已保存并同步 %1$d 条记录</string>
+    <string name="settings_server_saved_sync_err">地址已保存，同步提示：%1$s</string>
+    <string name="settings_server_saved">自定义同步地址已保存</string>
+    <string name="settings_protection_title">已启用的安全防护</string>
+    <string name="settings_prot_1">纯原生 Android 界面，不依赖内嵌网页浏览器</string>
+    <string name="settings_prot_2">已屏蔽截屏、录屏与后台任务缩略图预览</string>
+    <string name="settings_prot_3">会话密钥由设备安全硬件加密托管</string>
+    <string name="settings_prot_4">支持扫脸 / 锁屏密码解锁与电脑端免密登录审批</string>
+    <string name="settings_prot_5">离线加密缓存就绪，断网可查、联网自动同步</string>
+    <string name="settings_prot_6">敏感剪贴板隐藏预览并在 20 秒后自动清空</string>
+    <string name="settings_sec_details_title">安全技术详情</string>
+    <string name="settings_sec_details_subtitle">密码学算法与 Android 系统加固参数</string>
+    <string name="settings_sec_details_show">展开详情</string>
+    <string name="settings_sec_details_hide">收起详情</string>
+    <string name="settings_sec_details_body">• 界面运行环境：100% 纯原生 Kotlin + Jetpack Compose（0 WebView）\n• 屏幕防偷窥：WindowManager.LayoutParams.FLAG_SECURE\n• 硬件密钥托管：Android Keystore TEE（AES-256-GCM）\n• 密钥派生与加密：Argon2id + XChaCha20-Poly1305 严格 AAD 绑定\n• 身份与协同通信：Ed25519 签名认证 + X25519 v2 端到端电脑登录密钥交换\n• 离线缓存策略：v2 密文信封缓存 + 12 小时自动续期</string>
+    <string name="settings_lock_btn">仅锁定（保留设备密钥）</string>
+    <string name="settings_lock_toast">已锁定并擦除内存密钥</string>
+    <string name="settings_logout_btn">退出当前账号（清除本机密钥）</string>
+    <string name="settings_logout_toast">已退出当前账号并彻底清除本机密钥与离线缓存</string>
+
+    <!-- Detail Sheet -->
+    <string name="detail_open_url_failed">无法打开浏览器链接</string>
+    <string name="detail_encrypted_entry">端到端加密条目</string>
+    <string name="detail_fav_added">已加入星标</string>
+    <string name="detail_fav_removed">已取消星标</string>
+    <string name="detail_sync_failed">同步失败：%1$s</string>
+    <string name="detail_subaccount_deleted">已删除该子账号</string>
+    <string name="detail_moved_to_trash">已移入回收站</string>
+    <string name="detail_delete_sync_failed">删除同步失败：%1$s</string>
+    <string name="detail_trash_notice">此条目位于回收站中，您可以立即还原或彻底粉碎销毁（不可恢复）</string>
+    <string name="detail_restored_toast">已从回收站还原</string>
+    <string name="detail_restore_sync_failed">还原同步失败：%1$s</string>
+    <string name="detail_btn_restore">还原条目</string>
+    <string name="detail_shredded_toast">已彻底粉碎销毁该条目</string>
+    <string name="detail_shred_sync_failed">粉碎同步失败：%1$s</string>
+    <string name="detail_btn_shred">彻底粉碎销毁</string>
+    <string name="detail_btn_append_account">追加子账号</string>
+    <string name="detail_card_number_label">银行卡号（每 4 位分组显示）</string>
+    <string name="detail_username_label">用户名 / 账号</string>
+    <string name="detail_copy_card_number">纯数字卡号</string>
+    <string name="detail_copy_username">用户名</string>
+    <string name="detail_card_cvv_label">PIN / 安全码 (CVV)</string>
+    <string name="detail_password_strength_label">密码 · 强度：%1$s</string>
+    <string name="detail_copy_password">密码</string>
+    <string name="detail_copy_totp">验证码</string>
+    <string name="detail_custom_field_fallback">自定义字段</string>
+    <string name="detail_custom_value_fallback">字段值</string>
+    <string name="detail_note_body_label">安全笔记正文</string>
+    <string name="detail_notes_label">加密备注</string>
+    <string name="detail_copy_notes">加密笔记全文</string>
+
+    <!-- Editor Sheet -->
+    <string name="editor_title_new">新建保险库条目</string>
+    <string name="editor_title_append">为「%1$s」追加子账号</string>
+    <string name="editor_title_edit">编辑子账号</string>
+    <string name="editor_cat_login">登录账号</string>
+    <string name="editor_cat_card">银行卡</string>
+    <string name="editor_cat_note">安全笔记</string>
+    <string name="editor_field_title">名称（如 GitHub / 招商银行）*</string>
+    <string name="editor_field_url">网址 / 域名（可选）</string>
+    <string name="editor_field_label">子账户标签（如 主力号 / 工作号）</string>
+    <string name="editor_field_username">用户名 / 邮箱 / 卡号</string>
+    <string name="editor_field_password">密码 / 安全码</string>
+    <string name="editor_field_totp">2FA TOTP 密钥（Base32，可选）</string>
+    <string name="editor_custom_fields_title">自定义加密字段</string>
+    <string name="editor_field_custom_key">字段名</string>
+    <string name="editor_field_custom_value">字段值</string>
+    <string name="editor_field_notes">加密备注（可选）</string>
+    <string name="editor_honeypot_title">设为蜜罐诱饵条目</string>
+    <string name="editor_honeypot_desc">电脑端有人查看或复制该条目时，将立即锁屏擦除内存并向手机雷达发送告警</string>
+    <string name="editor_validation_title">请输入名称</string>
+    <string name="editor_saved_toast">已加密保存并同步至双端！</string>
+    <string name="editor_saving_btn">正在加密并同步...</string>
+    <string name="editor_save_btn">保存并同步</string>
+    <string name="editor_save_failed">保存失败：%1$s</string>
+
+    <!-- Typed Sync & Network Errors -->
+    <string name="err_sync_unauthorized">登录会话已失效，请重新登录。</string>
+    <string name="err_sync_session_revoked">当前会话已被远程熔断吊销。</string>
+    <string name="err_sync_account_locked">该账号已因远程熔断或胁迫触发被锁定登录，请先在受信任设备上修改主密码或解除锁定。</string>
+    <string name="err_sync_account_exists">该邮箱已在云端注册，请切换到「登录已有账号」。</string>
+    <string name="err_sync_account_not_found">云端未找到该账号：请先在电脑端同步，或切换到「注册新账号」。</string>
+    <string name="err_sync_invalid_credentials">主密码或安全密钥验证失败。</string>
+    <string name="err_sync_conflict">检测到其他设备刚刚更新了该条目，已为您刷新最新版本，请核对后再保存。</string>
+    <string name="err_sync_rejected">云端同步未接受该条记录，请重试。</string>
+    <string name="err_sync_http">服务器错误（HTTP %1$d）：%2$s</string>
+    <string name="err_sync_http_plain">服务器错误（HTTP %1$d）</string>
+    <string name="err_network_generic">网络连接失败，请检查网络或代理后重试。</string>
+</resources>

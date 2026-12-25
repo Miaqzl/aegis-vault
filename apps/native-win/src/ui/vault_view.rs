@@ -246,7 +246,9 @@ pub fn view_vault_split<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messag
                 .size(12)
                 .color(p.text_muted),
                 Space::with_width(Length::Fill),
-                text(&app.sync_status).size(12).color(p.text_muted),
+                text(app.sync_status.label(lang))
+                    .size(12)
+                    .color(p.text_muted),
             ],
             scrollable(list_col).height(Length::Fill),
         ]

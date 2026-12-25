@@ -1,28 +1,126 @@
+use crate::i18n::{t, tf, Lang};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use reqwest::blocking::Client;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::fmt;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
 
-static HTTPS_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
-static SELF_HOSTED_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetSyncError {
+    ClientInit(String),
+    HttpsRequired,
+    InvalidUrl(String),
+    SystemClock(String),
+    SigningInit(String),
+    Serialize(String),
+    Network(String),
+    InvalidJson(String),
+    HttpStatus {
+        status: u16,
+        message: Option<String>,
+    },
+    InvalidHibpPrefix,
+    HibpRequest(String),
+    HibpHttpStatus(u16),
+    HibpRead(String),
+}
 
-fn build_hardened_client(https_only: bool) -> Result<Client, String> {
+impl NetSyncError {
+    pub fn is_revoked(&self) -> bool {
+        match self {
+            NetSyncError::HttpStatus {
+                message: Some(msg), ..
+            } => msg.contains("revoked") || msg.contains("kill-switch"),
+            _ => false,
+        }
+    }
+
+    pub fn is_unauthorized(&self) -> bool {
+        match self {
+            NetSyncError::HttpStatus { status: 401, .. } => true,
+            NetSyncError::HttpStatus {
+                message: Some(msg), ..
+            } => msg.contains("Unauthorized"),
+            _ => false,
+        }
+    }
+
+    pub fn is_not_found(&self) -> bool {
+        match self {
+            NetSyncError::HttpStatus { status: 404, .. } => true,
+            NetSyncError::HttpStatus {
+                message: Some(msg), ..
+            } => msg.contains("not found") || msg.contains("Account not found"),
+            _ => false,
+        }
+    }
+
+    pub fn is_conflict(&self) -> bool {
+        match self {
+            NetSyncError::HttpStatus { status: 409, .. } => true,
+            NetSyncError::HttpStatus {
+                message: Some(msg), ..
+            } => msg.contains("already"),
+            _ => false,
+        }
+    }
+
+    pub fn localized(&self, lang: Lang) -> String {
+        match self {
+            NetSyncError::ClientInit(e) => tf(lang, "err.net_client_init", &[e]),
+            NetSyncError::HttpsRequired => t(lang, "err.net_https_required").to_string(),
+            NetSyncError::InvalidUrl(e) => tf(lang, "err.net_invalid_url", &[e]),
+            NetSyncError::SystemClock(e) => tf(lang, "err.net_system_clock", &[e]),
+            NetSyncError::SigningInit(e) => tf(lang, "err.net_signing_init", &[e]),
+            NetSyncError::Serialize(e) => tf(lang, "err.net_serialize", &[e]),
+            NetSyncError::Network(e) => tf(lang, "err.net_network", &[e]),
+            NetSyncError::InvalidJson(e) => tf(lang, "err.net_invalid_json", &[e]),
+            NetSyncError::HttpStatus { status, message } => {
+                let status_str = status.to_string();
+                let detail = message
+                    .as_deref()
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| t(lang, "err.net_request_rejected"));
+                tf(lang, "err.net_http_status", &[&status_str, detail])
+            }
+            NetSyncError::InvalidHibpPrefix => t(lang, "err.net_hibp_invalid_prefix").to_string(),
+            NetSyncError::HibpRequest(e) => tf(lang, "err.net_hibp_request", &[e]),
+            NetSyncError::HibpHttpStatus(status) => {
+                tf(lang, "err.net_hibp_http", &[&status.to_string()])
+            }
+            NetSyncError::HibpRead(e) => tf(lang, "err.net_hibp_read", &[e]),
+        }
+    }
+}
+
+impl fmt::Display for NetSyncError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.localized(Lang::EnUs))
+    }
+}
+
+impl std::error::Error for NetSyncError {}
+
+static HTTPS_CLIENT: OnceLock<Result<Client, NetSyncError>> = OnceLock::new();
+static SELF_HOSTED_CLIENT: OnceLock<Result<Client, NetSyncError>> = OnceLock::new();
+
+fn build_hardened_client(https_only: bool) -> Result<Client, NetSyncError> {
     Client::builder()
         .https_only(https_only)
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
         .timeout(Duration::from_secs(15))
         .user_agent("AegisVault-Native/2.5 (PureRust-ZeroWebView)")
         .build()
-        .map_err(|e| e.to_string())
+        .map_err(|e| NetSyncError::ClientInit(e.to_string()))
 }
 
-fn shared_client(https_only: bool) -> Result<&'static Client, String> {
+fn shared_client(https_only: bool) -> Result<&'static Client, NetSyncError> {
     let slot = if https_only {
         &HTTPS_CLIENT
     } else {
@@ -54,12 +152,12 @@ fn build_anti_replay_headers(
     url: &str,
     raw_body: &str,
     token: &str,
-) -> Result<(String, String, String), String> {
-    let parsed = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
+) -> Result<(String, String, String), NetSyncError> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| NetSyncError::InvalidUrl(e.to_string()))?;
     let path = parsed.path();
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| NetSyncError::SystemClock(e.to_string()))?
         .as_millis()
         .to_string();
 
@@ -70,7 +168,7 @@ fn build_anti_replay_headers(
     let body_hash = B64.encode(Sha256::digest(raw_body.as_bytes()));
     let mut mac =
         <HmacSha256 as Mac>::new_from_slice(format!("aegis-req-key:{}", token).as_bytes())
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| NetSyncError::SigningInit(e.to_string()))?;
     mac.update(format!("POST|{}|{}|{}|{}", path, ts, nonce, body_hash).as_bytes());
     let sig = B64.encode(mac.finalize().into_bytes());
     Ok((ts, nonce, sig))
@@ -83,12 +181,13 @@ pub fn post_json_sync(
     bearer_token: Option<&str>,
     body: &Value,
     allow_insecure_local: bool,
-) -> Result<Value, String> {
+) -> Result<Value, NetSyncError> {
     let https_only = !(allow_insecure_local && is_local_or_lan_http(url));
     if https_only && !url.starts_with("https://") {
-        return Err("Remote sync servers require HTTPS (enable LAN HTTP option in Settings for local self-hosted servers)".into());
+        return Err(NetSyncError::HttpsRequired);
     }
-    let raw_body = serde_json::to_string(body).map_err(|e| e.to_string())?;
+    let raw_body =
+        serde_json::to_string(body).map_err(|e| NetSyncError::Serialize(e.to_string()))?;
     let client = shared_client(https_only)?;
     let mut req = client
         .post(url)
@@ -104,24 +203,29 @@ pub fn post_json_sync(
             .header("X-Aegis-Signature", sig);
     }
 
-    let resp = req.send().map_err(|e| format!("Network error: {}", e))?;
+    let resp = req
+        .send()
+        .map_err(|e| NetSyncError::Network(e.to_string()))?;
     let status = resp.status();
     let json: Value = resp
         .json()
-        .map_err(|e| format!("Invalid JSON response: {}", e))?;
+        .map_err(|e| NetSyncError::InvalidJson(e.to_string()))?;
     if !status.is_success() {
         let msg = json
             .get("error")
             .and_then(|v| v.as_str())
-            .unwrap_or("Request rejected");
-        return Err(format!("HTTP {}: {}", status.as_u16(), msg));
+            .map(|s| s.to_string());
+        return Err(NetSyncError::HttpStatus {
+            status: status.as_u16(),
+            message: msg,
+        });
     }
     Ok(json)
 }
 
-pub fn fetch_hibp_range_padded(prefix5: &str) -> Result<String, String> {
+pub fn fetch_hibp_range_padded(prefix5: &str) -> Result<String, NetSyncError> {
     if prefix5.len() != 5 || !prefix5.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err("Invalid prefix".into());
+        return Err(NetSyncError::InvalidHibpPrefix);
     }
     let client = shared_client(true)?;
     let url = format!(
@@ -132,11 +236,12 @@ pub fn fetch_hibp_range_padded(prefix5: &str) -> Result<String, String> {
         .get(&url)
         .header("Add-Padding", "true")
         .send()
-        .map_err(|e| format!("HIBP request failed: {}", e))?;
+        .map_err(|e| NetSyncError::HibpRequest(e.to_string()))?;
     if !resp.status().is_success() {
-        return Err(format!("HIBP HTTP {}", resp.status()));
+        return Err(NetSyncError::HibpHttpStatus(resp.status().as_u16()));
     }
-    resp.text().map_err(|e| e.to_string())
+    resp.text()
+        .map_err(|e| NetSyncError::HibpRead(e.to_string()))
 }
 
 #[cfg(test)]

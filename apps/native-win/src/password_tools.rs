@@ -183,7 +183,10 @@ pub fn generate_totp_smooth(secret_base32: &str) -> (String, u64, f32) {
     (code, rem_secs, frac)
 }
 
-pub fn copy_with_auto_clear(secret: &str, delay_secs: u64) -> Result<u32, String> {
+pub fn copy_with_auto_clear(
+    secret: &str,
+    delay_secs: u64,
+) -> Result<u32, crate::win_security::SecurityError> {
     platform::copy_secret_protected(secret)?;
     let seq = platform::clipboard_sequence_number();
     std::thread::spawn(move || {

@@ -18,7 +18,7 @@ use crate::ui::components::{icon_svg, Icon};
 use crate::ui::spring::SpringF32;
 use crate::ui::theme::{badge_box_style, M3Seed, Palette};
 use crate::vault::{self, VaultSession};
-use crate::win_security::{platform, SecurityShieldStatus};
+use crate::win_security::{platform, SecurityError, SecurityShieldStatus};
 use iced::futures::SinkExt;
 use iced::keyboard;
 use iced::widget::{container, row, stack, text, text_input};
@@ -110,6 +110,26 @@ pub enum TypeFilter {
     Login,
     Card,
     Note,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncStatus {
+    Ready,
+    LocalOnly,
+    Synced,
+    Offline,
+}
+
+impl SyncStatus {
+    pub fn label(self, lang: Lang) -> &'static str {
+        let key = match self {
+            SyncStatus::Ready => "vault.sync_ready",
+            SyncStatus::LocalOnly => "vault.sync_local_only",
+            SyncStatus::Synced => "vault.sync_done",
+            SyncStatus::Offline => "vault.sync_offline",
+        };
+        t(lang, key)
+    }
 }
 
 pub struct JitReveal {
@@ -230,7 +250,7 @@ pub struct AegisApp {
     pub clipboard_label: Option<String>,
     pub clipboard_until: Option<Instant>,
     pub toast: Option<(String, Instant)>,
-    pub sync_status: String,
+    pub sync_status: SyncStatus,
     pub sync_inflight: bool,
     pub last_activity: Instant,
 
@@ -250,6 +270,7 @@ pub struct AegisApp {
     pub settings_server_url: String,
     pub settings_local_only: bool,
     pub settings_allow_insecure: bool,
+    pub show_security_details: bool,
     pub rekey_new_pw: String,
     pub duress_pw_input: String,
     pub shamir_shares: Vec<String>,
@@ -281,9 +302,9 @@ pub enum Message {
     SubmitAuthSetup,
     SubmitUnlock,
     RequestPinUnlock,
-    PinUnlockFinished(Result<(), String>),
+    PinUnlockFinished(Result<(), SecurityError>),
     EnablePinUnlock,
-    EnablePinFinished(Result<(), String>),
+    EnablePinFinished(Result<(), SecurityError>),
     DisablePinUnlock,
     SignOutLocal,
     StartRemotePhoneLogin,
@@ -354,6 +375,7 @@ pub enum Message {
     SettingsLocalOnlyToggled(bool),
     SettingsAllowInsecureToggled(bool),
     SaveServerSettings,
+    ToggleSecurityDetails,
     RekeyNewPwChanged(String),
     SubmitInstantRekey,
     DuressPwChanged(String),
@@ -479,15 +501,11 @@ impl AegisApp {
             clipboard_label: None,
             clipboard_until: None,
             toast: None,
-            sync_status: t(
-                lang,
-                if local_only {
-                    "vault.sync_local_only"
-                } else {
-                    "vault.sync_ready"
-                },
-            )
-            .to_string(),
+            sync_status: if local_only {
+                SyncStatus::LocalOnly
+            } else {
+                SyncStatus::Ready
+            },
             sync_inflight: false,
             last_activity: Instant::now(),
             breach_scanning: false,
@@ -505,6 +523,7 @@ impl AegisApp {
             settings_server_url: server_url,
             settings_local_only: local_only,
             settings_allow_insecure: allow_insecure,
+            show_security_details: false,
             rekey_new_pw: String::new(),
             duress_pw_input: String::new(),
             shamir_shares: Vec::new(),
@@ -696,5 +715,30 @@ impl AegisApp {
         }
 
         layers.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_status_label_updates_when_language_toggles() {
+        for status in [
+            SyncStatus::Ready,
+            SyncStatus::LocalOnly,
+            SyncStatus::Synced,
+            SyncStatus::Offline,
+        ] {
+            let en = status.label(Lang::EnUs);
+            let zh = status.label(Lang::EnUs.toggle());
+            assert!(!en.is_empty());
+            assert!(!zh.is_empty());
+            assert_ne!(
+                en, zh,
+                "SyncStatus::{:?} should differ between EN and ZH",
+                status
+            );
+        }
     }
 }

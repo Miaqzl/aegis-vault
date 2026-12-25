@@ -13,6 +13,7 @@ import android.view.View
 import android.view.autofill.AutofillId
 import android.view.autofill.AutofillValue
 import android.widget.RemoteViews
+import com.aegisvault.android.R
 import com.aegisvault.android.crypto.AegisCrypto
 import com.aegisvault.android.security.AndroidSecurity
 import org.json.JSONObject
@@ -88,7 +89,7 @@ class AegisAutofillService : AutofillService() {
 
                     val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_2).apply {
                         setTextViewText(android.R.id.text1, title)
-                        setTextViewText(android.R.id.text2, user.ifBlank { "AegisVault 凭证" })
+                        setTextViewText(android.R.id.text2, user.ifBlank { getString(R.string.autofill_credential_fallback) })
                     }
                     val ds = Dataset.Builder()
                     var hasField = false

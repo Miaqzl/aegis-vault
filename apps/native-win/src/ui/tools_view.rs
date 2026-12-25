@@ -473,59 +473,146 @@ pub fn view_settings<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> 
     let shield = &app.shield;
     let ok = t(lang, "settings.ok");
     let warn = t(lang, "settings.warn");
-    let shield_card = container(
-        column![
+    let mut shield_col = Column::new()
+        .spacing(8)
+        .push(
             text(t(lang, "settings.shield_title"))
                 .size(15)
                 .color(p.text),
-            kv_status_row(
-                t(lang, "settings.shield_capture"),
-                shield.anti_screen_capture,
-                ok,
-                warn,
-                p
-            ),
-            kv_status_row(
-                t(lang, "settings.shield_mitigation"),
-                shield.anti_dll_injection && shield.anti_extension_hooks,
-                ok,
-                warn,
-                p
-            ),
-            kv_status_row(
-                t(lang, "settings.shield_dacl"),
-                shield.anti_memory_read_dacl,
-                ok,
-                warn,
-                p
-            ),
-            kv_status_row(
-                t(lang, "settings.shield_ram"),
-                shield.crypt_protect_memory,
-                ok,
-                warn,
-                p
-            ),
-            kv_status_row(
-                t(lang, "settings.shield_auth"),
-                true,
-                t(lang, "settings.auth_desc"),
-                "",
-                p
-            ),
-            kv_status_row(
-                t(lang, "settings.shield_cipher"),
-                true,
-                t(lang, "settings.cipher_desc"),
-                "",
-                p
-            ),
-        ]
-        .spacing(8),
-    )
-    .width(Length::Fill)
-    .padding(18)
-    .style(card_style(p, 14.0));
+        )
+        .push(
+            text(t(lang, "settings.shield_summary"))
+                .size(12)
+                .color(p.text_muted),
+        )
+        .push(kv_status_row(
+            t(lang, "settings.shield_capture"),
+            shield.anti_screen_capture,
+            ok,
+            warn,
+            p,
+        ))
+        .push(kv_status_row(
+            t(lang, "settings.shield_mitigation"),
+            shield.anti_dll_injection && shield.anti_extension_hooks,
+            ok,
+            warn,
+            p,
+        ))
+        .push(kv_status_row(
+            t(lang, "settings.shield_dacl"),
+            shield.anti_memory_read_dacl,
+            ok,
+            warn,
+            p,
+        ))
+        .push(kv_status_row(
+            t(lang, "settings.shield_ram"),
+            shield.crypt_protect_memory,
+            ok,
+            warn,
+            p,
+        ))
+        .push(kv_status_row(
+            t(lang, "settings.shield_auth"),
+            true,
+            t(lang, "settings.auth_desc"),
+            "",
+            p,
+        ))
+        .push(kv_status_row(
+            t(lang, "settings.shield_cipher"),
+            true,
+            t(lang, "settings.cipher_desc"),
+            "",
+            p,
+        ))
+        .push(
+            row![button(
+                text(t(
+                    lang,
+                    if app.show_security_details {
+                        "settings.sec_details_toggle_hide"
+                    } else {
+                        "settings.sec_details_toggle_show"
+                    }
+                ))
+                .size(12)
+            )
+            .padding([6, 12])
+            .style(pill_ghost_btn(p, app.show_security_details))
+            .on_press(Message::ToggleSecurityDetails)]
+            .padding([4, 0]),
+        );
+
+    if app.show_security_details {
+        let details_box = container(
+            column![
+                text(t(lang, "settings.sec_details_title"))
+                    .size(13)
+                    .color(p.text),
+                kv_status_row(
+                    t(lang, "settings.sec_details_kdf_label"),
+                    true,
+                    t(lang, "settings.sec_details_kdf_val"),
+                    "",
+                    p,
+                ),
+                kv_status_row(
+                    t(lang, "settings.sec_details_cipher_label"),
+                    true,
+                    t(lang, "settings.sec_details_cipher_val"),
+                    "",
+                    p,
+                ),
+                kv_status_row(
+                    t(lang, "settings.sec_details_auth_label"),
+                    true,
+                    t(lang, "settings.sec_details_auth_val"),
+                    "",
+                    p,
+                ),
+                kv_status_row(
+                    t(lang, "settings.sec_details_capture_label"),
+                    shield.anti_screen_capture,
+                    t(lang, "settings.sec_details_capture_val"),
+                    warn,
+                    p,
+                ),
+                kv_status_row(
+                    t(lang, "settings.sec_details_hardening_label"),
+                    shield.anti_dll_injection && shield.anti_memory_read_dacl,
+                    t(lang, "settings.sec_details_hardening_val"),
+                    warn,
+                    p,
+                ),
+                kv_status_row(
+                    t(lang, "settings.sec_details_ram_label"),
+                    shield.crypt_protect_memory,
+                    t(lang, "settings.sec_details_ram_val"),
+                    warn,
+                    p,
+                ),
+                kv_status_row(
+                    t(lang, "settings.sec_details_recovery_label"),
+                    true,
+                    t(lang, "settings.sec_details_recovery_val"),
+                    "",
+                    p,
+                ),
+            ]
+            .spacing(6),
+        )
+        .width(Length::Fill)
+        .padding(12)
+        .style(badge_box_style(p.surface_rail, 10.0));
+        shield_col = shield_col.push(details_box);
+    }
+
+    let shield_card = container(shield_col)
+        .width(Length::Fill)
+        .padding(18)
+        .style(card_style(p, 14.0));
 
     let rekey_card = container(
         column![
@@ -604,7 +691,7 @@ pub fn view_settings<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> 
                     .padding([4, 10])
                     .style(pill_ghost_btn(p, false))
                     .on_press(Message::CopyRawSecret(
-                        format!("Shamir {}", i + 1),
+                        tf(lang, "settings.shard_copy_label", &[&(i + 1).to_string()]),
                         s.clone()
                     )),
             ]
