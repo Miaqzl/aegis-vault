@@ -118,6 +118,7 @@ pub fn view_vault_split<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messag
     // Compact "+ New" button naturally placed right next to the Search bar!
     let mut search_bar = row![
         text_input(t(lang, "vault.search_placeholder"), &app.search_query)
+            .id(app.main_search_input_id.clone())
             .padding([8, 12])
             .style(input_style(p, false))
             .on_input(Message::SearchChanged),
