@@ -188,6 +188,7 @@
   "audit.stat_weak": "Weak Passwords",
   "audit.stat_no2fa": "Logins Without 2FA",
   "audit.stat_breach": "HIBP Breaches",
+  "audit.stat_breach_unscanned": "HIBP Breaches (Not scanned)",
   "audit.breach_header": "Breached Credentials (Rotate Immediately)",
   "audit.breach_count": "{0} exposures",
   "audit.weak_header": "Weak Passwords to Strengthen",
