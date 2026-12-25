@@ -88,19 +88,41 @@ pub fn compute_cooldown_ms(failed_attempts: u32) -> i64 {
     }
 }
 
+pub const SELF_DESTRUCT_MAX_ATTEMPTS: u32 = 10;
+
 pub fn record_unlock_failure(state: &mut LockoutState) -> (u32, i64, bool) {
     state.failed_attempts = state.failed_attempts.saturating_add(1);
-    if state.self_destruct_enabled && state.failed_attempts >= 10 {
+    if state.self_destruct_enabled && state.failed_attempts >= SELF_DESTRUCT_MAX_ATTEMPTS {
         clear_local_account();
         state.failed_attempts = 0;
         state.cooldown_until_ms = 0;
         save_lockout_state(state);
-        return (10, 0, true);
+        return (SELF_DESTRUCT_MAX_ATTEMPTS, 0, true);
     }
     let cd = compute_cooldown_ms(state.failed_attempts);
     state.cooldown_until_ms = if cd > 0 { now_ms() + cd } else { 0 };
     save_lockout_state(state);
     (state.failed_attempts, state.cooldown_until_ms, false)
+}
+
+pub fn format_unlock_error(
+    lang: Lang,
+    fails: u32,
+    self_destruct_enabled: bool,
+    destroyed: bool,
+) -> String {
+    if destroyed {
+        crate::i18n::t(lang, "auth.err_self_destruct").to_string()
+    } else if self_destruct_enabled {
+        let remaining = SELF_DESTRUCT_MAX_ATTEMPTS.saturating_sub(fails);
+        crate::i18n::tf(
+            lang,
+            "auth.err_wrong_pw_remaining",
+            &[&fails.to_string(), &remaining.to_string()],
+        )
+    } else {
+        crate::i18n::tf(lang, "auth.err_wrong_pw", &[&fails.to_string()])
+    }
 }
 
 pub fn reset_lockout_state(state: &mut LockoutState) {
@@ -1201,5 +1223,31 @@ mod tests {
         let res2 = sess.merge_cloud_records_with_cursor(&mut local, vec![fake_del]);
         assert!(!res2.changed);
         assert!(!local[0].deleted);
+    }
+
+    #[test]
+    fn lockout_default_disables_self_destruct_and_formats_remaining_attempts() {
+        let default_state = LockoutState::default();
+        assert!(!default_state.self_destruct_enabled);
+        assert_eq!(default_state.failed_attempts, 0);
+
+        let parsed_empty: LockoutState = serde_json::from_str("{}").unwrap();
+        assert!(!parsed_empty.self_destruct_enabled);
+
+        let msg_off = format_unlock_error(Lang::EnUs, 3, false, false);
+        assert!(msg_off.contains('3'));
+        assert!(!msg_off.contains("remaining"));
+
+        let msg_on_en = format_unlock_error(Lang::EnUs, 3, true, false);
+        assert!(msg_on_en.contains('3'));
+        assert!(msg_on_en.contains('7'));
+        assert!(msg_on_en.contains("remaining"));
+
+        let msg_on_zh = format_unlock_error(Lang::ZhCn, 4, true, false);
+        assert!(msg_on_zh.contains('4'));
+        assert!(msg_on_zh.contains('6'));
+
+        let msg_destroyed = format_unlock_error(Lang::EnUs, 10, true, true);
+        assert!(msg_destroyed.contains("shredded"));
     }
 }
