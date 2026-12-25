@@ -97,6 +97,11 @@ describe('@aegis/crypto-core', () => {
     const wrongRing = deriveKeyRing('WrongPass#999', sk, salt, FAST_TEST_KDF);
     expect(() => decryptEnvelope(env, wrongRing)).toThrow();
 
+    // Expected itemId binding must succeed on exact match and fail closed on mismatch or empty ID
+    expect(decryptEnvelope<typeof secretItem>(env, ring, 'item-001')).toEqual(secretItem);
+    expect(() => decryptEnvelope(env, ring, 'item-002')).toThrow();
+    expect(() => decryptEnvelope(env, ring, '')).toThrow();
+
     ring.wipe();
     wrongRing.wipe();
   });

@@ -1280,8 +1280,14 @@ pub fn restore_from_cloudflare(
     let mut records = Vec::new();
     if let Some(arr) = pull.get("items").and_then(|v| v.as_array()) {
         for v in arr {
-            if let Ok(rec) = serde_json::from_value::<StoredEncryptedRecord>(v.clone()) {
-                records.push(rec);
+            if let Ok(mut rec) = serde_json::from_value::<StoredEncryptedRecord>(v.clone()) {
+                if let Some((is_shred, _)) = session.inspect_authenticated_record(&rec) {
+                    if is_shred {
+                        rec.deleted = true;
+                    }
+                    rec.dirty = false;
+                    records.push(rec);
+                }
             }
         }
     }
