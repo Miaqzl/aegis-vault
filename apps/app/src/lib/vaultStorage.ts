@@ -458,12 +458,18 @@ export async function changeMasterPasswordAndSync(
   newMasterPassword: string,
   secretKey?: string
 ): Promise<{ meta: VaultMeta; records: StoredEncryptedRecord[]; cloudSynced: boolean }> {
-  // Authenticate with OLD key first so we can push atomic rekey to Cloudflare
+  // Authenticate with OLD key first and sign a fresh rekey challenge before replacing the key ring
+  const baseUrl = meta.serverUrl.replace(/\/+$/, '');
+  const email = meta.email.toLowerCase().trim();
   let oldToken: string | null = null;
+  let currentSignature: string | null = null;
   try {
     oldToken = await authenticateServerSession(meta);
+    const ch = await hardenedPostJson<{ challenge: string }>(`${baseUrl}/api/auth/challenge`, { email });
+    currentSignature = await signAuthChallengeSession(email, ch.challenge);
   } catch {
     oldToken = null;
+    currentSignature = null;
   }
 
   const newSaltB64 = bytesToBase64(randomBytes(32));
@@ -494,11 +500,11 @@ export async function changeMasterPasswordAndSync(
   };
 
   let cloudSynced = false;
-  if (oldToken) {
-    const baseUrl = meta.serverUrl.replace(/\/+$/, '');
+  if (oldToken && currentSignature) {
     await hardenedPostJson(
       `${baseUrl}/api/auth/rekey`,
       {
+        currentSignature,
         newSaltB64,
         newAuthVerifier: res.newAuthVerifier,
         items: nextRecords.map((r) => ({
