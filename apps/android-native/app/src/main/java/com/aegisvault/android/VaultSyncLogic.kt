@@ -33,6 +33,7 @@ data class AndroidServiceSummary(
 data class MergeResult(
     val records: List<CloudVaultRecord>,
     val changedItemIds: Set<String>,
+    val maxAcceptedUpdatedAt: Long = 0L,
 ) {
     val hasChanges: Boolean get() = changedItemIds.isNotEmpty()
 }
@@ -79,9 +80,13 @@ internal fun mergeAuthenticatedRecords(
     ring: DerivedKeyRing,
     decryptor: EnvelopeDecryptor = AegisCrypto::decryptEnvelopeForItem,
 ): MergeResult {
+    if (remote.isEmpty()) {
+        return MergeResult(local, emptySet(), 0L)
+    }
     val map = LinkedHashMap<String, CloudVaultRecord>()
     for (r in local) map[r.itemId] = r
     val changedIds = LinkedHashSet<String>()
+    var maxAcceptedUpdatedAt = 0L
 
     for (sr in remote) {
         if (sr.itemId != sr.envelope.itemId) continue
@@ -91,34 +96,44 @@ internal fun mergeAuthenticatedRecords(
             sr.deleted == existing.deleted &&
             sr.revision <= existing.revision
         ) {
+            if (sr.updatedAt > maxAcceptedUpdatedAt) {
+                maxAcceptedUpdatedAt = sr.updatedAt
+            }
             continue
         }
 
         val (srShred, srInnerTs) = inspectAuthenticatedRecord(sr, ring, decryptor) ?: continue
         val normalized = if (srShred) sr.copy(deleted = true) else sr
-        if (existing == null) {
-            map[sr.itemId] = normalized
-            changedIds.add(sr.itemId)
+        var rejectedRollback = false
+        val take = if (existing == null) {
+            true
         } else {
             val exMeta = inspectAuthenticatedRecord(existing, ring, decryptor)
-            val take = if (exMeta == null) {
+            if (exMeta == null) {
                 true
             } else {
                 val (exShred, exInnerTs) = exMeta
                 when {
-                    srInnerTs < exInnerTs -> false // Anti-rollback!
+                    srInnerTs < exInnerTs -> {
+                        rejectedRollback = true
+                        false // Anti-rollback!
+                    }
                     srInnerTs > exInnerTs -> true
                     srShred && !exShred -> true
                     else -> normalized.revision > existing.revision
                 }
             }
-            if (take) {
-                map[sr.itemId] = normalized
-                changedIds.add(sr.itemId)
-            }
+        }
+        if (rejectedRollback) continue
+        if (sr.updatedAt > maxAcceptedUpdatedAt) {
+            maxAcceptedUpdatedAt = sr.updatedAt
+        }
+        if (take) {
+            map[sr.itemId] = normalized
+            changedIds.add(sr.itemId)
         }
     }
-    return MergeResult(map.values.toList(), changedIds)
+    return MergeResult(map.values.toList(), changedIds, maxAcceptedUpdatedAt)
 }
 
 internal fun parseSummaryRecord(

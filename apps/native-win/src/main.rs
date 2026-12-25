@@ -316,6 +316,7 @@ struct BgSyncDone {
     records: Vec<StoredEncryptedRecord>,
     summaries: Option<Vec<VaultServiceSummary>>,
     remote_changed: bool,
+    max_accepted_updated_at: i64,
 }
 
 enum VaultWorkerResult {
@@ -463,6 +464,7 @@ fn execute_vault_worker_cmd(mut cmd: VaultWorkerCmd) -> VaultWorkerResult {
                     require_phone_approval: false,
                     meta_policy_mac: String::new(),
                     duress_hash: String::new(),
+                    last_pull_since: 0,
                     canary_envelope: canary,
                 };
                 meta.meta_policy_mac = sess.sign_meta_policy(&meta);
@@ -623,7 +625,8 @@ fn execute_vault_worker_cmd(mut cmd: VaultWorkerCmd) -> VaultWorkerResult {
                         local_updated = true;
                     }
                 }
-                let remote_changed = session.merge_cloud_records(&mut merged_records, sync_res.remote);
+                let merge_res = session.merge_cloud_records_with_cursor(&mut merged_records, sync_res.remote);
+                let remote_changed = merge_res.changed;
                 if local_updated && !remote_changed {
                     let _ = vault::save_records(&merged_records);
                 }
@@ -637,6 +640,7 @@ fn execute_vault_worker_cmd(mut cmd: VaultWorkerCmd) -> VaultWorkerResult {
                     records: merged_records,
                     summaries,
                     remote_changed,
+                    max_accepted_updated_at: merge_res.max_accepted_updated_at,
                 })
             })();
             VaultWorkerResult::BgSync {
@@ -1745,6 +1749,13 @@ impl AegisNativeApp {
                             self.sync_status_text = "检测到本地新变更，正在重新同步...".into();
                             self.spawn_bg_sync(want_toast);
                             return;
+                        }
+
+                        if let Some(m) = self.meta.as_mut() {
+                            if done.max_accepted_updated_at > m.last_pull_since {
+                                m.last_pull_since = done.max_accepted_updated_at;
+                                let _ = vault::save_meta(m);
+                            }
                         }
 
                         self.records = done.records;
@@ -4073,6 +4084,7 @@ impl AegisNativeApp {
                 if m3::filled_btn(ui, p, "立即同步", false).clicked() {
                     if let (Some(m), Some(sess)) = (self.meta.as_mut(), self.session.as_mut()) {
                         m.server_url = self.server_url.trim().to_string();
+                        m.last_pull_since = 0;
                         m.meta_policy_mac = sess.sign_meta_policy(m);
                         let _ = vault::save_meta(m);
                     }
@@ -4917,6 +4929,7 @@ mod tests {
             require_phone_approval: false,
             meta_policy_mac: String::new(),
             duress_hash: String::new(),
+            last_pull_since: 0,
             canary_envelope: sess.create_canary().expect("canary"),
         };
         meta.meta_policy_mac = sess.sign_meta_policy(&meta);
@@ -5104,6 +5117,7 @@ mod tests {
                     records: vec![rec],
                     summaries: Some(sums),
                     remote_changed: true,
+                    max_accepted_updated_at: 0,
                 }),
             })
             .unwrap();
@@ -5198,6 +5212,7 @@ mod tests {
                     records: vec![rec_v1],
                     summaries: Some(Vec::new()),
                     remote_changed: true,
+                    max_accepted_updated_at: 0,
                 }),
             })
             .unwrap();
@@ -5413,6 +5428,7 @@ mod tests {
                             records: records.clone(),
                             summaries: Some(summaries.clone()),
                             remote_changed: true,
+                            max_accepted_updated_at: 0,
                         }),
                     })
                     .unwrap();

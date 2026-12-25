@@ -88,6 +88,7 @@ export interface VaultMeta {
   saltB64: string;
   serverUrl: string;
   autoSync?: boolean;
+  lastPullSince?: number;
   canaryEnvelope: EncryptedEnvelope;
 }
 
@@ -271,14 +272,21 @@ export async function inspectAuthenticatedRecord(
 async function mergeAuthenticatedCloudRecords(
   localRecords: StoredEncryptedRecord[],
   remoteRecords: StoredEncryptedRecord[]
-): Promise<StoredEncryptedRecord[]> {
+): Promise<{ records: StoredEncryptedRecord[]; changed: boolean; maxAcceptedUpdatedAt: number }> {
+  if (remoteRecords.length === 0) {
+    return { records: localRecords, changed: false, maxAcceptedUpdatedAt: 0 };
+  }
+
   const merged = new Map<string, StoredEncryptedRecord>();
   for (const r of localRecords) merged.set(r.itemId, r);
+
+  let changed = false;
+  let maxAcceptedUpdatedAt = 0;
 
   for (const sr of remoteRecords) {
     const srInfo = await inspectAuthenticatedRecord(sr);
     if (!srInfo) {
-      // Skip undecryptable, transplanted, or fake-deleted record!
+      // Skip undecryptable, transplanted, or fake-deleted record! Never advance cursor from it.
       continue;
     }
     const normalizedSr: StoredEncryptedRecord = srInfo.isShreddedTombstone
@@ -287,6 +295,7 @@ async function mergeAuthenticatedCloudRecords(
 
     const existing = merged.get(normalizedSr.itemId);
     let take = false;
+    let rejectedRollback = false;
     if (!existing) {
       take = true;
     } else {
@@ -294,7 +303,9 @@ async function mergeAuthenticatedCloudRecords(
       if (!exInfo) {
         take = true;
       } else if (srInfo.authenticatedUpdatedAt < exInfo.authenticatedUpdatedAt) {
-        // Anti-rollback: never overwrite a newer authenticated state with an older ciphertext!
+        // Anti-rollback: never overwrite a newer authenticated state with an older ciphertext,
+        // and never advance cursor from it!
+        rejectedRollback = true;
         take = false;
       } else if (srInfo.authenticatedUpdatedAt > exInfo.authenticatedUpdatedAt) {
         take = true;
@@ -309,12 +320,24 @@ async function mergeAuthenticatedCloudRecords(
       }
     }
 
+    if (rejectedRollback) {
+      continue;
+    }
+
+    if (typeof sr.updatedAt === 'number' && sr.updatedAt > maxAcceptedUpdatedAt) {
+      maxAcceptedUpdatedAt = sr.updatedAt;
+    }
     if (take) {
       merged.set(normalizedSr.itemId, normalizedSr);
+      changed = true;
     }
   }
 
-  return Array.from(merged.values());
+  return {
+    records: Array.from(merged.values()),
+    changed,
+    maxAcceptedUpdatedAt,
+  };
 }
 
 export async function shredDeletedEnvelopeSession(itemId: string): Promise<EncryptedEnvelope> {
@@ -344,14 +367,20 @@ async function authenticateServerSession(meta: VaultMeta): Promise<string> {
 
 export async function syncWithZeroKnowledgeServer(
   meta: VaultMeta,
-  localRecords: StoredEncryptedRecord[]
-): Promise<{ records: StoredEncryptedRecord[]; message: string }> {
+  localRecords: StoredEncryptedRecord[],
+  options?: { forceFullPull?: boolean }
+): Promise<{ records: StoredEncryptedRecord[]; meta: VaultMeta; changed: boolean; message: string }> {
   const baseUrl = meta.serverUrl.replace(/\/+$/, '');
   const token = await authenticateServerSession(meta);
+  const baseCursor = options?.forceFullPull ? 0 : Math.max(0, meta.lastPullSince ?? 0);
+
+  let pushUpdated = false;
+  let conflictedIds: string[] = [];
 
   if (localRecords.length > 0) {
     const pushRes = await hardenedPostJson<{
       accepted: Array<{ itemId: string; revision: number; updatedAt: number }>;
+      conflicts?: Array<{ itemId: string; serverRevision: number }>;
     }>(
       `${baseUrl}/api/sync/push`,
       {
@@ -371,19 +400,50 @@ export async function syncWithZeroKnowledgeServer(
       if (acc) {
         r.revision = acc.revision;
         r.updatedAt = acc.updatedAt;
+        pushUpdated = true;
       }
     }
+    conflictedIds = (pushRes.conflicts ?? []).map((c) => c.itemId);
   }
 
-  const pullRes = await hardenedPostJson<{ items: StoredEncryptedRecord[] }>(
+  let pullRes = await hardenedPostJson<{ items: StoredEncryptedRecord[] }>(
     `${baseUrl}/api/sync/pull`,
-    { since: 0 },
+    { since: baseCursor },
     token
   );
 
-  const finalRecords = await mergeAuthenticatedCloudRecords(localRecords, pullRes.items);
-  saveEncryptedRecords(finalRecords);
-  return { records: finalRecords, message: `已安全同步 ${finalRecords.length} 条三层密文记录` };
+  // Conflict fallback: if a push conflicted and the incremental pull didn't return all conflicted items, fall back to since: 0
+  if (conflictedIds.length > 0 && baseCursor > 0) {
+    const pulledIds = new Set(pullRes.items.map((it) => it.itemId));
+    if (conflictedIds.some((id) => !pulledIds.has(id))) {
+      pullRes = await hardenedPostJson<{ items: StoredEncryptedRecord[] }>(
+        `${baseUrl}/api/sync/pull`,
+        { since: 0 },
+        token
+      );
+    }
+  }
+
+  const mergeRes = await mergeAuthenticatedCloudRecords(localRecords, pullRes.items);
+  const nextLastPullSince = Math.max(baseCursor, mergeRes.maxAcceptedUpdatedAt);
+  const nextMeta: VaultMeta =
+    nextLastPullSince !== (meta.lastPullSince ?? 0)
+      ? { ...meta, lastPullSince: nextLastPullSince }
+      : meta;
+
+  if (mergeRes.changed || pushUpdated) {
+    saveEncryptedRecords(mergeRes.records);
+  }
+  if (nextMeta !== meta) {
+    saveVaultMeta(nextMeta);
+  }
+
+  return {
+    records: mergeRes.records,
+    meta: nextMeta,
+    changed: mergeRes.changed || pushUpdated,
+    message: `已安全同步 ${mergeRes.records.length} 条三层密文记录`,
+  };
 }
 
 export async function restoreFromCloudflareServer(
@@ -419,18 +479,18 @@ export async function restoreFromCloudflareServer(
       ver.token
     );
 
-    const verifiedRecords = await mergeAuthenticatedCloudRecords([], pullRes.items);
-
+    const mergeRes = await mergeAuthenticatedCloudRecords([], pullRes.items);
     const newMeta: VaultMeta = {
       email,
       saltB64: ch.saltB64,
       serverUrl: baseUrl,
       autoSync: true,
+      lastPullSince: mergeRes.maxAcceptedUpdatedAt,
       canaryEnvelope: await createCanaryEnvelopeSession(),
     };
     saveVaultMeta(newMeta);
-    saveEncryptedRecords(verifiedRecords);
-    return { meta: newMeta, records: verifiedRecords };
+    saveEncryptedRecords(mergeRes.records);
+    return { meta: newMeta, records: mergeRes.records };
   } catch (err) {
     await lockCryptoSession();
     throw err;
@@ -496,6 +556,7 @@ export async function changeMasterPasswordAndSync(
   const nextMeta: VaultMeta = {
     ...meta,
     saltB64: newSaltB64,
+    lastPullSince: 0,
     canaryEnvelope: res.newCanary,
   };
 

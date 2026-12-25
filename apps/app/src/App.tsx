@@ -334,8 +334,11 @@ export const App: React.FC = () => {
       if (!activeMeta.autoSync) return;
       try {
         const res = await syncWithZeroKnowledgeServer(activeMeta, nextRecords);
+        setMeta(res.meta);
         setRecords(res.records);
-        setServices(await buildServiceSummariesSession(res.records));
+        if (res.changed) {
+          setServices(await buildServiceSummariesSession(res.records));
+        }
       } catch {
         // Silent failure offline; local encrypted cache is already safe
       }
@@ -402,6 +405,7 @@ export const App: React.FC = () => {
             saltB64,
             serverUrl: serverUrl.trim() || 'https://your-aegis-sync.workers.dev',
             autoSync: true,
+            lastPullSince: 0,
             canaryEnvelope,
           };
           saveVaultMeta(newMeta);
@@ -803,12 +807,22 @@ export const App: React.FC = () => {
     if (!meta) return;
     setSyncing(true);
     try {
-      const updatedMeta: VaultMeta = { ...meta, serverUrl: serverUrl.trim() || meta.serverUrl, autoSync };
+      const nextServerUrl = serverUrl.trim() || meta.serverUrl;
+      const serverChanged = nextServerUrl.replace(/\/+$/, '') !== meta.serverUrl.replace(/\/+$/, '');
+      const updatedMeta: VaultMeta = {
+        ...meta,
+        serverUrl: nextServerUrl,
+        autoSync,
+        lastPullSince: 0,
+      };
       saveVaultMeta(updatedMeta);
       setMeta(updatedMeta);
-      const res = await syncWithZeroKnowledgeServer(updatedMeta, records);
+      const res = await syncWithZeroKnowledgeServer(updatedMeta, records, { forceFullPull: true });
+      setMeta(res.meta);
       setRecords(res.records);
-      setServices(await buildServiceSummariesSession(res.records));
+      if (res.changed || serverChanged) {
+        setServices(await buildServiceSummariesSession(res.records));
+      }
       showToastMsg(`☁️ ${res.message}`);
     } catch (err) {
       showToastMsg(`同步失败：${err instanceof Error ? err.message : '请检查网络'}`);

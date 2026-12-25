@@ -123,6 +123,12 @@ pub struct StoredEncryptedRecord {
     pub dirty: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MergeCloudResult {
+    pub changed: bool,
+    pub max_accepted_updated_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultMeta {
@@ -137,6 +143,8 @@ pub struct VaultMeta {
     pub meta_policy_mac: String,
     #[serde(default)]
     pub duress_hash: String,
+    #[serde(default)]
+    pub last_pull_since: i64,
     pub canary_envelope: EncryptedEnvelope,
 }
 
@@ -908,12 +916,12 @@ impl VaultSession {
     }
 
     /// Lightweight pull using an already-authenticated Bearer token (safe to run on a background thread!).
-    pub fn pull_cloud_with_token(server_url: &str, token: &str) -> Result<Vec<StoredEncryptedRecord>, String> {
+    pub fn pull_cloud_with_token(server_url: &str, token: &str, since: i64) -> Result<Vec<StoredEncryptedRecord>, String> {
         let base = server_url.trim_end_matches('/');
         let pull_res = net_sync::hardened_post_json(
             &format!("{}/api/sync/pull", base),
             Some(token),
-            &json!({ "since": 0 }),
+            &json!({ "since": since.max(0) }),
         )?;
         let mut out = Vec::new();
         if let Some(items) = pull_res.get("items").and_then(|v| v.as_array()) {
@@ -964,18 +972,23 @@ impl VaultSession {
         Some((false, inner_ts))
     }
 
-    /// Merges remote cloud records into local_records with authenticated anti-rollback & anti-fake-delete checks.
-    /// Short-circuits byte-identical envelopes before unsealing the key ring, batches key-ring unsealing
-    /// once for all non-identical candidates, and returns the list of changed `item_id`s.
-    pub fn merge_cloud_records_with_changes(
+    /// Internal unified merge engine combining PR #9's pre-unseal short-circuit & batched unseal
+    /// with PR #8's validated high-water-mark pull cursor tracking.
+    fn merge_cloud_records_internal(
         &mut self,
         local_records: &mut Vec<StoredEncryptedRecord>,
         remote_records: Vec<StoredEncryptedRecord>,
-    ) -> Vec<String> {
+    ) -> (Vec<String>, i64) {
+        if remote_records.is_empty() {
+            return (Vec::new(), 0);
+        }
+
         let mut merged: HashMap<String, StoredEncryptedRecord> = HashMap::new();
         for r in local_records.drain(..) {
             merged.insert(r.item_id.clone(), r);
         }
+
+        let mut max_accepted_updated_at: i64 = 0;
 
         // Pre-filter before unsealing the key ring: skip identical envelopes whose `deleted` flag
         // matches and that do not advance `revision` on a clean local record.
@@ -991,6 +1004,9 @@ impl VaultSession {
                     && sr.deleted == ex.deleted
                     && (ex.dirty || sr.revision <= ex.revision)
                 {
+                    if sr.updated_at > max_accepted_updated_at {
+                        max_accepted_updated_at = sr.updated_at;
+                    }
                     continue;
                 }
             }
@@ -999,7 +1015,7 @@ impl VaultSession {
 
         if candidates.is_empty() {
             *local_records = merged.into_values().collect();
-            return Vec::new();
+            return (Vec::new(), max_accepted_updated_at);
         }
 
         let mut changed_ids: Vec<String> = Vec::new();
@@ -1009,13 +1025,15 @@ impl VaultSession {
                 let Some((sr_shred, sr_inner_ts)) =
                     Self::inspect_authenticated_record_with_ring(&sr, ring)
                 else {
-                    // Skip undecryptable, transplanted, or fake-deleted record!
+                    // Skip undecryptable, transplanted, or fake-deleted record! Never advance cursor from it.
                     continue;
                 };
                 if sr_shred {
                     sr.deleted = true;
                 }
+                sr.dirty = false;
 
+                let mut rejected_rollback = false;
                 let take = match merged.get(&sr.item_id) {
                     None => true,
                     Some(ex) => {
@@ -1024,6 +1042,7 @@ impl VaultSession {
                         {
                             if sr_inner_ts < ex_inner_ts {
                                 // Anti-rollback: never overwrite a newer authenticated state with an older ciphertext!
+                                rejected_rollback = true;
                                 false
                             } else if sr_inner_ts > ex_inner_ts {
                                 true
@@ -1037,6 +1056,12 @@ impl VaultSession {
                         }
                     }
                 };
+                if rejected_rollback {
+                    continue;
+                }
+                if sr.updated_at > max_accepted_updated_at {
+                    max_accepted_updated_at = sr.updated_at;
+                }
                 if take {
                     let id = sr.item_id.clone();
                     merged.insert(id.clone(), sr);
@@ -1052,7 +1077,32 @@ impl VaultSession {
         if !changed_ids.is_empty() {
             let _ = save_records(local_records);
         }
-        changed_ids
+        (changed_ids, max_accepted_updated_at)
+    }
+
+    /// Merges remote cloud records into local_records with authenticated anti-rollback & anti-fake-delete checks.
+    /// Returns both whether local records changed and the maximum `updated_at` among validated non-rollback records.
+    pub fn merge_cloud_records_with_cursor(
+        &mut self,
+        local_records: &mut Vec<StoredEncryptedRecord>,
+        remote_records: Vec<StoredEncryptedRecord>,
+    ) -> MergeCloudResult {
+        let (changed_ids, max_accepted_updated_at) =
+            self.merge_cloud_records_internal(local_records, remote_records);
+        MergeCloudResult {
+            changed: !changed_ids.is_empty(),
+            max_accepted_updated_at,
+        }
+    }
+
+    /// Short-circuits byte-identical envelopes before unsealing the key ring, batches key-ring unsealing
+    /// once for all non-identical candidates, and returns the list of changed `item_id`s.
+    pub fn merge_cloud_records_with_changes(
+        &mut self,
+        local_records: &mut Vec<StoredEncryptedRecord>,
+        remote_records: Vec<StoredEncryptedRecord>,
+    ) -> Vec<String> {
+        self.merge_cloud_records_internal(local_records, remote_records).0
     }
 
     /// Merges remote cloud records into local_records with authenticated anti-rollback & anti-fake-delete checks.
@@ -1069,10 +1119,10 @@ impl VaultSession {
 
     pub fn sync_cloudflare(
         &mut self,
-        meta: &VaultMeta,
+        meta: &mut VaultMeta,
         local_records: &mut Vec<StoredEncryptedRecord>,
     ) -> Result<(String, String), String> {
-        let base = meta.server_url.trim_end_matches('/');
+        let base = meta.server_url.trim_end_matches('/').to_string();
         let token = self.authenticate_cf(meta)?;
 
         // Only push records that are new (revision == 0) or locally modified (dirty == true)!
@@ -1089,12 +1139,19 @@ impl VaultSession {
             })
             .collect();
 
+        let mut had_conflicts = false;
         if !dirty_items.is_empty() {
             let push_res = net_sync::hardened_post_json(
                 &format!("{}/api/sync/push", base),
                 Some(&token),
                 &json!({ "items": dirty_items }),
             )?;
+
+            had_conflicts = push_res
+                .get("conflicts")
+                .and_then(|v| v.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
 
             if let Some(accepted) = push_res.get("accepted").and_then(|v| v.as_array()) {
                 for a in accepted {
@@ -1113,8 +1170,13 @@ impl VaultSession {
             }
         }
 
-        let remote = Self::pull_cloud_with_token(base, &token)?;
-        let _ = self.merge_cloud_records(local_records, remote);
+        let pull_since = if had_conflicts { 0 } else { meta.last_pull_since.max(0) };
+        let remote = Self::pull_cloud_with_token(&base, &token, pull_since)?;
+        let merge_res = self.merge_cloud_records_with_cursor(local_records, remote);
+        if merge_res.max_accepted_updated_at > meta.last_pull_since {
+            meta.last_pull_since = merge_res.max_accepted_updated_at;
+            let _ = save_meta(meta);
+        }
         save_records(local_records)?;
         let active_n = local_records.iter().filter(|r| !r.deleted).count();
         Ok((format!("已同步 {} 条三层密文记录", active_n), token))
@@ -1205,6 +1267,7 @@ impl VaultSession {
 
         meta.salt_b64 = new_salt_b64;
         meta.canary_envelope = new_canary;
+        meta.last_pull_since = 0;
         meta.meta_policy_mac = new_session.sign_meta_policy(meta);
         save_meta(meta)?;
         save_records(&next_records)?;
@@ -1448,30 +1511,9 @@ pub fn restore_from_cloudflare(
     )?;
     let token = ver.get("token").and_then(|v| v.as_str()).ok_or("认证失败")?;
 
-    let pull = net_sync::hardened_post_json(
-        &format!("{}/api/sync/pull", base),
-        Some(token),
-        &json!({ "since": 0 }),
-    )?;
+    let pulled = VaultSession::pull_cloud_with_token(base, token, 0)?;
     let mut records = Vec::new();
-    if let Some(arr) = pull.get("items").and_then(|v| v.as_array()) {
-        if !arr.is_empty() {
-            let _ = session.with_ring(|ring| {
-                for v in arr {
-                    if let Ok(mut rec) = serde_json::from_value::<StoredEncryptedRecord>(v.clone()) {
-                        if let Some((is_shred, _)) = VaultSession::inspect_authenticated_record_with_ring(&rec, ring) {
-                            if is_shred {
-                                rec.deleted = true;
-                            }
-                            rec.dirty = false;
-                            records.push(rec);
-                        }
-                    }
-                }
-                Ok(())
-            });
-        }
-    }
+    let merge_res = session.merge_cloud_records_with_cursor(&mut records, pulled);
 
     if save_dpapi {
         let _ = platform::dpapi_save_secret_key(secret_key);
@@ -1486,6 +1528,7 @@ pub fn restore_from_cloudflare(
         require_phone_approval: false,
         meta_policy_mac: String::new(),
         duress_hash: String::new(),
+        last_pull_since: merge_res.max_accepted_updated_at,
         canary_envelope: session.create_canary()?,
     };
     meta.meta_policy_mac = session.sign_meta_policy(&meta);
@@ -1573,6 +1616,7 @@ pub fn run_bg_sync_job(
     };
 
     let mut accepted_out: Vec<(String, i64, i64)> = Vec::new();
+    let mut had_conflicts = false;
     if !dirty_records.is_empty() {
         let dirty_items: Vec<_> = dirty_records
             .iter()
@@ -1614,6 +1658,11 @@ pub fn run_bg_sync_job(
                 return Err(e);
             }
         };
+        had_conflicts = push_res
+            .get("conflicts")
+            .and_then(|v| v.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
         if let Some(accepted) = push_res.get("accepted").and_then(|v| v.as_array()) {
             for a in accepted {
                 if let (Some(id), Some(rev), Some(ts)) = (
@@ -1627,7 +1676,8 @@ pub fn run_bg_sync_job(
         }
     }
 
-    let remote = match VaultSession::pull_cloud_with_token(base, &token) {
+    let pull_since = if had_conflicts { 0 } else { meta.last_pull_since.max(0) };
+    let remote = match VaultSession::pull_cloud_with_token(base, &token, pull_since) {
         Ok(r) => r,
         Err(e) if e.contains("revoked") || e.contains("kill-switch") => {
             auth_key.zeroize();
@@ -1641,7 +1691,7 @@ pub fn run_bg_sync_job(
                     return Err(ae);
                 }
             };
-            match VaultSession::pull_cloud_with_token(base, &token) {
+            match VaultSession::pull_cloud_with_token(base, &token, pull_since) {
                 Ok(r) => r,
                 Err(pe) => {
                     auth_key.zeroize();
@@ -2043,6 +2093,254 @@ mod tests {
         assert_eq!(compute_cooldown_ms(7), 300_000);
         assert_eq!(compute_cooldown_ms(9), 300_000);
         assert_eq!(build_decoy_services().len(), 3);
+    }
+
+    #[test]
+    fn incremental_cursor_defaults_and_preserves_meta_policy_mac() {
+        let salt_b64 = B64.encode([7u8; 32]);
+        let mut sess = VaultSession::derive_and_seal(
+            "CursorPass#2026",
+            "A3-ABCDEF-123456-GHIJKL-789012-MNOPQR",
+            &salt_b64,
+        )
+        .unwrap();
+        let canary = sess.create_canary().unwrap();
+        let mut meta = VaultMeta {
+            email: "cursor@aegis.local".into(),
+            salt_b64,
+            server_url: DEFAULT_CF_URL.into(),
+            auto_sync: true,
+            require_phone_approval: true,
+            meta_policy_mac: String::new(),
+            duress_hash: String::new(),
+            last_pull_since: 0,
+            canary_envelope: canary,
+        };
+        meta.meta_policy_mac = sess.sign_meta_policy(&meta);
+        assert!(sess.verify_meta_policy(&meta));
+
+        // Legacy vault_meta.json without lastPullSince deserializes with last_pull_since == 0
+        let mut legacy_val = serde_json::to_value(&meta).unwrap();
+        legacy_val.as_object_mut().unwrap().remove("lastPullSince");
+        let mut deserialized: VaultMeta = serde_json::from_value(legacy_val).unwrap();
+        assert_eq!(deserialized.last_pull_since, 0);
+        assert!(sess.verify_meta_policy(&deserialized));
+
+        // Advancing last_pull_since keeps meta_policy_mac valid without re-signing
+        deserialized.last_pull_since = 1_760_000_000_000;
+        assert!(sess.verify_meta_policy(&deserialized));
+    }
+
+    #[test]
+    fn incremental_cursor_never_advances_on_rejected_records_and_short_circuits_empty_delta() {
+        let salt_b64 = B64.encode([9u8; 32]);
+        let mut sess = VaultSession::derive_and_seal(
+            "CursorPass#2026",
+            "A3-ABCDEF-123456-GHIJKL-789012-MNOPQR",
+            &salt_b64,
+        )
+        .unwrap();
+
+        let make_svc = |id: &str, pw: &str, ts: i64| VaultServiceSecret {
+            id: id.into(),
+            category: "login".into(),
+            title: format!("Service {}", id),
+            url: "https://example.com".into(),
+            favorite: false,
+            is_honeypot: false,
+            trashed_at: None,
+            accounts: vec![AccountSecret {
+                id: "acc-1".into(),
+                label: "主力号".into(),
+                username: "u".into(),
+                password: pw.into(),
+                totp_secret: String::new(),
+                notes: String::new(),
+                custom_fields: Vec::new(),
+                password_history: Vec::new(),
+                updated_at: ts,
+            }],
+            updated_at: ts,
+        };
+
+        let env_v1 = sess.encrypt_service(&make_svc("svc-1", "OLD", 1000)).unwrap();
+        let env_v2 = sess.encrypt_service(&make_svc("svc-1", "NEW", 2000)).unwrap();
+        let mut local = vec![StoredEncryptedRecord {
+            item_id: "svc-1".into(),
+            envelope: env_v2.clone(),
+            revision: 2,
+            deleted: false,
+            updated_at: 2000,
+            dirty: false,
+        }];
+
+        // Empty delta short-circuits cleanly
+        let empty_res = sess.merge_cloud_records_with_cursor(&mut local, Vec::new());
+        assert!(!empty_res.changed);
+        assert_eq!(empty_res.max_accepted_updated_at, 0);
+
+        // Rollback + fake-delete + tampered envelopes must NEVER advance cursor
+        let mut tampered_env = env_v2.clone();
+        tampered_env.ciphertext = "AAAA".into();
+        let malicious_batch = vec![
+            StoredEncryptedRecord {
+                item_id: "svc-1".into(),
+                envelope: env_v1,
+                revision: 99,
+                deleted: false,
+                updated_at: 999_999,
+                dirty: false,
+            },
+            StoredEncryptedRecord {
+                item_id: "svc-1".into(),
+                envelope: env_v2,
+                revision: 100,
+                deleted: true,
+                updated_at: 888_888,
+                dirty: false,
+            },
+            StoredEncryptedRecord {
+                item_id: "svc-bad".into(),
+                envelope: tampered_env,
+                revision: 1,
+                deleted: false,
+                updated_at: 777_777,
+                dirty: false,
+            },
+        ];
+        let mal_res = sess.merge_cloud_records_with_cursor(&mut local, malicious_batch);
+        assert!(!mal_res.changed);
+        assert_eq!(mal_res.max_accepted_updated_at, 0);
+
+        // Valid newer update advances cursor to its server updated_at
+        let env_v3 = sess.encrypt_service(&make_svc("svc-1", "NEWER", 3500)).unwrap();
+        let valid_res = sess.merge_cloud_records_with_cursor(
+            &mut local,
+            vec![StoredEncryptedRecord {
+                item_id: "svc-1".into(),
+                envelope: env_v3,
+                revision: 3,
+                deleted: false,
+                updated_at: 4200,
+                dirty: false,
+            }],
+        );
+        assert!(valid_res.changed);
+        assert_eq!(valid_res.max_accepted_updated_at, 4200);
+    }
+
+    #[test]
+    fn pull_and_bg_sync_send_incremental_since_cursor_and_fallback_on_conflict() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded_since = Arc::new(Mutex::new(Vec::<i64>::new()));
+        let recorded_clone = Arc::clone(&recorded_since);
+
+        let salt_b64 = B64.encode([11u8; 32]);
+        let mut sess = VaultSession::derive_and_seal(
+            "NetSyncPass#2026",
+            "A3-ABCDEF-123456-GHIJKL-789012-MNOPQR",
+            &salt_b64,
+        )
+        .unwrap();
+        let auth_key = sess.with_ring(|r| Ok(r.auth_key)).unwrap();
+        let canary = sess.create_canary().unwrap();
+        let svc = VaultServiceSecret {
+            id: "svc-net-1".into(),
+            category: "login".into(),
+            title: "GitHub".into(),
+            url: "https://github.com".into(),
+            favorite: false,
+            is_honeypot: false,
+            trashed_at: None,
+            accounts: Vec::new(),
+            updated_at: 5000,
+        };
+        let env = sess.encrypt_service(&svc).unwrap();
+        let rec = StoredEncryptedRecord {
+            item_id: "svc-net-1".into(),
+            envelope: env,
+            revision: 1,
+            deleted: false,
+            updated_at: 5000,
+            dirty: false,
+        };
+        let rec_json = serde_json::to_value(&rec).unwrap();
+
+        // Spawn tiny HTTP/1.1 mock sync server handling 4 requests:
+        // 1) pull(since=0) -> [rec]
+        // 2) pull(since=5000) -> []
+        // 3) push(dirty) -> conflicts:[{itemId:"svc-net-1",serverRevision:2}]
+        // 4) pull(since=0) -> [rec] (conflict fallback)
+        let handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let body_str = req_str.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let body_val: serde_json::Value = serde_json::from_str(body_str).unwrap_or(json!({}));
+
+                let resp_json = if first_line.contains("/api/sync/push") {
+                    json!({
+                        "accepted": [],
+                        "conflicts": [{ "itemId": "svc-net-1", "serverRevision": 2 }],
+                        "serverTime": 9000
+                    })
+                } else {
+                    let since = body_val.get("since").and_then(|v| v.as_i64()).unwrap_or(-1);
+                    recorded_clone.lock().unwrap().push(since);
+                    let items = if since < 5000 { vec![rec_json.clone()] } else { vec![] };
+                    json!({ "items": items, "serverTime": 9000 })
+                };
+                let resp_body = resp_json.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let server_url = format!("http://{}", addr);
+        let mut meta = VaultMeta {
+            email: "net@aegis.local".into(),
+            salt_b64,
+            server_url,
+            auto_sync: true,
+            require_phone_approval: false,
+            meta_policy_mac: String::new(),
+            duress_hash: String::new(),
+            last_pull_since: 0,
+            canary_envelope: canary,
+        };
+
+        // 1. Initial bg sync sends since: 0 and receives 1 item
+        let res1 = run_bg_sync_job(meta.clone(), auth_key, Some("tok".into()), Vec::new()).unwrap();
+        assert_eq!(res1.remote.len(), 1);
+        let mut local = Vec::new();
+        let m1 = sess.merge_cloud_records_with_cursor(&mut local, res1.remote);
+        assert_eq!(m1.max_accepted_updated_at, 5000);
+        meta.last_pull_since = m1.max_accepted_updated_at;
+
+        // 2. Idle steady-state bg sync sends since: 5000 and receives 0 items
+        let res2 = run_bg_sync_job(meta.clone(), auth_key, Some("tok".into()), Vec::new()).unwrap();
+        assert!(res2.remote.is_empty());
+
+        // 3. Conflict on push forces fallback pull with since: 0
+        let mut dirty_rec = rec.clone();
+        dirty_rec.dirty = true;
+        let res3 = run_bg_sync_job(meta.clone(), auth_key, Some("tok".into()), vec![dirty_rec]).unwrap();
+        assert_eq!(res3.remote.len(), 1);
+
+        handle.join().unwrap();
+        assert_eq!(*recorded_since.lock().unwrap(), vec![0, 5000, 0]);
     }
 
     fn make_test_session() -> VaultSession {
