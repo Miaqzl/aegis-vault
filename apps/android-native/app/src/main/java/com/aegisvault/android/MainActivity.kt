@@ -54,7 +54,6 @@ import com.aegisvault.android.net.SessionRevokedException
 import com.aegisvault.android.net.SyncConflictException
 import com.aegisvault.android.net.UnauthorizedException
 import com.aegisvault.android.security.AndroidSecurity
-import com.aegisvault.android.sync.SyncMergeEngine
 import com.aegisvault.android.ui.ClipboardProgressBanner
 import com.aegisvault.android.ui.ColorCodedPasswordText
 import com.aegisvault.android.ui.LargeTypePasswordDialog
@@ -2226,7 +2225,7 @@ fun AegisAndroidM3App(
                                                             val recs = withValidToken(r) { client, t ->
                                                                 client.pullAllRecords(t, 0L)
                                                             }
-                                                            val mergeRes = SyncMergeEngine.mergeAuthenticatedRecordsWithCursor(emptyList(), recs, r)
+                                                            val mergeRes = mergeAuthenticatedRecords(emptyList(), recs, r)
                                                             lastPullSince = mergeRes.maxAcceptedUpdatedAt
                                                             cachedRecords = mergeRes.records
                                                             services = parseSummaries(mergeRes.records, r)
