@@ -147,9 +147,12 @@ fn encrypt_service_native(
 #[tauri::command]
 fn decrypt_service_jit_native(
     envelope: crypto::EncryptedEnvelope,
+    expected_item_id: String,
     state: State<'_, AppSecurityState>,
 ) -> Result<String, String> {
-    with_key_ring(&state, |ring| crypto::decrypt_envelope(&envelope, ring))
+    with_key_ring(&state, |ring| {
+        crypto::decrypt_envelope_for_item(&envelope, &expected_item_id, ring)
+    })
 }
 
 /// Decrypts a single account field strictly inside Rust RAM, writes directly to Win32 protected clipboard
@@ -158,12 +161,15 @@ fn decrypt_service_jit_native(
 #[tauri::command]
 fn copy_account_field_direct_native(
     envelope: crypto::EncryptedEnvelope,
+    expected_item_id: String,
     account_id: String,
     field: String,
     clear_after_secs: Option<u64>,
     state: State<'_, AppSecurityState>,
 ) -> Result<(), String> {
-    let mut json_str = with_key_ring(&state, |ring| crypto::decrypt_envelope(&envelope, ring))?;
+    let mut json_str = with_key_ring(&state, |ring| {
+        crypto::decrypt_envelope_for_item(&envelope, &expected_item_id, ring)
+    })?;
     let val: serde_json::Value = serde_json::from_str(&json_str).map_err(|e| e.to_string())?;
     json_str.zeroize();
 
@@ -239,7 +245,11 @@ fn rekey_vault_native(
     let mut reencrypted = Vec::with_capacity(items.len());
     with_key_ring(&state, |old_ring| {
         for item in &items {
-            let mut plain = crypto::decrypt_envelope(&item.envelope, old_ring)?;
+            if item.item_id.is_empty() || item.envelope.item_id != item.item_id {
+                return Err("Envelope itemId mismatch during rekey".into());
+            }
+            let mut plain =
+                crypto::decrypt_envelope_for_item(&item.envelope, &item.item_id, old_ring)?;
             let new_env = crypto::encrypt_envelope(&plain, &item.item_id, &new_ring)?;
             plain.zeroize();
             reencrypted.push(RekeyItemOutput {

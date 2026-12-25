@@ -162,7 +162,10 @@ class CloudflareSyncClient(private val baseUrl: String) {
         val ch = try {
             postJson("/api/auth/challenge", JSONObject().put("email", cleanEmail))
         } catch (e: AccountLoginLockedException) {
-            throw IllegalStateException("该账号已因远程熔断或胁迫触发被锁定登录，请先在受信任设备上修改主密码或手动解除锁定")
+            throw AccountLoginLockedException(
+                "该账号已因远程熔断或胁迫触发被锁定登录，请先在受信任设备上修改主密码或手动解除锁定",
+                e.lockedAt
+            )
         } catch (e: Exception) {
             if (e.message?.contains("not found", ignoreCase = true) == true || e.message?.contains("404") == true) {
                 throw IllegalStateException("云端未找到该账号：请先在电脑端点击「云同步」，或在此切换到「注册新账号」")

@@ -858,6 +858,10 @@ fun AegisAndroidM3App(
                                             masterPassword = ""
                                             usePasswordFallback = false
                                             unlockWithKeyRing(res.ring, res.token, res.records)
+                                        } catch (lockedErr: AccountLoginLockedException) {
+                                            throw lockedErr
+                                        } catch (revokedErr: SessionRevokedException) {
+                                            throw revokedErr
                                         } catch (cloudErr: Exception) {
                                             // Offline Encrypted Cache Fallback!
                                             val cache = AndroidSecurity.loadOfflineCache(activity)

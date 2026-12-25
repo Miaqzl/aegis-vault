@@ -389,15 +389,30 @@ export default {
       const user = await env.DB.prepare('SELECT * FROM users WHERE email = ?').bind(email).first<UserRow>();
       if (!user) return jsonResp({ error: 'Account not found' }, 404, allowedOrigin);
       if (isUserLoginLocked(user)) {
-        return jsonResp(
-          {
-            error: 'Account login is locked after security revocation. Rotate credentials via rekey or unlock from a trusted session.',
-            locked: true,
-            lockedAt: user.auth_locked_at ?? null,
-          },
-          423,
-          allowedOrigin
-        );
+        // Allow ONLY a surviving non-revoked trusted session (with valid anti-replay signature)
+        // to obtain a re-authentication challenge for /api/auth/rekey; /api/auth/verify remains 423-locked.
+        let trustedSurvivingSession = false;
+        const chAuthHeader = request.headers.get('Authorization');
+        const chSess = await verifySessionToken(chAuthHeader, env.SESSION_SIGNING_SECRET);
+        if (chSess && chSess.uid === user.id) {
+          const curSv = typeof user.session_version === 'number' ? user.session_version : 1;
+          const tokSv = typeof chSess.sv === 'number' ? chSess.sv : 1;
+          if (tokSv >= curSv) {
+            const rawTok = chAuthHeader!.slice(7).trim();
+            trustedSurvivingSession = await verifyAntiReplay(request, rawBody, rawTok, env.DB);
+          }
+        }
+        if (!trustedSurvivingSession) {
+          return jsonResp(
+            {
+              error: 'Account login is locked after security revocation. Rotate credentials via rekey or unlock from a trusted session.',
+              locked: true,
+              lockedAt: user.auth_locked_at ?? null,
+            },
+            423,
+            allowedOrigin
+          );
+        }
       }
 
       const challenge = randomBase64Url(32);
@@ -427,7 +442,6 @@ export default {
 
       const user = await env.DB.prepare('SELECT * FROM users WHERE email = ?').bind(email).first<UserRow>();
       if (user && isUserLoginLocked(user)) {
-        await env.DB.prepare('DELETE FROM auth_challenges WHERE email = ?').bind(email).run();
         return jsonResp(
           {
             error: 'Account login is locked after security revocation. Rotate credentials via rekey or unlock from a trusted session.',
@@ -490,6 +504,63 @@ export default {
 
     // 4. Atomic Zero-Knowledge Re-Key (master password change)
     if (path === '/api/auth/rekey') {
+      const ua = request.headers.get('User-Agent') ?? 'Unknown Client';
+      const defaultDevLabel = ua.includes('Android')
+        ? 'Android 客户端'
+        : ua.includes('Native')
+          ? 'Windows 电脑端'
+          : '未知客户端';
+      const deviceName =
+        typeof body.deviceName === 'string' && body.deviceName.trim()
+          ? body.deviceName.trim()
+          : defaultDevLabel;
+
+      const currentSignature = typeof body.currentSignature === 'string' ? body.currentSignature : '';
+      if (!currentSignature) {
+        await recordSecurityEvent(
+          env.DB,
+          request,
+          sess.uid,
+          'rekey_fail',
+          deviceName,
+          '主密码重加密被拒绝：缺少当前凭证挑战签名'
+        );
+        return jsonResp({ error: 'Current credential re-authentication required' }, 401, allowedOrigin);
+      }
+
+      const normalizedEmail = sess.email.trim().toLowerCase();
+      const user = await env.DB.prepare('SELECT auth_verifier FROM users WHERE id = ?')
+        .bind(sess.uid)
+        .first<{ auth_verifier: string }>();
+      const ch = await env.DB.prepare('SELECT * FROM auth_challenges WHERE email = ?')
+        .bind(normalizedEmail)
+        .first<ChallengeRow>();
+
+      if (!user || !ch || ch.expires_at < Date.now()) {
+        await recordSecurityEvent(
+          env.DB,
+          request,
+          sess.uid,
+          'rekey_fail',
+          deviceName,
+          '主密码重加密被拒绝：重认证挑战不存在或已过期'
+        );
+        return jsonResp({ error: 'Rekey challenge expired or invalid' }, 401, allowedOrigin);
+      }
+
+      const validCurrentSig = await verifyChallengeResponse(user.auth_verifier, ch.challenge, currentSignature);
+      if (!validCurrentSig) {
+        await recordSecurityEvent(
+          env.DB,
+          request,
+          sess.uid,
+          'rekey_fail',
+          deviceName,
+          '主密码重加密被拒绝：当前凭证挑战签名验证失败'
+        );
+        return jsonResp({ error: 'Invalid current authentication signature' }, 401, allowedOrigin);
+      }
+
       const newSaltB64 = typeof body.newSaltB64 === 'string' ? body.newSaltB64 : '';
       const newAuthVerifier = typeof body.newAuthVerifier === 'string' ? body.newAuthVerifier : '';
       const items = Array.isArray(body.items) ? body.items : [];
@@ -503,14 +574,20 @@ export default {
         }
       }
 
+      // Consume the challenge only after verification and payload validation succeed
+      await env.DB.prepare('DELETE FROM auth_challenges WHERE email = ?').bind(normalizedEmail).run();
+
       const now = Date.now();
       const nextSv = currentSv + 1;
+      const wasLocked = isUserLoginLocked(userSvRow);
       await env.DB.prepare(
         'UPDATE users SET salt_b64 = ?, auth_verifier = ?, session_version = ?, login_locked = 0, auth_locked_at = NULL WHERE id = ?'
       )
         .bind(newSaltB64, newAuthVerifier, nextSv, sess.uid)
         .run();
-      await env.DB.prepare('DELETE FROM auth_challenges WHERE email = ?').bind(sess.email).run();
+      await env.DB.prepare("UPDATE approval_requests SET status = 'denied' WHERE user_id = ? AND status = 'pending'")
+        .bind(sess.uid)
+        .run();
       await env.DB.prepare('DELETE FROM vault_items WHERE user_id = ?').bind(sess.uid).run();
 
       for (const it of items) {
@@ -521,16 +598,18 @@ export default {
           .bind(sess.uid, item.itemId, JSON.stringify(item.envelope), item.deleted ? 1 : 0, now)
           .run();
       }
-      const deviceName =
-        typeof body.deviceName === 'string' && body.deviceName.trim() ? body.deviceName.trim() : '受信任设备';
+
       await recordSecurityEvent(
         env.DB,
         request,
         sess.uid,
-        'rekey_unlock',
+        'rekey',
         deviceName,
-        `已完成主密码轮换并解除登录锁定（会话版本升级至 v${nextSv}）`
+        wasLocked
+          ? `主密码重加密完成并解除登录锁定（会话版本升级至 v${nextSv}），所有历史会话已强制失效`
+          : `主密码重加密完成（会话版本升级至 v${nextSv}），所有历史会话已强制失效`
       );
+
       const freshToken = await createSessionToken(
         { uid: sess.uid, email: sess.email, sv: nextSv, exp: now + 1000 * 60 * 60 * 12 },
         env.SESSION_SIGNING_SECRET

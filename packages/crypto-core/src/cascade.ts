@@ -79,11 +79,16 @@ export function encryptEnvelope<T>(
  */
 export function decryptEnvelope<T>(
   envelope: EncryptedEnvelope,
-  keys: Pick<DerivedKeyRing, 'innerKey' | 'customKey' | 'outerKey'>
+  keys: Pick<DerivedKeyRing, 'innerKey' | 'customKey' | 'outerKey'>,
+  expectedItemId?: string
 ): T {
   if (envelope.v !== 1 || envelope.alg !== 'XCHACHA20P1305+CUSTOMMIX+AES256GCM') {
     throw new Error(`Unsupported envelope version or algorithm: ${envelope.v}/${envelope.alg}`);
   }
+  if (expectedItemId !== undefined && (!expectedItemId || envelope.itemId !== expectedItemId)) {
+    throw new Error('Envelope itemId mismatch');
+  }
+  const boundItemId = expectedItemId ?? envelope.itemId;
 
   const innerNonce = base64ToBytes(envelope.innerNonce);
   const customTweak = base64ToBytes(envelope.customTweak);
@@ -91,7 +96,7 @@ export function decryptEnvelope<T>(
   const layer3 = base64ToBytes(envelope.ciphertext);
 
   const outerAAD = buildAAD(
-    envelope.itemId,
+    boundItemId,
     'outer',
     `${envelope.innerNonce}.${envelope.customTweak}.${envelope.outerNonce}`
   );
@@ -99,7 +104,7 @@ export function decryptEnvelope<T>(
 
   const layer1 = customMixDecrypt(layer2, keys.customKey, customTweak);
 
-  const innerAAD = buildAAD(envelope.itemId, 'inner', envelope.innerNonce);
+  const innerAAD = buildAAD(boundItemId, 'inner', envelope.innerNonce);
   const plaintext = xchacha20poly1305(keys.innerKey, innerNonce, innerAAD).decrypt(layer1);
 
   const json = bytesToUtf8(plaintext);
