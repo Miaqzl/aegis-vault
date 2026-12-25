@@ -177,6 +177,20 @@ private fun relativeSyncLabel(lastSyncMs: Long): String {
     }
 }
 
+internal const val PLACEHOLDER_SERVER_HOST = "your-aegis-sync.workers.dev"
+internal const val PASSPHRASE_MIN_WORDS = 4
+internal const val PASSPHRASE_MAX_WORDS = 10
+
+internal fun isPlaceholderServerUrl(url: String): Boolean {
+    val trimmed = url.trim().lowercase()
+    return trimmed.isEmpty() || trimmed.contains(PLACEHOLDER_SERVER_HOST)
+}
+
+internal fun unacknowledgedApprovals(
+    liveApprovals: List<PendingApprovalItem>,
+    dismissedIds: Set<String>,
+): List<PendingApprovalItem> = liveApprovals.filter { it.requestId !in dismissedIds }
+
 sealed class AndroidEditorTarget {
     data object NewService : AndroidEditorTarget()
     data class AppendAccount(val svc: AndroidServiceSummary) : AndroidEditorTarget()
@@ -198,7 +212,7 @@ fun AegisAndroidM3App(
     var isRegisterMode by remember { mutableStateOf(false) }
     var email by remember { mutableStateOf(AndroidSecurity.loadEmail(activity)) }
     var serverUrl by remember { mutableStateOf(AndroidSecurity.loadServerUrl(activity)) }
-    var showServerFieldOnAuth by remember { mutableStateOf(false) }
+    var showServerFieldOnAuth by remember { mutableStateOf(isPlaceholderServerUrl(serverUrl)) }
     var secretKey by remember { mutableStateOf(AndroidSecurity.loadSecretKeyHardware(activity) ?: "") }
     var masterPassword by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -224,6 +238,7 @@ fun AegisAndroidM3App(
     var cachedRecords by remember { mutableStateOf<List<CloudVaultRecord>>(emptyList()) }
     var services by remember { mutableStateOf<List<AndroidServiceSummary>>(emptyList()) }
     var pendingApprovals by remember { mutableStateOf<List<PendingApprovalItem>>(emptyList()) }
+    var dismissedApprovalIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var securityEvents by remember { mutableStateOf<List<SecurityEventItem>>(emptyList()) }
     var sessionVersion by remember { mutableIntStateOf(1) }
     var loginLocked by remember { mutableStateOf(false) }
@@ -293,6 +308,7 @@ fun AegisAndroidM3App(
             token = null
             detailSheetId = null
             editorTarget = null
+            dismissedApprovalIds = emptySet()
             usePasswordFallback = false
             hasSavedKeyRing = AndroidSecurity.hasKeyRingHardware(activity)
         }
@@ -311,7 +327,7 @@ fun AegisAndroidM3App(
                     subtitle = email.ifBlank { "验证后由系统硬件解封会话密钥" },
                     requireHardwareStrong = hwGated,
                     onSuccess = { triggerHardwareUnlock() },
-                    onError = { /* User can tap the button on screen to retry or switch to password */ },
+                    onError = { err -> toastMsg = "验证未通过：$err" },
                 )
             }
         }
@@ -324,6 +340,7 @@ fun AegisAndroidM3App(
         active?.wipe()
         services = emptyList()
         pendingApprovals = emptyList()
+        dismissedApprovalIds = emptySet()
         detailSheetId = null
         editorTarget = null
         offlineMode = false
@@ -418,10 +435,10 @@ fun AegisAndroidM3App(
             // 1. Independent PC approval polling (errors here NEVER skip vault sync!)
             try {
                 val list = withContext(Dispatchers.IO) { client.fetchPendingApprovals(activeTok, r) }
-                val hadNone = pendingApprovals.isEmpty()
                 pendingApprovals = list
-                if (hadNone && list.isNotEmpty() && selectedTab != 1) {
-                    selectedTab = 1
+                if (dismissedApprovalIds.isNotEmpty()) {
+                    val activeIds = list.map { it.requestId }.toSet()
+                    dismissedApprovalIds = dismissedApprovalIds.intersect(activeIds)
                 }
             } catch (_: SessionRevokedException) {
                 lockVaultOnRevocation()
@@ -567,6 +584,21 @@ fun AegisAndroidM3App(
                                 fontWeight = FontWeight.SemiBold,
                             )
                         }
+                        if (toastMsg != null) {
+                            Spacer(Modifier.height(12.dp))
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = m3.errorContainer,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    toastMsg!!,
+                                    color = m3.onErrorContainer,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                )
+                            }
+                        }
                         Spacer(Modifier.height(10.dp))
                         TextButton(onClick = { usePasswordFallback = true }) {
                             Text("改用主密码登录 / 切换账号", color = m3.textMuted, fontSize = 12.5.sp)
@@ -710,6 +742,7 @@ fun AegisAndroidM3App(
                         }
                     }
                     if (showServerFieldOnAuth) {
+                        val isPlaceholderUrl = isPlaceholderServerUrl(serverUrl)
                         OutlinedTextField(
                             value = serverUrl,
                             onValueChange = {
@@ -720,6 +753,17 @@ fun AegisAndroidM3App(
                                 AndroidSecurity.saveServerUrl(activity, it)
                             },
                             label = { Text("自定义同步服务器地址（支持自托管 / CF）") },
+                            isError = isPlaceholderUrl,
+                            supportingText = if (isPlaceholderUrl) {
+                                {
+                                    Text(
+                                        "当前为默认占位地址（$PLACEHOLDER_SERVER_HOST），请先替换为您的实际同步服务器域名",
+                                        fontSize = 11.5.sp,
+                                    )
+                                }
+                            } else {
+                                null
+                            },
                             singleLine = true,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth(),
@@ -746,6 +790,11 @@ fun AegisAndroidM3App(
                     Spacer(Modifier.height(18.dp))
                     Button(
                         onClick = {
+                            if (isPlaceholderServerUrl(serverUrl)) {
+                                showServerFieldOnAuth = true
+                                toastMsg = "请先将同步服务器地址替换为您的实际服务域名"
+                                return@Button
+                            }
                             if (email.isBlank() || secretKey.isBlank() || masterPassword.length < 8) {
                                 toastMsg = "请填写邮箱、Secret Key 与至少 8 位主密码"
                                 return@Button
@@ -1056,8 +1105,7 @@ fun AegisAndroidM3App(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
-                .statusBarsPadding(),
+                .padding(padding),
         ) {
             Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 10.dp)) {
                 // Offline Encrypted Cache Indicator Banner
@@ -1074,6 +1122,66 @@ fun AegisAndroidM3App(
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
                         )
+                    }
+                }
+
+                // Non-blocking dismissible banner for incoming desktop approval requests
+                val unackApprovals = remember(liveApprovals, dismissedApprovalIds) {
+                    unacknowledgedApprovals(liveApprovals, dismissedApprovalIds)
+                }
+                AnimatedVisibility(
+                    visible = unackApprovals.isNotEmpty() && selectedTab != 1,
+                    enter = fadeIn(tween(180)) + slideInVertically { -it / 2 },
+                    exit = fadeOut(tween(180)) + slideOutVertically { -it / 2 },
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = m3.primaryContainer,
+                        border = BorderStroke(1.dp, m3.primary.copy(alpha = 0.25f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Icons.Rounded.NotificationsActive,
+                                contentDescription = null,
+                                tint = m3.onPrimaryContainer,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "收到 ${unackApprovals.size} 条待处理桌面审批请求",
+                                color = m3.onPrimaryContainer,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = { selectedTab = 1 },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text("查看", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                            IconButton(
+                                onClick = {
+                                    dismissedApprovalIds = dismissedApprovalIds + unackApprovals.map { it.requestId }
+                                },
+                                modifier = Modifier.size(28.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Close,
+                                    contentDescription = "忽略提示",
+                                    tint = m3.onPrimaryContainer,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -1858,8 +1966,13 @@ fun AegisAndroidM3App(
                                         }
                                         Slider(
                                             value = genWordCount.toFloat(),
-                                            onValueChange = { genWordCount = it.toInt(); regen() },
-                                            valueRange = 3f..8f,
+                                            onValueChange = {
+                                                genWordCount = kotlin.math.round(it)
+                                                    .toInt()
+                                                    .coerceIn(PASSPHRASE_MIN_WORDS, PASSPHRASE_MAX_WORDS)
+                                                regen()
+                                            },
+                                            valueRange = PASSPHRASE_MIN_WORDS.toFloat()..PASSPHRASE_MAX_WORDS.toFloat(),
                                         )
                                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                                             Text("首字母大写", fontSize = 13.sp, color = m3.text)

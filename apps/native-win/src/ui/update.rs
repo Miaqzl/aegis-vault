@@ -10,10 +10,10 @@ use crate::ui::{
     extract_hwnd_task, set_session_unlocked, shuffled_keypad, touch_activity, AegisApp, AuthMode,
     EditForm, JitReveal, Message, RailTab,
 };
-use crate::vault::{self, RemoteLoginPollResult, VaultSession};
+use crate::vault::{self, BgSyncResult, RemoteLoginPollResult, VaultSession};
 use crate::win_security::platform;
 use iced::keyboard;
-use iced::widget::text_input;
+use iced::widget::{scrollable, text_input};
 use iced::{window, Size, Task};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -48,6 +48,9 @@ impl AegisApp {
         self.clipboard_label = None;
         self.clipboard_until = None;
         self.toast = None;
+        self.sync_inflight = false;
+        self.breach_scanned = false;
+        self.breach_hits.clear();
         self.auth_error = reason;
     }
 
@@ -212,13 +215,35 @@ impl AegisApp {
                         keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
                             let len = self.quick_access_matches().len();
                             if len > 0 {
-                                self.quick_selected_idx = (self.quick_selected_idx + 1) % len;
+                                let cur = self.quick_selected_idx.min(len - 1);
+                                self.quick_selected_idx = (cur + 1) % len;
+                                if len > 1 {
+                                    let y = (self.quick_selected_idx as f32 / (len - 1) as f32)
+                                        .clamp(0.0, 1.0);
+                                    return scrollable::snap_to(
+                                        self.quick_scroll_id.clone(),
+                                        scrollable::RelativeOffset { x: 0.0, y },
+                                    );
+                                }
+                            } else {
+                                self.quick_selected_idx = 0;
                             }
                         }
                         keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
                             let len = self.quick_access_matches().len();
                             if len > 0 {
-                                self.quick_selected_idx = (self.quick_selected_idx + len - 1) % len;
+                                let cur = self.quick_selected_idx.min(len - 1);
+                                self.quick_selected_idx = (cur + len - 1) % len;
+                                if len > 1 {
+                                    let y = (self.quick_selected_idx as f32 / (len - 1) as f32)
+                                        .clamp(0.0, 1.0);
+                                    return scrollable::snap_to(
+                                        self.quick_scroll_id.clone(),
+                                        scrollable::RelativeOffset { x: 0.0, y },
+                                    );
+                                }
+                            } else {
+                                self.quick_selected_idx = 0;
                             }
                         }
                         _ => {}
@@ -794,12 +819,15 @@ impl AegisApp {
             Message::SaveEditor => self.handle_save_editor(),
 
             // ===== Sync & Audit =====
-            Message::TriggerSync => self.handle_sync(),
+            Message::TriggerSync => self.handle_sync(true),
+            Message::AutoSyncTick => self.handle_sync(false),
+            Message::SyncFinished { manual, result } => self.handle_sync_finished(manual, result),
             Message::RunBreachAudit => {
                 if let Some(sess) = self.session.as_mut() {
                     match sess.run_breach_audit(&self.records) {
                         Ok(hits) => {
                             let n = hits.len();
+                            self.breach_scanned = true;
                             self.breach_hits = hits;
                             self.set_toast(if n == 0 {
                                 t(self.lang, "toast.breach_clean").to_string()
@@ -1048,24 +1076,23 @@ impl AegisApp {
                 Task::none()
             }
             Message::QuickSelectIndex(idx) => {
-                self.quick_selected_idx = idx;
+                let len = self.quick_access_matches().len();
+                self.quick_selected_idx = if len > 0 { idx.min(len - 1) } else { 0 };
                 Task::none()
             }
             Message::QuickCopySelectedPassword => {
                 let matches = self.quick_access_matches();
-                if let Some(svc) = matches
+                if let Some((svc, acc)) = matches
                     .get(self.quick_selected_idx)
                     .or_else(|| matches.first())
                 {
-                    if let Some(acc) = svc.accounts.first() {
-                        let sid = svc.id.clone();
-                        let aid = acc.id.clone();
-                        return self.update(Message::QuickCopyAndClose {
-                            service_id: sid,
-                            account_id: aid,
-                            field: "password".into(),
-                        });
-                    }
+                    let sid = svc.id.clone();
+                    let aid = acc.id.clone();
+                    return self.update(Message::QuickCopyAndClose {
+                        service_id: sid,
+                        account_id: aid,
+                        field: "password".into(),
+                    });
                 }
                 Task::none()
             }
@@ -1446,15 +1473,20 @@ impl AegisApp {
         Task::none()
     }
 
-    fn handle_sync(&mut self) -> Task<Message> {
-        if self.decoy_mode {
+    fn handle_sync(&mut self, manual: bool) -> Task<Message> {
+        if self.decoy_mode || self.sync_inflight {
             return Task::none();
         }
-        let (Some(mut meta), Some(sess)) = (self.meta.clone(), self.session.as_mut()) else {
+        let (Some(meta), Some(sess)) = (self.meta.clone(), self.session.as_mut()) else {
             return Task::none();
         };
         if meta.local_only || meta.server_url.trim().is_empty() {
-            self.set_toast(t(self.lang, "toast.sync_local_skip"));
+            if manual {
+                self.set_toast(t(self.lang, "toast.sync_local_skip"));
+            }
+            return Task::none();
+        }
+        if !manual && !meta.auto_sync {
             return Task::none();
         }
         if let Ok(bundle) = sess.auth_bundle() {
@@ -1464,36 +1496,298 @@ impl AegisApp {
                 .filter(|r| r.dirty || r.revision == 0)
                 .cloned()
                 .collect();
-            match vault::run_bg_sync_job(meta.clone(), bundle, self.cached_token.clone(), dirty) {
-                Ok(res) => {
-                    self.cached_token = Some(res.token);
-                    for (id, rev, ts) in res.accepted {
-                        if let Some(r) = self.records.iter_mut().find(|x| x.item_id == id) {
-                            r.revision = rev;
-                            r.updated_at = ts;
-                            r.dirty = false;
-                        }
+            let cached_token = self.cached_token.clone();
+            self.sync_inflight = true;
+            return Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        vault::run_bg_sync_job(meta, bundle, cached_token, dirty)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("sync task join error: {e}")))
+                },
+                move |result| Message::SyncFinished { manual, result },
+            );
+        }
+        Task::none()
+    }
+
+    fn handle_sync_finished(
+        &mut self,
+        manual: bool,
+        result: Result<BgSyncResult, String>,
+    ) -> Task<Message> {
+        self.sync_inflight = false;
+        if self.decoy_mode || self.session.is_none() {
+            return Task::none();
+        }
+        let (Some(mut meta), Some(sess)) = (self.meta.clone(), self.session.as_mut()) else {
+            return Task::none();
+        };
+        match result {
+            Ok(res) => {
+                self.cached_token = Some(res.token);
+                for (id, rev, ts) in res.accepted {
+                    if let Some(r) = self.records.iter_mut().find(|x| x.item_id == id) {
+                        r.revision = rev;
+                        r.updated_at = ts;
+                        r.dirty = false;
                     }
-                    let merge = sess.merge_cloud_records_with_cursor(&mut self.records, res.remote);
-                    if merge.max_accepted_updated_at > meta.last_pull_since {
-                        meta.last_pull_since = merge.max_accepted_updated_at;
-                        let _ = vault::save_meta(&meta);
-                        self.meta = Some(meta);
-                    }
-                    let _ = vault::save_records(&self.records);
-                    self.summaries = sess.build_summaries(&self.records);
-                    self.sync_status = t(self.lang, "vault.sync_done").to_string();
+                }
+                let merge = sess.merge_cloud_records_with_cursor(&mut self.records, res.remote);
+                if merge.max_accepted_updated_at > meta.last_pull_since {
+                    meta.last_pull_since = merge.max_accepted_updated_at;
+                    let _ = vault::save_meta(&meta);
+                    self.meta = Some(meta);
+                }
+                let _ = vault::save_records(&self.records);
+                self.summaries = sess.build_summaries(&self.records);
+                self.sync_status = t(self.lang, "vault.sync_done").to_string();
+                if manual {
                     self.set_toast(t(self.lang, "toast.sync_ok"));
                 }
-                Err(e) if e.contains("revoked") || e.contains("kill-switch") => {
-                    self.lock_now(Some(t(self.lang, "toast.lock_revoked").to_string()));
-                }
-                Err(e) => {
-                    self.sync_status = t(self.lang, "vault.sync_offline").to_string();
+            }
+            Err(e) if e.contains("revoked") || e.contains("kill-switch") => {
+                self.lock_now(Some(t(self.lang, "toast.lock_revoked").to_string()));
+            }
+            Err(e) => {
+                self.sync_status = t(self.lang, "vault.sync_offline").to_string();
+                if manual {
                     self.set_toast(tf(self.lang, "toast.sync_err", &[&e]));
                 }
             }
         }
         Task::none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{AccountSummary, VaultServiceSummary};
+    use crate::ui::theme::M3Seed;
+    use crate::ui::{spring::SpringF32, TypeFilter};
+
+    fn make_test_app() -> AegisApp {
+        AegisApp {
+            main_window_id: window::Id::unique(),
+            main_hwnd: 0,
+            quick_window_id: Some(window::Id::unique()),
+            quick_input_id: text_input::Id::unique(),
+            quick_scroll_id: scrollable::Id::unique(),
+            lang: crate::i18n::Lang::EnUs,
+            seed: M3Seed::PureWhite,
+            dark_mode: false,
+            shield: platform::build_status_initial(false, false, false, false, false),
+            strength_spring: SpringF32::new(0.5, 260.0, 26.0),
+            error_shake_at: None,
+            meta: None,
+            session: None,
+            records: Vec::new(),
+            summaries: Vec::new(),
+            decoy_mode: false,
+            lockout: Default::default(),
+            cached_token: None,
+            has_dpapi_sk: false,
+            has_dpapi_auth_bundle: false,
+            has_dpapi_pin_ring: false,
+            pin_busy: false,
+            auth_mode: AuthMode::Create,
+            email_input: String::new(),
+            secret_key_input: String::new(),
+            master_pw_input: String::new(),
+            server_url_input: String::new(),
+            local_only_opt: true,
+            allow_insecure_local_opt: false,
+            save_dpapi_opt: false,
+            auth_error: None,
+            busy: false,
+            show_vkb: false,
+            vkb_keys: Vec::new(),
+            remote_login_pending: false,
+            remote_login_handle: None,
+            remote_login_priv: None,
+            remote_login_bundle: None,
+            tab: RailTab::All,
+            type_filter: TypeFilter::All,
+            search_query: String::new(),
+            selected_service_id: None,
+            selected_account_idx: 0,
+            jit_reveal: None,
+            large_type_pw: None,
+            editor: None,
+            quick_query: String::new(),
+            quick_selected_idx: 0,
+            clipboard_label: None,
+            clipboard_until: None,
+            toast: None,
+            sync_status: String::new(),
+            sync_inflight: false,
+            last_activity: Instant::now(),
+            breach_scanning: false,
+            breach_scanned: false,
+            breach_hits: Vec::new(),
+            gen_passphrase_mode: false,
+            gen_len: 20,
+            gen_upper: true,
+            gen_lower: true,
+            gen_nums: true,
+            gen_syms: true,
+            gen_words: 5,
+            gen_capitalize: true,
+            gen_preview: String::new(),
+            gen_strength: (0, 0, ""),
+            settings_server_url: String::new(),
+            settings_local_only: true,
+            settings_allow_insecure: false,
+            rekey_new_pw: String::new(),
+            duress_pw_input: String::new(),
+            shamir_shares: Vec::new(),
+        }
+    }
+
+    fn make_service(id: &str, title: &str, accounts: &[(&str, &str, &str)]) -> VaultServiceSummary {
+        VaultServiceSummary {
+            id: id.into(),
+            category: "login".into(),
+            title: title.into(),
+            url: format!("https://{title}.example"),
+            favorite: false,
+            is_honeypot: false,
+            trashed_at: None,
+            accounts: accounts
+                .iter()
+                .map(|(aid, label, user)| AccountSummary {
+                    id: (*aid).into(),
+                    label: (*label).into(),
+                    username: (*user).into(),
+                    has_password: true,
+                    strength_score: 3,
+                    has_totp: false,
+                    has_notes: false,
+                    history_count: 0,
+                })
+                .collect(),
+            updated_at: 1,
+        }
+    }
+
+    #[test]
+    fn quick_access_flattens_multi_account_services_and_navigates_past_12() {
+        let mut app = make_test_app();
+        app.summaries.push(make_service(
+            "svc-gh",
+            "GitHub",
+            &[
+                ("acc-work", "Work", "work@corp.com"),
+                ("acc-personal", "Personal", "me@home.io"),
+            ],
+        ));
+        for i in 0..13 {
+            app.summaries.push(make_service(
+                &format!("svc-{i}"),
+                &format!("Service {i}"),
+                &[(&format!("acc-{i}"), "Main", &format!("user{i}@test.com"))],
+            ));
+        }
+
+        let matches = app.quick_access_matches();
+        assert_eq!(matches.len(), 15);
+        assert_eq!(matches[0].1.id, "acc-work");
+        assert_eq!(matches[1].1.id, "acc-personal");
+
+        // Filtering by secondary account label narrows to that exact account
+        app.quick_query = "personal".into();
+        let filtered = app.quick_access_matches();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].0.id, "svc-gh");
+        assert_eq!(filtered[0].1.id, "acc-personal");
+
+        // Clearing filter restores all 15 rows; ArrowDown advances past row 12
+        app.quick_query.clear();
+        app.quick_selected_idx = 11;
+        let _ = app.update(Message::KeyEvent(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+        }));
+        assert_eq!(app.quick_selected_idx, 12);
+
+        // ArrowDown wraps from last row back to 0
+        app.quick_selected_idx = 14;
+        let _ = app.update(Message::KeyEvent(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+        }));
+        assert_eq!(app.quick_selected_idx, 0);
+    }
+
+    #[test]
+    fn should_auto_sync_checks_unlocked_cloud_and_inflight_guards() {
+        let mut app = make_test_app();
+        let salt = password_tools::generate_salt_b64();
+        let sk = password_tools::generate_secret_key();
+        let (mut sess, wrapped) =
+            VaultSession::create_new("u@test.com", "StrongPass#2026", &sk, &salt).unwrap();
+        let canary = sess.create_canary().unwrap();
+        let meta = VaultMeta {
+            email: "u@test.com".into(),
+            salt_b64: salt,
+            server_url: "https://sync.example.com".into(),
+            local_only: false,
+            allow_insecure_local: false,
+            wrapped_vault_key: wrapped,
+            auto_sync: true,
+            require_phone_approval: false,
+            meta_policy_mac: String::new(),
+            duress_hash: String::new(),
+            last_pull_since: 0,
+            canary_envelope: canary,
+        };
+
+        // Locked -> false
+        app.meta = Some(meta.clone());
+        assert!(!app.should_auto_sync());
+
+        // Unlocked cloud vault with auto_sync=true -> true
+        app.session = Some(sess);
+        assert!(app.should_auto_sync());
+
+        // Sync already in flight -> false
+        app.sync_inflight = true;
+        assert!(!app.should_auto_sync());
+        app.sync_inflight = false;
+
+        // local_only=true -> false
+        app.meta.as_mut().unwrap().local_only = true;
+        assert!(!app.should_auto_sync());
+        app.meta.as_mut().unwrap().local_only = false;
+
+        // auto_sync=false -> false
+        app.meta.as_mut().unwrap().auto_sync = false;
+        assert!(!app.should_auto_sync());
+    }
+
+    #[test]
+    fn watchtower_starts_unscanned_and_jump_to_service_selects_breached_service() {
+        let mut app = make_test_app();
+        assert!(!app.breach_scanned);
+        assert!(app.breach_hits.is_empty());
+
+        app.tab = RailTab::Audit;
+        let _ = app.update(Message::JumpToService("svc-breached".into()));
+        assert_eq!(app.tab, RailTab::All);
+        assert_eq!(app.selected_service_id.as_deref(), Some("svc-breached"));
     }
 }

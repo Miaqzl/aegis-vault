@@ -23,6 +23,7 @@ pub enum RemoteLoginPollResult {
     Expired,
 }
 
+#[derive(Debug, Clone)]
 pub struct BgSyncResult {
     pub token: String,
     pub accepted: Vec<(String, i64, i64)>,

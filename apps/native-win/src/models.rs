@@ -207,7 +207,6 @@ pub struct ColdBackupBundle {
 
 #[derive(Debug, Clone)]
 pub struct BreachHit {
-    #[allow(dead_code)]
     pub service_id: String,
     pub service_title: String,
     #[allow(dead_code)]

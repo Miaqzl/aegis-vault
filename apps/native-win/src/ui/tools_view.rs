@@ -83,6 +83,18 @@ pub fn view_audit<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
         .style(card_style(p, 14.0))
     };
 
+    let (breach_label, breach_val, breach_col) = if !app.breach_scanned {
+        ("audit.stat_breach_unscanned", "—".to_string(), p.text_muted)
+    } else if app.breach_hits.is_empty() {
+        ("audit.stat_breach", "0".to_string(), p.success)
+    } else {
+        (
+            "audit.stat_breach",
+            app.breach_hits.len().to_string(),
+            p.danger,
+        )
+    };
+
     col = col.push(
         row![
             stat_card("audit.stat_total", total_accounts.to_string(), p.primary),
@@ -96,15 +108,7 @@ pub fn view_audit<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
                 }
             ),
             stat_card("audit.stat_no2fa", no_totp.to_string(), p.warning),
-            stat_card(
-                "audit.stat_breach",
-                app.breach_hits.len().to_string(),
-                if app.breach_hits.is_empty() {
-                    p.success
-                } else {
-                    p.danger
-                }
-            ),
+            stat_card(breach_label, breach_val, breach_col),
         ]
         .spacing(12),
     );
@@ -130,7 +134,12 @@ pub fn view_audit<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
                         p.danger,
                         p.danger_bg
                     ),
+                    button(text(t(lang, "audit.locate_fix")).size(12))
+                        .padding([5, 12])
+                        .style(pill_tonal_btn(p))
+                        .on_press(Message::JumpToService(h.service_id.clone())),
                 ]
+                .spacing(8)
                 .align_y(Alignment::Center),
             );
         }

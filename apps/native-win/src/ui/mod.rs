@@ -10,18 +10,18 @@ pub mod vault_view;
 use crate::crypto::AuthOnlyBundle;
 use crate::i18n::{t, Lang};
 use crate::models::{
-    ApprovalRequestHandle, BreachHit, CustomField, LockoutState, PasswordHistoryEntry,
-    StoredEncryptedRecord, VaultMeta, VaultServiceSummary, DEFAULT_SYNC_URL,
+    AccountSummary, ApprovalRequestHandle, BreachHit, CustomField, LockoutState,
+    PasswordHistoryEntry, StoredEncryptedRecord, VaultMeta, VaultServiceSummary, DEFAULT_SYNC_URL,
 };
 use crate::password_tools;
 use crate::ui::components::{icon_svg, Icon};
 use crate::ui::spring::SpringF32;
 use crate::ui::theme::{badge_box_style, M3Seed, Palette};
-use crate::vault::{self, VaultSession};
+use crate::vault::{self, BgSyncResult, VaultSession};
 use crate::win_security::{platform, SecurityShieldStatus};
 use iced::futures::SinkExt;
 use iced::keyboard;
-use iced::widget::{container, row, stack, text, text_input};
+use iced::widget::{container, row, scrollable, stack, text, text_input};
 use iced::{window, Alignment, Element, Length, Size, Subscription, Task, Theme};
 use raw_window_handle::RawWindowHandle;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -170,6 +170,7 @@ pub struct AegisApp {
     pub main_hwnd: isize,
     pub quick_window_id: Option<window::Id>,
     pub quick_input_id: text_input::Id,
+    pub quick_scroll_id: scrollable::Id,
 
     // Theme, i18n & Spring physics
     pub lang: Lang,
@@ -236,6 +237,7 @@ pub struct AegisApp {
 
     // Watchtower & Generator & Settings
     pub breach_scanning: bool,
+    pub breach_scanned: bool,
     pub breach_hits: Vec<BreachHit>,
     pub gen_passphrase_mode: bool,
     pub gen_len: usize,
@@ -331,6 +333,11 @@ pub enum Message {
 
     // Sync & Audit
     TriggerSync,
+    AutoSyncTick,
+    SyncFinished {
+        manual: bool,
+        result: Result<BgSyncResult, String>,
+    },
     RunBreachAudit,
     PurgeCloudTombstones,
 
@@ -433,6 +440,7 @@ impl AegisApp {
             main_hwnd: 0,
             quick_window_id: None,
             quick_input_id: text_input::Id::unique(),
+            quick_scroll_id: scrollable::Id::unique(),
             lang,
             seed,
             dark_mode,
@@ -491,6 +499,7 @@ impl AegisApp {
             sync_inflight: false,
             last_activity: Instant::now(),
             breach_scanning: false,
+            breach_scanned: false,
             breach_hits: Vec::new(),
             gen_passphrase_mode: false,
             gen_len: 20,
@@ -580,20 +589,36 @@ impl AegisApp {
             .collect()
     }
 
-    pub fn quick_access_matches(&self) -> Vec<&VaultServiceSummary> {
+    pub fn quick_access_matches(&self) -> Vec<(&VaultServiceSummary, &AccountSummary)> {
         let q = self.quick_query.trim().to_lowercase();
-        self.summaries
-            .iter()
-            .filter(|s| {
-                s.trashed_at.is_none()
-                    && (q.is_empty()
-                        || s.title.to_lowercase().contains(&q)
-                        || s.url.to_lowercase().contains(&q)
-                        || s.accounts
-                            .iter()
-                            .any(|a| a.username.to_lowercase().contains(&q)))
-            })
-            .collect()
+        let mut rows = Vec::new();
+        for svc in &self.summaries {
+            if svc.trashed_at.is_some() {
+                continue;
+            }
+            let svc_matches = q.is_empty()
+                || svc.title.to_lowercase().contains(&q)
+                || svc.url.to_lowercase().contains(&q);
+            for acc in &svc.accounts {
+                if svc_matches
+                    || acc.username.to_lowercase().contains(&q)
+                    || acc.label.to_lowercase().contains(&q)
+                {
+                    rows.push((svc, acc));
+                }
+            }
+        }
+        rows
+    }
+
+    pub fn should_auto_sync(&self) -> bool {
+        if self.session.is_none() || self.decoy_mode || self.sync_inflight {
+            return false;
+        }
+        self.meta
+            .as_ref()
+            .map(|m| m.auto_sync && !m.local_only && !m.server_url.trim().is_empty())
+            .unwrap_or(false)
     }
 
     fn needs_anim_tick(&self) -> bool {
@@ -645,6 +670,9 @@ impl AegisApp {
             subs.push(
                 iced::time::every(Duration::from_secs(2)).map(|_| Message::RemoteLoginPollTick),
             );
+        }
+        if self.should_auto_sync() {
+            subs.push(iced::time::every(Duration::from_secs(60)).map(|_| Message::AutoSyncTick));
         }
 
         Subscription::batch(subs)

@@ -151,6 +151,7 @@
   "audit.stat_weak": "zxcvbn 弱密码条目",
   "audit.stat_no2fa": "未开启 2FA 登录项",
   "audit.stat_breach": "暗网撞库命中",
+  "audit.stat_breach_unscanned": "暗网撞库（未扫描）",
   "audit.breach_header": "泄露命中（建议立即更换密码）",
   "audit.breach_count": "泄露 {0} 次",
   "audit.weak_header": "建议加固的弱密码服务",
