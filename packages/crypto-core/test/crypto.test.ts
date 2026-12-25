@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  base64ToBytes,
   bytesToBase64,
   createVaultKeyRing,
   decryptEnvelope,
@@ -80,5 +81,32 @@ describe('@aegis/crypto-core v2 (Ed25519 + VaultKey DEK + XChaCha20-Poly1305 -> 
     const shares = splitSecretShamir(sk, 2, 3);
     expect(shares).toHaveLength(3);
     expect(combineShamirShares([shares[0].encoded, shares[2].encoded])).toBe(sk);
+  });
+
+  it('encodes and decodes Base64 for empty, standard, large, and invalid inputs', () => {
+    // Empty byte array
+    const empty = new Uint8Array(0);
+    expect(bytesToBase64(empty)).toBe('');
+    expect(base64ToBytes('')).toEqual(empty);
+
+    // Standard payloads (RFC 4648 vectors and full 0x00..0xff byte range)
+    const hello = new TextEncoder().encode('Hello, Aegis!');
+    expect(bytesToBase64(hello)).toBe('SGVsbG8sIEFlZ2lzIQ==');
+    expect(base64ToBytes('SGVsbG8sIEFlZ2lzIQ==')).toEqual(hello);
+
+    const allBytes = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) allBytes[i] = i;
+    const allBytesB64 = bytesToBase64(allBytes);
+    expect(base64ToBytes(allBytesB64)).toEqual(allBytes);
+
+    // Payload larger than the 0x8000 (32768) byte chunk threshold
+    const large = new Uint8Array(0x8000 * 2 + 123);
+    for (let i = 0; i < large.length; i++) large[i] = (i * 31) & 0xff;
+    const largeB64 = bytesToBase64(large);
+    expect(base64ToBytes(largeB64)).toEqual(large);
+
+    // Invalid Base64 strings must throw
+    expect(() => base64ToBytes('not!valid@base64#')).toThrow();
+    expect(() => base64ToBytes('a')).toThrow();
   });
 });

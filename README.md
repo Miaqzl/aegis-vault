@@ -53,7 +53,8 @@ cd apps/native-win
 cargo test -- --nocapture
 cargo build --release
 
-# 3. Android 纯 Kotlin 单元测试与构建
+# 3. Android 纯 Kotlin 单元测试与构建 (Linux/macOS 使用 ./gradlew，Windows PowerShell 使用 .\gradlew.bat)
 cd apps/android-native
-gradle :app:testDebugUnitTest --no-daemon
+./gradlew :app:testDebugUnitTest --no-daemon
+# Windows PowerShell: .\gradlew.bat :app:testDebugUnitTest --no-daemon
 ```

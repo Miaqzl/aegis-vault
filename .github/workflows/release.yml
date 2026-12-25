@@ -48,10 +48,11 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      - name: Validate Gradle Wrapper
+        uses: gradle/actions/wrapper-validation@v4
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
 
       - name: Configure Android Release Signing
         shell: bash
@@ -82,7 +83,7 @@ jobs:
 
       - name: Build Signed Android Release APK
         working-directory: apps/android-native
-        run: gradle :app:assembleRelease --no-daemon
+        run: ./gradlew :app:assembleRelease --no-daemon
 
       - name: Stage Signed Android APK
         shell: bash
