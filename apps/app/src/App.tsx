@@ -554,7 +554,7 @@ export const App: React.FC = () => {
           e.preventDefault();
           const rec = records.find((r) => r.itemId === selectedService.id && !r.deleted);
           if (rec) {
-            copyAccountFieldDirect(rec.envelope, selectedAccount.id, 'password', 20)
+            copyAccountFieldDirect(rec.envelope, rec.itemId, selectedAccount.id, 'password', 20)
               .then(() => showToastMsg('⚡ 快捷键已触发 Rust 直写复制密码（20秒后自毁）'))
               .catch(() => {});
           }
@@ -607,7 +607,7 @@ export const App: React.FC = () => {
     if (!rec) return;
     try {
       if (field === 'password' || field === 'username') {
-        await copyAccountFieldDirect(rec.envelope, selectedAccount.id, field, 20);
+        await copyAccountFieldDirect(rec.envelope, rec.itemId, selectedAccount.id, field, 20);
         showToastMsg(
           field === 'password'
             ? '🛡️ Rust 原生直写剪贴板（明文未进 JS 内存，20秒后自毁）'
