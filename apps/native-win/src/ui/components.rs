@@ -88,7 +88,8 @@ impl Icon {
 
     fn handle(self) -> svg::Handle {
         static CACHE: OnceLock<[svg::Handle; 22]> = OnceLock::new();
-        let table = CACHE.get_or_init(|| Icon::ALL.map(|ic| svg::Handle::from_memory(ic.svg_bytes())));
+        let table =
+            CACHE.get_or_init(|| Icon::ALL.map(|ic| svg::Handle::from_memory(ic.svg_bytes())));
         table[self as usize].clone()
     }
 }
@@ -103,7 +104,11 @@ pub fn icon_svg<'a, M: 'a>(kind: Icon, size: f32, color: Color) -> Element<'a, M
 
 /// 1Password / Proton Pass-style syntax-colored monospace password display:
 /// Letters -> neutral high-contrast, Digits -> Cyan/Blue, Symbols -> Coral/Amber.
-pub fn color_coded_password<'a, M: Clone + 'static>(pw: &str, p: Palette, size: f32) -> Element<'a, M> {
+pub fn color_coded_password<'a, M: Clone + 'static>(
+    pw: &str,
+    p: Palette,
+    size: f32,
+) -> Element<'a, M> {
     let mut spans: Vec<iced::widget::text::Span<'a, M>> = Vec::with_capacity(pw.len());
     for ch in pw.chars() {
         let color = if ch.is_ascii_digit() {
@@ -142,7 +147,12 @@ pub fn large_type_grid<'a, M: 'a>(pw: &str, p: Palette) -> Element<'a, M> {
                 Column::new()
                     .align_x(Alignment::Center)
                     .spacing(2)
-                    .push(text(ch.to_string()).font(Font::MONOSPACE).size(24).color(color))
+                    .push(
+                        text(ch.to_string())
+                            .font(Font::MONOSPACE)
+                            .size(24)
+                            .color(color),
+                    )
                     .push(text(format!("{}", idx)).size(10).color(p.text_muted)),
             )
             .width(46)
@@ -190,7 +200,11 @@ impl<M> canvas::Program<M> for TotpRing {
         let ring_color = if self.secs_left <= 5 {
             self.palette.danger
         } else if self.secs_left <= 9 {
-            lerp_color(self.palette.warning, self.palette.primary, (self.secs_left - 5) as f32 / 4.0)
+            lerp_color(
+                self.palette.warning,
+                self.palette.primary,
+                (self.secs_left - 5) as f32 / 4.0,
+            )
         } else {
             self.palette.primary
         };
@@ -225,7 +239,11 @@ impl<M> canvas::Program<M> for TotpRing {
         frame.fill_text(canvas::Text {
             content: format!("{}s", self.secs_left),
             position: center,
-            color: if self.secs_left <= 5 { self.palette.danger } else { self.palette.text },
+            color: if self.secs_left <= 5 {
+                self.palette.danger
+            } else {
+                self.palette.text
+            },
             size: 11.0.into(),
             font: Font::MONOSPACE,
             horizontal_alignment: iced::alignment::Horizontal::Center,
@@ -280,11 +298,20 @@ impl<M> canvas::Program<M> for ProgressBarCanvas {
     }
 }
 
-pub fn progress_bar<'a, M: 'a>(progress: f32, fill: Color, track: Color, height: f32) -> Element<'a, M> {
-    Canvas::new(ProgressBarCanvas { progress, fill, track })
-        .width(Length::Fill)
-        .height(height)
-        .into()
+pub fn progress_bar<'a, M: 'a>(
+    progress: f32,
+    fill: Color,
+    track: Color,
+    height: f32,
+) -> Element<'a, M> {
+    Canvas::new(ProgressBarCanvas {
+        progress,
+        fill,
+        track,
+    })
+    .width(Length::Fill)
+    .height(height)
+    .into()
 }
 
 pub fn status_pill<'a, M: 'a>(label: impl Into<String>, fg: Color, bg: Color) -> Element<'a, M> {
@@ -308,7 +335,13 @@ pub fn brand_squircle<'a, M: 'a>(bg: Color, glyph: &str, size: f32) -> Element<'
     .into()
 }
 
-pub fn kv_status_row<'a, M: 'a>(title: &'a str, ok: bool, ok_label: &'a str, warn_label: &'a str, p: Palette) -> Element<'a, M> {
+pub fn kv_status_row<'a, M: 'a>(
+    title: &'a str,
+    ok: bool,
+    ok_label: &'a str,
+    warn_label: &'a str,
+    p: Palette,
+) -> Element<'a, M> {
     let pill = if ok {
         status_pill(ok_label, p.success, p.success_bg)
     } else {

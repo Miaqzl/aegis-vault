@@ -13,12 +13,12 @@ impl Gf256 {
         let mut exp = [0u8; 512];
         let mut log = [0u8; 256];
         let mut x: u8 = 1;
-        for i in 0..255 {
-            exp[i] = x;
+        for (i, slot) in exp.iter_mut().enumerate().take(255) {
+            *slot = x;
             log[x as usize] = i as u8;
             let hi = x & 0x80;
             let x2 = (x << 1) ^ if hi != 0 { 0x1b } else { 0 };
-            x = x2 ^ x;
+            x ^= x2;
         }
         for i in 255..512 {
             exp[i] = exp[i - 255];
@@ -33,11 +33,12 @@ impl Gf256 {
         self.exp[self.log[a as usize] as usize + self.log[b as usize] as usize]
     }
 
+    #[allow(dead_code)]
     fn div(&self, a: u8, b: u8) -> u8 {
         if a == 0 {
             return 0;
         }
-        self.exp[(self.log[a as usize] as usize + 255 - self.log[b as usize] as usize) % 255]
+        self.exp[self.log[a as usize] as usize + 255 - self.log[b as usize] as usize]
     }
 }
 
@@ -62,42 +63,62 @@ pub fn split_secret_2of3(secret: &str) -> Vec<String> {
     shares
 }
 
+#[allow(dead_code)]
 pub fn combine_shares(s1: &str, s2: &str) -> Result<String, String> {
-    let parse = |raw: &str| -> Result<(u8, Vec<u8>), String> {
-        let trimmed = raw.trim();
+    let parse = |s: &str| -> Result<(u8, Vec<u8>), String> {
+        let trimmed = s.trim();
         let rest = trimmed
             .strip_prefix("AEGIS-SHARD-")
-            .ok_or_else(|| "无效的碎片前缀".to_string())?;
+            .ok_or("无效的 Shamir 碎片格式")?;
         let parts: Vec<&str> = rest.splitn(3, '-').collect();
         if parts.len() != 3 {
-            return Err("碎片格式不正确".into());
+            return Err("碎片结构损坏".into());
         }
         let x: u8 = parts[0]
             .split("OF")
             .next()
             .and_then(|n| n.parse().ok())
-            .ok_or_else(|| "无效的碎片编号".to_string())?;
-        let bytes = B64URL.decode(parts[2]).map_err(|_| "碎片解码失败".to_string())?;
-        Ok((x, bytes))
+            .ok_or("碎片索引解析失败")?;
+        let y = B64URL
+            .decode(parts[2])
+            .map_err(|_| "碎片密文解码失败".to_string())?;
+        Ok((x, y))
     };
 
-    let (x1, y1) = parse(s1)?;
-    let (x2, y2) = parse(s2)?;
+    let (x1, mut y1) = parse(s1)?;
+    let (x2, mut y2) = parse(s2)?;
     if x1 == x2 {
-        return Err("两份碎片编号相同，请提供不同的碎片".into());
+        return Err("必须提供两份不同的碎片才能还原".into());
     }
     if y1.len() != y2.len() {
-        return Err("碎片长度不匹配".into());
+        return Err("两份碎片长度不匹配".into());
     }
-
     let gf = Gf256::new();
-    let b1 = gf.div(x2, x1 ^ x2);
-    let b2 = gf.div(x1, x2 ^ x1);
+    let denom = x1 ^ x2;
+    let l1 = gf.div(x2, denom);
+    let l2 = gf.div(x1, denom);
     let mut out = vec![0u8; y1.len()];
     for i in 0..y1.len() {
-        out[i] = gf.mul(y1[i], b1) ^ gf.mul(y2[i], b2);
+        out[i] = gf.mul(y1[i], l1) ^ gf.mul(y2[i], l2);
     }
-    let res = String::from_utf8(out.clone()).map_err(|_| "还原结果不是有效 UTF-8".to_string())?;
+    y1.zeroize();
+    y2.zeroize();
+    let res = String::from_utf8(out.clone()).map_err(|_| "还原数据不是有效 UTF-8".to_string());
     out.zeroize();
-    Ok(res)
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_and_combine_2of3_roundtrip() {
+        let secret = "A3-ABCDEF-123456-GHIJKL-789012-MNOPQR";
+        let shares = split_secret_2of3(secret);
+        assert_eq!(shares.len(), 3);
+        assert_eq!(combine_shares(&shares[0], &shares[1]).unwrap(), secret);
+        assert_eq!(combine_shares(&shares[0], &shares[2]).unwrap(), secret);
+        assert_eq!(combine_shares(&shares[1], &shares[2]).unwrap(), secret);
+    }
 }

@@ -55,19 +55,36 @@ impl AegisApp {
         self.gen_preview = if self.gen_passphrase_mode {
             password_tools::generate_passphrase(self.gen_words, self.gen_capitalize)
         } else {
-            password_tools::generate_password(self.gen_len, self.gen_upper, self.gen_lower, self.gen_nums, self.gen_syms)
+            password_tools::generate_password(
+                self.gen_len,
+                self.gen_upper,
+                self.gen_lower,
+                self.gen_nums,
+                self.gen_syms,
+            )
         };
         self.gen_strength = password_tools::evaluate_strength(&self.gen_preview, self.lang);
-        self.strength_spring.set_target((self.gen_strength.0 as f32 + 1.0) / 5.0);
+        self.strength_spring
+            .set_target((self.gen_strength.0 as f32 + 1.0) / 5.0);
     }
 
-    fn decrypt_account(&mut self, service_id: &str, account_id: &str) -> Option<(VaultServiceSecret, AccountSecret)> {
+    fn decrypt_account(
+        &mut self,
+        service_id: &str,
+        account_id: &str,
+    ) -> Option<(VaultServiceSecret, AccountSecret)> {
         if self.decoy_mode {
-            let svc = vault::build_decoy_services().into_iter().find(|s| s.id == service_id)?;
+            let svc = vault::build_decoy_services()
+                .into_iter()
+                .find(|s| s.id == service_id)?;
             let acc = svc.accounts.iter().find(|a| a.id == account_id)?.clone();
             return Some((svc, acc));
         }
-        let rec = self.records.iter().find(|r| r.item_id == service_id)?.clone();
+        let rec = self
+            .records
+            .iter()
+            .find(|r| r.item_id == service_id)?
+            .clone();
         let sess = self.session.as_mut()?;
         let svc = sess.decrypt_record_jit(&rec.item_id, &rec.envelope).ok()?;
         if svc.is_honeypot {
@@ -89,7 +106,9 @@ impl AegisApp {
     }
 
     fn set_trashed(&mut self, id: &str, trashed_at: Option<i64>) {
-        if self.decoy_mode { return; }
+        if self.decoy_mode {
+            return;
+        }
         if let Some(rec) = self.records.iter().find(|r| r.item_id == id).cloned() {
             if let Some(sess) = self.session.as_mut() {
                 if let Ok(mut svc) = sess.decrypt_record_jit(&rec.item_id, &rec.envelope) {
@@ -187,14 +206,20 @@ impl AegisApp {
                 touch_activity();
                 if self.quick_window_id.is_some() {
                     match key {
-                        keyboard::Key::Named(keyboard::key::Named::Escape) => return self.update(Message::CloseQuickAccess),
+                        keyboard::Key::Named(keyboard::key::Named::Escape) => {
+                            return self.update(Message::CloseQuickAccess)
+                        }
                         keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
                             let len = self.quick_access_matches().len();
-                            if len > 0 { self.quick_selected_idx = (self.quick_selected_idx + 1) % len; }
+                            if len > 0 {
+                                self.quick_selected_idx = (self.quick_selected_idx + 1) % len;
+                            }
                         }
                         keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
                             let len = self.quick_access_matches().len();
-                            if len > 0 { self.quick_selected_idx = (self.quick_selected_idx + len - 1) % len; }
+                            if len > 0 {
+                                self.quick_selected_idx = (self.quick_selected_idx + len - 1) % len;
+                            }
                         }
                         _ => {}
                     }
@@ -215,18 +240,55 @@ impl AegisApp {
                 }
                 Task::none()
             }
-            Message::EmailChanged(s) => { self.email_input = s; Task::none() }
-            Message::SecretKeyChanged(s) => { self.secret_key_input = s; Task::none() }
-            Message::MasterPwChanged(s) => { self.master_pw_input = s; Task::none() }
-            Message::ServerUrlChanged(s) => { self.server_url_input = s; Task::none() }
-            Message::ToggleLocalOnlyOpt(v) => { self.local_only_opt = v; Task::none() }
-            Message::ToggleAllowInsecureOpt(v) => { self.allow_insecure_local_opt = v; Task::none() }
-            Message::ToggleSaveDpapi(v) => { self.save_dpapi_opt = v; Task::none() }
-            Message::RegenerateSecretKey => { self.secret_key_input = password_tools::generate_secret_key(); Task::none() }
-            Message::ToggleVkb => { self.show_vkb = !self.show_vkb; self.vkb_keys = shuffled_keypad(); Task::none() }
-            Message::VkbChar(c) => { self.master_pw_input.push(c); Task::none() }
-            Message::VkbBackspace => { self.master_pw_input.pop(); Task::none() }
-            Message::VkbShuffle => { self.vkb_keys = shuffled_keypad(); Task::none() }
+            Message::EmailChanged(s) => {
+                self.email_input = s;
+                Task::none()
+            }
+            Message::SecretKeyChanged(s) => {
+                self.secret_key_input = s;
+                Task::none()
+            }
+            Message::MasterPwChanged(s) => {
+                self.master_pw_input = s;
+                Task::none()
+            }
+            Message::ServerUrlChanged(s) => {
+                self.server_url_input = s;
+                Task::none()
+            }
+            Message::ToggleLocalOnlyOpt(v) => {
+                self.local_only_opt = v;
+                Task::none()
+            }
+            Message::ToggleAllowInsecureOpt(v) => {
+                self.allow_insecure_local_opt = v;
+                Task::none()
+            }
+            Message::ToggleSaveDpapi(v) => {
+                self.save_dpapi_opt = v;
+                Task::none()
+            }
+            Message::RegenerateSecretKey => {
+                self.secret_key_input = password_tools::generate_secret_key();
+                Task::none()
+            }
+            Message::ToggleVkb => {
+                self.show_vkb = !self.show_vkb;
+                self.vkb_keys = shuffled_keypad();
+                Task::none()
+            }
+            Message::VkbChar(c) => {
+                self.master_pw_input.push(c);
+                Task::none()
+            }
+            Message::VkbBackspace => {
+                self.master_pw_input.pop();
+                Task::none()
+            }
+            Message::VkbShuffle => {
+                self.vkb_keys = shuffled_keypad();
+                Task::none()
+            }
             Message::SignOutLocal => {
                 vault::clear_local_account();
                 self.meta = None;
@@ -249,9 +311,11 @@ impl AegisApp {
                 let prompt = t(self.lang, "auth.pin_prompt_unlock").to_string();
                 Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || platform::verify_windows_hello_pin(hwnd, &prompt))
-                            .await
-                            .unwrap_or_else(|_| Err("failed".into()))
+                        tokio::task::spawn_blocking(move || {
+                            platform::verify_windows_hello_pin(hwnd, &prompt)
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("failed".into()))
                     },
                     Message::PinUnlockFinished,
                 )
@@ -260,10 +324,15 @@ impl AegisApp {
                 self.pin_busy = false;
                 match res {
                     Ok(()) => {
-                        let Some(meta) = self.meta.clone() else { return Task::none(); };
-                        let unlocked = VaultSession::from_dpapi_pin_ring()
-                            .ok()
-                            .and_then(|mut s| if s.verify_canary(&meta.canary_envelope) { Some(s) } else { None });
+                        let Some(meta) = self.meta.clone() else {
+                            return Task::none();
+                        };
+                        let mut unlocked = None;
+                        if let Ok(mut sess) = VaultSession::from_dpapi_pin_ring() {
+                            if sess.verify_canary(&meta.canary_envelope) {
+                                unlocked = Some(sess);
+                            }
+                        }
                         if let Some(mut sess) = unlocked {
                             vault::reset_lockout_state(&mut self.lockout);
                             let recs = vault::load_records();
@@ -281,7 +350,11 @@ impl AegisApp {
                         } else {
                             let _ = platform::dpapi_clear_pin_ring();
                             self.has_dpapi_pin_ring = false;
-                            self.auth_error = Some(tf(self.lang, "auth.err_pin_failed", &["DPAPI key mismatch"]));
+                            self.auth_error = Some(tf(
+                                self.lang,
+                                "auth.err_pin_failed",
+                                &["DPAPI key mismatch"],
+                            ));
                             self.error_shake_at = Some(Instant::now());
                         }
                     }
@@ -289,7 +362,8 @@ impl AegisApp {
                         self.auth_error = Some(t(self.lang, "auth.err_pin_canceled").to_string());
                     }
                     Err(e) if e == "unavailable" => {
-                        self.auth_error = Some(t(self.lang, "auth.err_pin_unavailable").to_string());
+                        self.auth_error =
+                            Some(t(self.lang, "auth.err_pin_unavailable").to_string());
                     }
                     Err(e) => {
                         self.auth_error = Some(tf(self.lang, "auth.err_pin_failed", &[&e]));
@@ -307,9 +381,11 @@ impl AegisApp {
                 let prompt = t(self.lang, "auth.pin_prompt_enable").to_string();
                 Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || platform::verify_windows_hello_pin(hwnd, &prompt))
-                            .await
-                            .unwrap_or_else(|_| Err("failed".into()))
+                        tokio::task::spawn_blocking(move || {
+                            platform::verify_windows_hello_pin(hwnd, &prompt)
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("failed".into()))
                     },
                     Message::EnablePinFinished,
                 )
@@ -324,12 +400,18 @@ impl AegisApp {
                                     self.has_dpapi_pin_ring = platform::dpapi_has_pin_ring();
                                     self.set_toast(t(self.lang, "toast.pin_enabled"));
                                 }
-                                Err(e) => self.set_toast(tf(self.lang, "auth.err_pin_failed", &[&e])),
+                                Err(e) => {
+                                    self.set_toast(tf(self.lang, "auth.err_pin_failed", &[&e]))
+                                }
                             }
                         }
                     }
-                    Err(e) if e == "canceled" => self.set_toast(t(self.lang, "auth.err_pin_canceled")),
-                    Err(e) if e == "unavailable" => self.set_toast(t(self.lang, "auth.err_pin_unavailable")),
+                    Err(e) if e == "canceled" => {
+                        self.set_toast(t(self.lang, "auth.err_pin_canceled"))
+                    }
+                    Err(e) if e == "unavailable" => {
+                        self.set_toast(t(self.lang, "auth.err_pin_unavailable"))
+                    }
                     Err(e) => self.set_toast(tf(self.lang, "auth.err_pin_failed", &[&e])),
                 }
                 Task::none()
@@ -341,7 +423,9 @@ impl AegisApp {
                 Task::none()
             }
             Message::StartRemotePhoneLogin => {
-                let Some(meta) = self.meta.clone() else { return Task::none(); };
+                let Some(meta) = self.meta.clone() else {
+                    return Task::none();
+                };
                 match platform::dpapi_load_auth_bundle() {
                     Ok(bundle) => match vault::create_remote_login_request(&meta, &bundle) {
                         Ok((handle, win_priv)) => {
@@ -388,11 +472,13 @@ impl AegisApp {
                         }
                         Ok(RemoteLoginPollResult::Denied) => {
                             self.remote_login_pending = false;
-                            self.auth_error = Some(t(self.lang, "auth.err_remote_denied").to_string());
+                            self.auth_error =
+                                Some(t(self.lang, "auth.err_remote_denied").to_string());
                         }
                         Ok(RemoteLoginPollResult::Expired) => {
                             self.remote_login_pending = false;
-                            self.auth_error = Some(t(self.lang, "auth.err_remote_expired").to_string());
+                            self.auth_error =
+                                Some(t(self.lang, "auth.err_remote_expired").to_string());
                         }
                         Err(e) => {
                             self.remote_login_pending = false;
@@ -402,12 +488,28 @@ impl AegisApp {
                 }
                 Task::none()
             }
-            Message::LockVault => { self.lock_now(None); Task::none() }
+            Message::LockVault => {
+                self.lock_now(None);
+                Task::none()
+            }
 
             // ===== Navigation & Vault Actions =====
-            Message::SelectTab(t) => { self.tab = t; self.last_activity = Instant::now(); touch_activity(); Task::none() }
-            Message::SetTypeFilter(f) => { self.type_filter = f; touch_activity(); Task::none() }
-            Message::SearchChanged(q) => { self.search_query = q; touch_activity(); Task::none() }
+            Message::SelectTab(t) => {
+                self.tab = t;
+                self.last_activity = Instant::now();
+                touch_activity();
+                Task::none()
+            }
+            Message::SetTypeFilter(f) => {
+                self.type_filter = f;
+                touch_activity();
+                Task::none()
+            }
+            Message::SearchChanged(q) => {
+                self.search_query = q;
+                touch_activity();
+                Task::none()
+            }
             Message::SelectService(id) => {
                 self.selected_service_id = Some(id);
                 self.selected_account_idx = 0;
@@ -430,14 +532,18 @@ impl AegisApp {
                 Task::none()
             }
             Message::ToggleFavorite(id) => {
-                if self.decoy_mode { return Task::none(); }
+                if self.decoy_mode {
+                    return Task::none();
+                }
                 if let Some(rec) = self.records.iter().find(|r| r.item_id == id).cloned() {
                     if let Some(sess) = self.session.as_mut() {
                         if let Ok(mut svc) = sess.decrypt_record_jit(&rec.item_id, &rec.envelope) {
                             svc.favorite = !svc.favorite;
                             svc.updated_at = now_ms();
                             if let Ok(env) = sess.encrypt_service(&svc) {
-                                if let Some(slot) = self.records.iter_mut().find(|r| r.item_id == id) {
+                                if let Some(slot) =
+                                    self.records.iter_mut().find(|r| r.item_id == id)
+                                {
                                     slot.envelope = env;
                                     slot.updated_at = svc.updated_at;
                                     slot.dirty = true;
@@ -451,7 +557,12 @@ impl AegisApp {
                 Task::none()
             }
             Message::ToggleRevealAccount(sid, aid) => {
-                if self.jit_reveal.as_ref().map(|j| j.account_id == aid).unwrap_or(false) {
+                if self
+                    .jit_reveal
+                    .as_ref()
+                    .map(|j| j.account_id == aid)
+                    .unwrap_or(false)
+                {
                     self.jit_reveal = None;
                     return Task::none();
                 }
@@ -478,16 +589,27 @@ impl AegisApp {
                 Task::none()
             }
             Message::CloseLargeType => {
-                if let Some(mut pw) = self.large_type_pw.take() { pw.zeroize(); }
+                if let Some(mut pw) = self.large_type_pw.take() {
+                    pw.zeroize();
+                }
                 Task::none()
             }
-            Message::CopyField { service_id, account_id, field } => {
+            Message::CopyField {
+                service_id,
+                account_id,
+                field,
+            } => {
                 if let Some((_, acc)) = self.decrypt_account(&service_id, &account_id) {
                     match field.as_str() {
-                        "username" => self.copy_tracked(t(self.lang, "vault.field_username"), &acc.username),
-                        "password" => self.copy_tracked(t(self.lang, "vault.field_password"), &acc.password),
+                        "username" => {
+                            self.copy_tracked(t(self.lang, "vault.field_username"), &acc.username)
+                        }
+                        "password" => {
+                            self.copy_tracked(t(self.lang, "vault.field_password"), &acc.password)
+                        }
                         "totp" => {
-                            let (code, _, _) = password_tools::generate_totp_smooth(&acc.totp_secret);
+                            let (code, _, _) =
+                                password_tools::generate_totp_smooth(&acc.totp_secret);
                             self.copy_tracked("TOTP", &code);
                         }
                         _ => {}
@@ -495,7 +617,10 @@ impl AegisApp {
                 }
                 Task::none()
             }
-            Message::CopyRawSecret(lbl, val) => { self.copy_tracked(&lbl, &val); Task::none() }
+            Message::CopyRawSecret(lbl, val) => {
+                self.copy_tracked(&lbl, &val);
+                Task::none()
+            }
             Message::ClearClipboardNow => {
                 platform::clear_clipboard();
                 self.clipboard_label = None;
@@ -503,8 +628,14 @@ impl AegisApp {
                 self.set_toast(t(self.lang, "toast.clipboard_cleared"));
                 Task::none()
             }
-            Message::MoveToTrash(id) => { self.set_trashed(&id, Some(now_ms())); Task::none() }
-            Message::RestoreFromTrash(id) => { self.set_trashed(&id, None); Task::none() }
+            Message::MoveToTrash(id) => {
+                self.set_trashed(&id, Some(now_ms()));
+                Task::none()
+            }
+            Message::RestoreFromTrash(id) => {
+                self.set_trashed(&id, None);
+                Task::none()
+            }
             Message::ShredService(id) => {
                 if let Some(sess) = self.session.as_mut() {
                     if let Ok(shred_env) = sess.shred_envelope(&id) {
@@ -570,7 +701,9 @@ impl AegisApp {
                 if let Some(rec) = self.records.iter().find(|r| r.item_id == sid).cloned() {
                     if let Some(sess) = self.session.as_mut() {
                         if let Ok(svc) = sess.decrypt_record_jit(&rec.item_id, &rec.envelope) {
-                            if let Some(acc) = svc.accounts.get(acc_idx).or_else(|| svc.accounts.first()) {
+                            if let Some(acc) =
+                                svc.accounts.get(acc_idx).or_else(|| svc.accounts.first())
+                            {
                                 self.editor = Some(EditForm {
                                     service_id: Some(svc.id.clone()),
                                     account_id: acc.id.clone(),
@@ -594,22 +727,70 @@ impl AegisApp {
                 }
                 Task::none()
             }
-            Message::CloseEditor => { self.editor = None; Task::none() }
-            Message::EditCategoryChanged(v) => { if let Some(f) = &mut self.editor { f.category = v; } Task::none() }
-            Message::EditTitleChanged(v) => { if let Some(f) = &mut self.editor { f.title = v; } Task::none() }
-            Message::EditUrlChanged(v) => { if let Some(f) = &mut self.editor { f.url = v; } Task::none() }
-            Message::EditLabelChanged(v) => { if let Some(f) = &mut self.editor { f.label = v; } Task::none() }
-            Message::EditUsernameChanged(v) => { if let Some(f) = &mut self.editor { f.username = v; } Task::none() }
-            Message::EditPasswordChanged(v) => { if let Some(f) = &mut self.editor { f.password = v; } Task::none() }
+            Message::CloseEditor => {
+                self.editor = None;
+                Task::none()
+            }
+            Message::EditCategoryChanged(v) => {
+                if let Some(f) = &mut self.editor {
+                    f.category = v;
+                }
+                Task::none()
+            }
+            Message::EditTitleChanged(v) => {
+                if let Some(f) = &mut self.editor {
+                    f.title = v;
+                }
+                Task::none()
+            }
+            Message::EditUrlChanged(v) => {
+                if let Some(f) = &mut self.editor {
+                    f.url = v;
+                }
+                Task::none()
+            }
+            Message::EditLabelChanged(v) => {
+                if let Some(f) = &mut self.editor {
+                    f.label = v;
+                }
+                Task::none()
+            }
+            Message::EditUsernameChanged(v) => {
+                if let Some(f) = &mut self.editor {
+                    f.username = v;
+                }
+                Task::none()
+            }
+            Message::EditPasswordChanged(v) => {
+                if let Some(f) = &mut self.editor {
+                    f.password = v;
+                }
+                Task::none()
+            }
             Message::EditGeneratePassword => {
                 if let Some(f) = &mut self.editor {
                     f.password = password_tools::generate_password(20, true, true, true, true);
                 }
                 Task::none()
             }
-            Message::EditTotpChanged(v) => { if let Some(f) = &mut self.editor { f.totp_secret = v; } Task::none() }
-            Message::EditNotesChanged(v) => { if let Some(f) = &mut self.editor { f.notes = v; } Task::none() }
-            Message::EditHoneypotToggled(v) => { if let Some(f) = &mut self.editor { f.is_honeypot = v; } Task::none() }
+            Message::EditTotpChanged(v) => {
+                if let Some(f) = &mut self.editor {
+                    f.totp_secret = v;
+                }
+                Task::none()
+            }
+            Message::EditNotesChanged(v) => {
+                if let Some(f) = &mut self.editor {
+                    f.notes = v;
+                }
+                Task::none()
+            }
+            Message::EditHoneypotToggled(v) => {
+                if let Some(f) = &mut self.editor {
+                    f.is_honeypot = v;
+                }
+                Task::none()
+            }
             Message::SaveEditor => self.handle_save_editor(),
 
             // ===== Sync & Audit =====
@@ -642,16 +823,55 @@ impl AegisApp {
             }
 
             // ===== Generator =====
-            Message::GenSetPassphraseMode(v) => { self.gen_passphrase_mode = v; self.refresh_gen_preview(); Task::none() }
-            Message::GenLenChanged(v) => { self.gen_len = v; self.refresh_gen_preview(); Task::none() }
-            Message::GenUpperToggled(v) => { self.gen_upper = v; self.refresh_gen_preview(); Task::none() }
-            Message::GenLowerToggled(v) => { self.gen_lower = v; self.refresh_gen_preview(); Task::none() }
-            Message::GenNumsToggled(v) => { self.gen_nums = v; self.refresh_gen_preview(); Task::none() }
-            Message::GenSymsToggled(v) => { self.gen_syms = v; self.refresh_gen_preview(); Task::none() }
-            Message::GenWordsChanged(v) => { self.gen_words = v; self.refresh_gen_preview(); Task::none() }
-            Message::GenCapitalizeToggled(v) => { self.gen_capitalize = v; self.refresh_gen_preview(); Task::none() }
-            Message::GenRefresh => { self.refresh_gen_preview(); Task::none() }
-            Message::GenCopy => { let v = self.gen_preview.clone(); self.copy_tracked("Password", &v); Task::none() }
+            Message::GenSetPassphraseMode(v) => {
+                self.gen_passphrase_mode = v;
+                self.refresh_gen_preview();
+                Task::none()
+            }
+            Message::GenLenChanged(v) => {
+                self.gen_len = v;
+                self.refresh_gen_preview();
+                Task::none()
+            }
+            Message::GenUpperToggled(v) => {
+                self.gen_upper = v;
+                self.refresh_gen_preview();
+                Task::none()
+            }
+            Message::GenLowerToggled(v) => {
+                self.gen_lower = v;
+                self.refresh_gen_preview();
+                Task::none()
+            }
+            Message::GenNumsToggled(v) => {
+                self.gen_nums = v;
+                self.refresh_gen_preview();
+                Task::none()
+            }
+            Message::GenSymsToggled(v) => {
+                self.gen_syms = v;
+                self.refresh_gen_preview();
+                Task::none()
+            }
+            Message::GenWordsChanged(v) => {
+                self.gen_words = v;
+                self.refresh_gen_preview();
+                Task::none()
+            }
+            Message::GenCapitalizeToggled(v) => {
+                self.gen_capitalize = v;
+                self.refresh_gen_preview();
+                Task::none()
+            }
+            Message::GenRefresh => {
+                self.refresh_gen_preview();
+                Task::none()
+            }
+            Message::GenCopy => {
+                let v = self.gen_preview.clone();
+                self.copy_tracked("Password", &v);
+                Task::none()
+            }
 
             // ===== Settings =====
             Message::SetSeed(s) => {
@@ -670,13 +890,26 @@ impl AegisApp {
                 vault::save_ui_prefs(self.seed.key(), self.dark_mode, self.lang.key());
                 Task::none()
             }
-            Message::SettingsServerUrlChanged(s) => { self.settings_server_url = s; Task::none() }
-            Message::SettingsLocalOnlyToggled(v) => { self.settings_local_only = v; Task::none() }
-            Message::SettingsAllowInsecureToggled(v) => { self.settings_allow_insecure = v; Task::none() }
+            Message::SettingsServerUrlChanged(s) => {
+                self.settings_server_url = s;
+                Task::none()
+            }
+            Message::SettingsLocalOnlyToggled(v) => {
+                self.settings_local_only = v;
+                Task::none()
+            }
+            Message::SettingsAllowInsecureToggled(v) => {
+                self.settings_allow_insecure = v;
+                Task::none()
+            }
             Message::SaveServerSettings => {
                 if let (Some(meta), Some(sess)) = (self.meta.as_mut(), self.session.as_mut()) {
                     let prev_url = meta.server_url.trim().trim_end_matches('/').to_string();
-                    let next_url = self.settings_server_url.trim().trim_end_matches('/').to_string();
+                    let next_url = self
+                        .settings_server_url
+                        .trim()
+                        .trim_end_matches('/')
+                        .to_string();
                     meta.server_url = next_url.clone();
                     meta.local_only = self.settings_local_only || next_url.is_empty();
                     meta.allow_insecure_local = self.settings_allow_insecure;
@@ -688,14 +921,21 @@ impl AegisApp {
                     let _ = vault::save_meta(meta);
                     self.sync_status = t(
                         self.lang,
-                        if meta.local_only { "vault.sync_local_only" } else { "vault.sync_ready" },
+                        if meta.local_only {
+                            "vault.sync_local_only"
+                        } else {
+                            "vault.sync_ready"
+                        },
                     )
                     .to_string();
                     self.set_toast(t(self.lang, "toast.server_saved"));
                 }
                 Task::none()
             }
-            Message::RekeyNewPwChanged(s) => { self.rekey_new_pw = s; Task::none() }
+            Message::RekeyNewPwChanged(s) => {
+                self.rekey_new_pw = s;
+                Task::none()
+            }
             Message::SubmitInstantRekey => {
                 if self.rekey_new_pw.len() < 8 {
                     self.set_toast(t(self.lang, "auth.err_incomplete"));
@@ -709,7 +949,14 @@ impl AegisApp {
                     match sess.rekey_and_sync(meta, &self.rekey_new_pw, &sk) {
                         Ok(synced) => {
                             self.rekey_new_pw.zeroize();
-                            self.set_toast(t(self.lang, if synced { "toast.rekey_ok" } else { "toast.rekey_local" }));
+                            self.set_toast(t(
+                                self.lang,
+                                if synced {
+                                    "toast.rekey_ok"
+                                } else {
+                                    "toast.rekey_local"
+                                },
+                            ));
                         }
                         Err(e) => self.set_toast(e),
                     }
@@ -717,11 +964,18 @@ impl AegisApp {
                 sk.zeroize();
                 Task::none()
             }
-            Message::DuressPwChanged(s) => { self.duress_pw_input = s; Task::none() }
+            Message::DuressPwChanged(s) => {
+                self.duress_pw_input = s;
+                Task::none()
+            }
             Message::SubmitDuressPassword => {
-                if self.duress_pw_input.len() < 6 { return Task::none(); }
+                if self.duress_pw_input.len() < 6 {
+                    return Task::none();
+                }
                 if let Some(meta) = self.meta.as_mut() {
-                    if let Ok(h) = crypto::compute_duress_hash(&self.duress_pw_input, &meta.salt_b64) {
+                    if let Ok(h) =
+                        crypto::compute_duress_hash(&self.duress_pw_input, &meta.salt_b64)
+                    {
                         meta.duress_hash = h;
                         let _ = vault::save_meta(meta);
                         self.duress_pw_input.zeroize();
@@ -782,26 +1036,55 @@ impl AegisApp {
                 ])
             }
             Message::CloseQuickAccess => {
-                if let Some(qid) = self.quick_window_id.take() { window::close(qid) } else { Task::none() }
+                if let Some(qid) = self.quick_window_id.take() {
+                    window::close(qid)
+                } else {
+                    Task::none()
+                }
             }
-            Message::QuickQueryChanged(q) => { self.quick_query = q; self.quick_selected_idx = 0; Task::none() }
-            Message::QuickSelectIndex(idx) => { self.quick_selected_idx = idx; Task::none() }
+            Message::QuickQueryChanged(q) => {
+                self.quick_query = q;
+                self.quick_selected_idx = 0;
+                Task::none()
+            }
+            Message::QuickSelectIndex(idx) => {
+                self.quick_selected_idx = idx;
+                Task::none()
+            }
             Message::QuickCopySelectedPassword => {
                 let matches = self.quick_access_matches();
-                if let Some(svc) = matches.get(self.quick_selected_idx).or_else(|| matches.first()) {
+                if let Some(svc) = matches
+                    .get(self.quick_selected_idx)
+                    .or_else(|| matches.first())
+                {
                     if let Some(acc) = svc.accounts.first() {
                         let sid = svc.id.clone();
                         let aid = acc.id.clone();
-                        return self.update(Message::QuickCopyAndClose { service_id: sid, account_id: aid, field: "password".into() });
+                        return self.update(Message::QuickCopyAndClose {
+                            service_id: sid,
+                            account_id: aid,
+                            field: "password".into(),
+                        });
                     }
                 }
                 Task::none()
             }
-            Message::QuickCopyAndClose { service_id, account_id, field } => {
-                let _ = self.update(Message::CopyField { service_id, account_id, field });
+            Message::QuickCopyAndClose {
+                service_id,
+                account_id,
+                field,
+            } => {
+                let _ = self.update(Message::CopyField {
+                    service_id,
+                    account_id,
+                    field,
+                });
                 self.update(Message::CloseQuickAccess)
             }
-            Message::QuickAutoType { service_id, account_id } => {
+            Message::QuickAutoType {
+                service_id,
+                account_id,
+            } => {
                 if let Some((_, mut acc)) = self.decrypt_account(&service_id, &account_id) {
                     let close_task = self.update(Message::CloseQuickAccess);
                     let pw = acc.password.clone();
@@ -820,7 +1103,10 @@ impl AegisApp {
     }
 
     fn handle_auth_setup(&mut self) -> Task<Message> {
-        if self.email_input.trim().is_empty() || self.secret_key_input.trim().is_empty() || self.master_pw_input.len() < 8 {
+        if self.email_input.trim().is_empty()
+            || self.secret_key_input.trim().is_empty()
+            || self.master_pw_input.len() < 8
+        {
             self.auth_error = Some(t(self.lang, "auth.err_incomplete").to_string());
             self.error_shake_at = Some(Instant::now());
             return Task::none();
@@ -829,9 +1115,16 @@ impl AegisApp {
         if self.auth_mode == AuthMode::Create {
             let email = self.email_input.trim().to_lowercase();
             let salt_b64 = password_tools::generate_salt_b64();
-            match VaultSession::create_new(&email, &self.master_pw_input, &self.secret_key_input, &salt_b64) {
+            match VaultSession::create_new(
+                &email,
+                &self.master_pw_input,
+                &self.secret_key_input,
+                &salt_b64,
+            ) {
                 Ok((mut sess, wrapped_vk)) => {
-                    let Ok(canary) = sess.create_canary() else { return Task::none(); };
+                    let Ok(canary) = sess.create_canary() else {
+                        return Task::none();
+                    };
                     if self.save_dpapi_opt {
                         let _ = platform::dpapi_save_secret_key(&self.secret_key_input);
                     }
@@ -855,13 +1148,17 @@ impl AegisApp {
                     meta.meta_policy_mac = sess.sign_meta_policy(&meta);
                     if !local_only {
                         match sess.register_on_server(&meta) {
-                            Ok(()) => self.sync_status = t(self.lang, "vault.sync_done").to_string(),
+                            Ok(()) => {
+                                self.sync_status = t(self.lang, "vault.sync_done").to_string()
+                            }
                             Err(e) if e.contains("exists") => {
                                 self.auth_error = Some(e);
                                 self.error_shake_at = Some(Instant::now());
                                 return Task::none();
                             }
-                            Err(_) => self.sync_status = t(self.lang, "vault.sync_offline").to_string(),
+                            Err(_) => {
+                                self.sync_status = t(self.lang, "vault.sync_offline").to_string()
+                            }
                         }
                     } else {
                         self.sync_status = t(self.lang, "vault.sync_local_only").to_string();
@@ -927,11 +1224,17 @@ impl AegisApp {
             self.error_shake_at = Some(Instant::now());
             return Task::none();
         }
-        let Some(meta) = self.meta.clone() else { return Task::none(); };
+        let Some(meta) = self.meta.clone() else {
+            return Task::none();
+        };
 
         // Silent duress check (zero UI hints on lock screen)
         if !meta.duress_hash.is_empty()
-            && crypto::verify_duress_password(&self.master_pw_input, &meta.salt_b64, &meta.duress_hash)
+            && crypto::verify_duress_password(
+                &self.master_pw_input,
+                &meta.salt_b64,
+                &meta.duress_hash,
+            )
         {
             if let Ok(bundle) = platform::dpapi_load_auth_bundle() {
                 vault::report_security_event_bg(
@@ -978,7 +1281,9 @@ impl AegisApp {
             self.selected_service_id = self.summaries.first().map(|s| s.id.clone());
             let salt = password_tools::generate_salt_b64();
             let sk = password_tools::generate_secret_key();
-            self.session = VaultSession::create_new("decoy@local", "DecoySession#2026", &sk, &salt).ok().map(|(s, _)| s);
+            self.session = VaultSession::create_new("decoy@local", "DecoySession#2026", &sk, &salt)
+                .ok()
+                .map(|(s, _)| s);
             return Task::none();
         }
 
@@ -995,15 +1300,18 @@ impl AegisApp {
             self.secret_key_input.clone()
         };
 
-        let unlocked = VaultSession::unlock_from_wrapped(
+        let mut unlocked = None;
+        if let Ok(mut sess) = VaultSession::unlock_from_wrapped(
             &meta.email,
             &self.master_pw_input,
             &sk,
             &meta.salt_b64,
             &meta.wrapped_vault_key,
-        )
-        .ok()
-        .and_then(|mut s| if s.verify_canary(&meta.canary_envelope) { Some(s) } else { None });
+        ) {
+            if sess.verify_canary(&meta.canary_envelope) {
+                unlocked = Some(sess);
+            }
+        }
 
         if let Some(mut sess) = unlocked {
             vault::reset_lockout_state(&mut self.lockout);
@@ -1038,8 +1346,13 @@ impl AegisApp {
     }
 
     fn handle_save_editor(&mut self) -> Task<Message> {
-        if self.decoy_mode { self.editor = None; return Task::none(); }
-        let Some(form) = self.editor.take() else { return Task::none(); };
+        if self.decoy_mode {
+            self.editor = None;
+            return Task::none();
+        }
+        let Some(form) = self.editor.take() else {
+            return Task::none();
+        };
         if form.title.trim().is_empty() {
             self.set_toast(t(self.lang, "toast.title_empty"));
             self.editor = Some(form);
@@ -1048,7 +1361,10 @@ impl AegisApp {
         let now = now_ms();
         let mut history = form.password_history.clone();
         if !form.original_password.is_empty() && form.original_password != form.password {
-            history.push(PasswordHistoryEntry { password: form.original_password.clone(), changed_at: now });
+            history.push(PasswordHistoryEntry {
+                password: form.original_password.clone(),
+                changed_at: now,
+            });
         }
         let new_acc = AccountSecret {
             id: form.account_id.clone(),
@@ -1064,7 +1380,10 @@ impl AegisApp {
 
         if let Some(sess) = self.session.as_mut() {
             let svc = if let Some(ref sid) = form.service_id {
-                let existing = self.records.iter().find(|r| r.item_id == *sid)
+                let existing = self
+                    .records
+                    .iter()
+                    .find(|r| r.item_id == *sid)
                     .and_then(|r| sess.decrypt_record_jit(&r.item_id, &r.envelope).ok());
                 let mut s = existing.unwrap_or_else(|| VaultServiceSecret {
                     id: sid.clone(),
@@ -1128,7 +1447,9 @@ impl AegisApp {
     }
 
     fn handle_sync(&mut self) -> Task<Message> {
-        if self.decoy_mode { return Task::none(); }
+        if self.decoy_mode {
+            return Task::none();
+        }
         let (Some(mut meta), Some(sess)) = (self.meta.clone(), self.session.as_mut()) else {
             return Task::none();
         };
@@ -1137,7 +1458,12 @@ impl AegisApp {
             return Task::none();
         }
         if let Ok(bundle) = sess.auth_bundle() {
-            let dirty: Vec<_> = self.records.iter().filter(|r| r.dirty || r.revision == 0).cloned().collect();
+            let dirty: Vec<_> = self
+                .records
+                .iter()
+                .filter(|r| r.dirty || r.revision == 0)
+                .cloned()
+                .collect();
             match vault::run_bg_sync_job(meta.clone(), bundle, self.cached_token.clone(), dirty) {
                 Ok(res) => {
                     self.cached_token = Some(res.token);

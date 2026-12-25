@@ -66,15 +66,21 @@ fn bg_sentinel_stream() -> impl iced::futures::Stream<Item = Message> {
             if SESSION_UNLOCKED.load(Ordering::Relaxed) {
                 if platform::is_workstation_locked() {
                     SESSION_UNLOCKED.store(false, Ordering::Relaxed);
-                    let _ = output.send(Message::SecurityLockTriggered("toast.lock_win_l")).await;
+                    let _ = output
+                        .send(Message::SecurityLockTriggered("toast.lock_win_l"))
+                        .await;
                 } else if platform::is_debugger_attached() {
                     SESSION_UNLOCKED.store(false, Ordering::Relaxed);
-                    let _ = output.send(Message::SecurityLockTriggered("toast.lock_debugger")).await;
+                    let _ = output
+                        .send(Message::SecurityLockTriggered("toast.lock_debugger"))
+                        .await;
                 } else {
                     let last = LAST_ACTIVITY_MS.load(Ordering::Relaxed);
                     if last > 0 && crate::models::now_ms() - last > 300_000 {
                         SESSION_UNLOCKED.store(false, Ordering::Relaxed);
-                        let _ = output.send(Message::SecurityLockTriggered("toast.lock_idle")).await;
+                        let _ = output
+                            .send(Message::SecurityLockTriggered("toast.lock_idle"))
+                            .await;
                     }
                 }
             }
@@ -295,7 +301,11 @@ pub enum Message {
     ToggleRevealAccount(String, String),
     ShowLargeType(String, String),
     CloseLargeType,
-    CopyField { service_id: String, account_id: String, field: String },
+    CopyField {
+        service_id: String,
+        account_id: String,
+        field: String,
+    },
     CopyRawSecret(String, String),
     ClearClipboardNow,
     MoveToTrash(String),
@@ -357,13 +367,22 @@ pub enum Message {
     QuickQueryChanged(String),
     QuickSelectIndex(usize),
     QuickCopySelectedPassword,
-    QuickCopyAndClose { service_id: String, account_id: String, field: String },
-    QuickAutoType { service_id: String, account_id: String },
+    QuickCopyAndClose {
+        service_id: String,
+        account_id: String,
+        field: String,
+    },
+    QuickAutoType {
+        service_id: String,
+        account_id: String,
+    },
 }
 
 pub fn shuffled_keypad() -> Vec<char> {
     use rand::seq::SliceRandom;
-    let mut keys: Vec<char> = "0123456789abcdefghijklmnopqrstuvwxyz!@#$%^&*".chars().collect();
+    let mut keys: Vec<char> = "0123456789abcdefghijklmnopqrstuvwxyz!@#$%^&*"
+        .chars()
+        .collect();
     keys.shuffle(&mut rand::thread_rng());
     keys
 }
@@ -371,7 +390,7 @@ pub fn shuffled_keypad() -> Vec<char> {
 pub fn extract_hwnd_task(id: window::Id, is_quick: bool) -> Task<Message> {
     window::run_with_handle(id, move |handle| {
         let hwnd = match handle.as_raw() {
-            RawWindowHandle::Win32(h) => h.hwnd.get() as isize,
+            RawWindowHandle::Win32(h) => h.hwnd.get(),
             _ => 0,
         };
         Message::WindowHandleReady(id, hwnd, is_quick)
@@ -400,8 +419,14 @@ impl AegisApp {
             .as_ref()
             .map(|m| m.server_url.clone())
             .unwrap_or_else(|| DEFAULT_SYNC_URL.to_string());
-        let local_only = meta.as_ref().map(|m| m.local_only).unwrap_or(server_url.is_empty());
-        let allow_insecure = meta.as_ref().map(|m| m.allow_insecure_local).unwrap_or(false);
+        let local_only = meta
+            .as_ref()
+            .map(|m| m.local_only)
+            .unwrap_or(server_url.is_empty());
+        let allow_insecure = meta
+            .as_ref()
+            .map(|m| m.allow_insecure_local)
+            .unwrap_or(false);
 
         let app = Self {
             main_window_id: main_id,
@@ -454,7 +479,15 @@ impl AegisApp {
             clipboard_label: None,
             clipboard_until: None,
             toast: None,
-            sync_status: t(lang, if local_only { "vault.sync_local_only" } else { "vault.sync_ready" }).to_string(),
+            sync_status: t(
+                lang,
+                if local_only {
+                    "vault.sync_local_only"
+                } else {
+                    "vault.sync_ready"
+                },
+            )
+            .to_string(),
             sync_inflight: false,
             last_activity: Instant::now(),
             breach_scanning: false,
@@ -498,14 +531,20 @@ impl AegisApp {
 
     pub fn cooldown_remaining_secs(&self) -> i64 {
         let rem_ms = self.lockout.cooldown_until_ms - crate::models::now_ms();
-        if rem_ms > 0 { (rem_ms + 999) / 1000 } else { 0 }
+        if rem_ms > 0 {
+            (rem_ms + 999) / 1000
+        } else {
+            0
+        }
     }
 
     pub fn clipboard_banner(&self) -> Option<(String, f32, u64)> {
         let lbl = self.clipboard_label.as_ref()?;
         let until = self.clipboard_until?;
         let now = Instant::now();
-        if now >= until { return None; }
+        if now >= until {
+            return None;
+        }
         let rem = until.duration_since(now).as_secs_f32();
         Some((lbl.clone(), (rem / 20.0).clamp(0.0, 1.0), rem.ceil() as u64))
     }
@@ -528,10 +567,15 @@ impl AegisApp {
                     TypeFilter::Note if s.category != "note" => return false,
                     _ => {}
                 }
-                if q.is_empty() { return true; }
+                if q.is_empty() {
+                    return true;
+                }
                 s.title.to_lowercase().contains(&q)
                     || s.url.to_lowercase().contains(&q)
-                    || s.accounts.iter().any(|a| a.username.to_lowercase().contains(&q) || a.label.to_lowercase().contains(&q))
+                    || s.accounts.iter().any(|a| {
+                        a.username.to_lowercase().contains(&q)
+                            || a.label.to_lowercase().contains(&q)
+                    })
             })
             .collect()
     }
@@ -545,15 +589,24 @@ impl AegisApp {
                     && (q.is_empty()
                         || s.title.to_lowercase().contains(&q)
                         || s.url.to_lowercase().contains(&q)
-                        || s.accounts.iter().any(|a| a.username.to_lowercase().contains(&q)))
+                        || s.accounts
+                            .iter()
+                            .any(|a| a.username.to_lowercase().contains(&q)))
             })
             .collect()
     }
 
     fn needs_anim_tick(&self) -> bool {
         !self.strength_spring.is_settled()
-            || self.error_shake_at.map(|t| t.elapsed().as_secs_f32() < 0.45).unwrap_or(false)
-            || self.jit_reveal.as_ref().map(|j| !j.totp_secret.is_empty()).unwrap_or(false)
+            || self
+                .error_shake_at
+                .map(|t| t.elapsed().as_secs_f32() < 0.45)
+                .unwrap_or(false)
+            || self
+                .jit_reveal
+                .as_ref()
+                .map(|j| !j.totp_secret.is_empty())
+                .unwrap_or(false)
     }
 
     fn needs_countdown_tick(&self) -> bool {
@@ -571,7 +624,9 @@ impl AegisApp {
                 Some(Message::KeyEvent(keyboard::Event::KeyPressed {
                     key,
                     modified_key,
-                    physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+                    physical_key: keyboard::key::Physical::Unidentified(
+                        keyboard::key::NativeCode::Unidentified,
+                    ),
                     location: keyboard::Location::Standard,
                     modifiers: mods,
                     text: None,
@@ -587,7 +642,9 @@ impl AegisApp {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::CountdownTick));
         }
         if self.remote_login_pending {
-            subs.push(iced::time::every(Duration::from_secs(2)).map(|_| Message::RemoteLoginPollTick));
+            subs.push(
+                iced::time::every(Duration::from_secs(2)).map(|_| Message::RemoteLoginPollTick),
+            );
         }
 
         Subscription::batch(subs)

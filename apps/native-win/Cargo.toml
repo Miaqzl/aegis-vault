@@ -4,7 +4,7 @@ version = "2.5.0"
 edition = "2021"
 description = "AegisVault Pro v2 - 100% Pure Rust Zero-WebView Hardened Password Manager (Iced GPU UI)"
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
 
 [dependencies]

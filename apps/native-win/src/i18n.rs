@@ -45,11 +45,8 @@ fn map_for(lang: Lang) -> &'static HashMap<String, String> {
 }
 
 /// Looks up a localized string by key from embedded JSON locale tables.
-pub fn t<'a>(lang: Lang, key: &'a str) -> &'a str {
-    map_for(lang)
-        .get(key)
-        .map(|s| s.as_str())
-        .unwrap_or(key)
+pub fn t(lang: Lang, key: &str) -> &str {
+    map_for(lang).get(key).map(|s| s.as_str()).unwrap_or(key)
 }
 
 /// Formats a localized template string replacing `{0}`, `{1}`, `{2}` placeholders.
