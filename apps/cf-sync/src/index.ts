@@ -67,6 +67,8 @@ interface SessionPayload {
 
 const MAX_BODY_BYTES = 1024 * 1024 * 2; // 2 MiB hard cap per sync request
 const REPLAY_WINDOW_MS = 60_000; // +-60s anti-replay timestamp tolerance
+const LOGIN_LOCKED_ERROR_MESSAGE =
+  'Account login is locked after security revocation. Rotate credentials via rekey or unlock from a trusted session.';
 
 const enc = new TextEncoder();
 
@@ -126,6 +128,15 @@ function jsonResp(data: unknown, status: number, origin: string): Response {
     status,
     headers: securityHeaders(origin),
   });
+}
+
+function loginLockedResp(user: Pick<UserRow, 'auth_locked_at'>, origin: string): Response {
+  return jsonResp({ error: LOGIN_LOCKED_ERROR_MESSAGE, locked: true, lockedAt: user.auth_locked_at ?? null }, 423, origin);
+}
+
+function inferDeviceLabel(request: Request): string {
+  const ua = request.headers.get('User-Agent') ?? 'Unknown Client';
+  return ua.includes('Android') ? 'Android 客户端' : ua.includes('Native') ? 'Windows 电脑端' : '未知客户端';
 }
 
 function randomBase64Url(byteLen = 32): string {
@@ -249,6 +260,33 @@ function isValidEncryptedEnvelope(env: unknown): boolean {
   );
 }
 
+function parseV2CredentialPayload(
+  rawSaltB64: unknown,
+  rawAuthPubKey: unknown,
+  wrappedVaultKey: unknown
+): { saltB64: string; authPubKey: string; wrappedVaultKey: unknown } | null {
+  const saltB64 = typeof rawSaltB64 === 'string' ? rawSaltB64 : '';
+  const authPubKey = typeof rawAuthPubKey === 'string' ? rawAuthPubKey.trim() : '';
+  const saltBytes = fromBase64(saltB64);
+  const pubBytes = fromBase64(authPubKey);
+  if (!saltBytes || saltBytes.length < 16 || !pubBytes || pubBytes.length !== 32 || !isValidWrappedVaultKey(wrappedVaultKey)) {
+    return null;
+  }
+  return { saltB64, authPubKey, wrappedVaultKey };
+}
+
+function isValidEncryptedItem(
+  raw: unknown
+): raw is { itemId: string; envelope: Record<string, unknown>; baseRevision?: unknown; deleted?: unknown } {
+  if (!raw || typeof raw !== 'object') return false;
+  const item = raw as { itemId?: unknown; envelope?: unknown };
+  return (
+    typeof item.itemId === 'string' &&
+    isValidEncryptedEnvelope(item.envelope) &&
+    (item.envelope as Record<string, unknown>).itemId === item.itemId
+  );
+}
+
 /** Validates either a v2 dual-AEAD approval envelope OR an X25519 v2 remote login envelope */
 function isValidActionEnvelope(env: unknown): boolean {
   if (isValidEncryptedEnvelope(env)) return true;
@@ -338,6 +376,27 @@ async function recordSecurityEvent(
   }
 }
 
+async function lockAccountAndRevokeSessions(
+  db: D1Database,
+  userId: string,
+  email: string,
+  lockedAt: number,
+  nextSessionVersion?: number
+): Promise<void> {
+  const updateUserStmt =
+    typeof nextSessionVersion === 'number'
+      ? db.prepare('UPDATE users SET session_version = ?, login_locked = 1, auth_locked_at = ? WHERE id = ?').bind(nextSessionVersion, lockedAt, userId)
+      : db
+          .prepare('UPDATE users SET session_version = session_version + 1, login_locked = 1, auth_locked_at = ? WHERE id = ?')
+          .bind(lockedAt, userId);
+
+  await db.batch([
+    updateUserStmt,
+    db.prepare('DELETE FROM auth_challenges WHERE email = ?').bind(email),
+    db.prepare("UPDATE approval_requests SET status = 'denied' WHERE user_id = ? AND status = 'pending'").bind(userId),
+  ]);
+}
+
 export default {
   async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
     const reqOrigin = request.headers.get('Origin') ?? '*';
@@ -395,21 +454,9 @@ export default {
     // 1. Zero-Knowledge v2 Registration (Ed25519 Public Key + Wrapped VaultKey)
     if (path === '/api/auth/register') {
       const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
-      const saltB64 = typeof body.saltB64 === 'string' ? body.saltB64 : '';
-      const authPubKey = typeof body.authPubKey === 'string' ? body.authPubKey.trim() : '';
-      const wrappedVaultKey = body.wrappedVaultKey;
       const kdfParams = body.kdfParams ?? { m: 65536, t: 3, p: 4 };
-
-      const saltBytes = fromBase64(saltB64);
-      const pubBytes = fromBase64(authPubKey);
-      if (
-        !email ||
-        !saltBytes ||
-        saltBytes.length < 16 ||
-        !pubBytes ||
-        pubBytes.length !== 32 ||
-        !isValidWrappedVaultKey(wrappedVaultKey)
-      ) {
+      const creds = parseV2CredentialPayload(body.saltB64, body.authPubKey, body.wrappedVaultKey);
+      if (!email || !creds) {
         return jsonResp({ error: 'Invalid v2 registration parameters' }, 400, allowedOrigin);
       }
 
@@ -425,10 +472,10 @@ export default {
         .bind(
           userId,
           email,
-          saltB64,
+          creds.saltB64,
           JSON.stringify(kdfParams),
-          authPubKey,
-          JSON.stringify(wrappedVaultKey),
+          creds.authPubKey,
+          JSON.stringify(creds.wrappedVaultKey),
           Date.now()
         )
         .run();
@@ -460,16 +507,7 @@ export default {
           }
         }
         if (!trustedSurvivingSession) {
-          return jsonResp(
-            {
-              error:
-                'Account login is locked after security revocation. Rotate credentials via rekey or unlock from a trusted session.',
-              locked: true,
-              lockedAt: user.auth_locked_at ?? null,
-            },
-            423,
-            allowedOrigin
-          );
+          return loginLockedResp(user, allowedOrigin);
         }
       }
 
@@ -501,16 +539,7 @@ export default {
 
       const user = await env.DB.prepare('SELECT * FROM users WHERE email = ?').bind(email).first<UserRow>();
       if (user && isUserLoginLocked(user)) {
-        return jsonResp(
-          {
-            error:
-              'Account login is locked after security revocation. Rotate credentials via rekey or unlock from a trusted session.',
-            locked: true,
-            lockedAt: user.auth_locked_at ?? null,
-          },
-          423,
-          allowedOrigin
-        );
+        return loginLockedResp(user, allowedOrigin);
       }
       const ch = await env.DB.prepare('SELECT * FROM auth_challenges WHERE email = ?')
         .bind(email)
@@ -521,12 +550,7 @@ export default {
       }
 
       const valid = await verifyEd25519Challenge(user.auth_pubkey, email, ch.challenge, signature);
-      const ua = request.headers.get('User-Agent') ?? 'Unknown Client';
-      const devLabel = ua.includes('Android')
-        ? 'Android 客户端'
-        : ua.includes('Native')
-          ? 'Windows 电脑端'
-          : '未知客户端';
+      const devLabel = inferDeviceLabel(request);
       if (!valid) {
         await recordSecurityEvent(
           env.DB,
@@ -585,12 +609,7 @@ export default {
 
     // 4. Atomic Zero-Knowledge Re-Key (instant VaultKey re-wrap via D1 batch transaction!)
     if (path === '/api/auth/rekey') {
-      const ua = request.headers.get('User-Agent') ?? 'Unknown Client';
-      const defaultDevLabel = ua.includes('Android')
-        ? 'Android 客户端'
-        : ua.includes('Native')
-          ? 'Windows 电脑端'
-          : '未知客户端';
+      const defaultDevLabel = inferDeviceLabel(request);
       const deviceName =
         typeof body.deviceName === 'string' && body.deviceName.trim()
           ? body.deviceName.trim()
@@ -621,28 +640,16 @@ export default {
         return jsonResp({ error: 'Invalid current authentication signature' }, 401, allowedOrigin);
       }
 
-      const newSaltB64 = typeof body.newSaltB64 === 'string' ? body.newSaltB64 : '';
-      const newAuthPubKey = typeof body.newAuthPubKey === 'string' ? body.newAuthPubKey.trim() : '';
-      const newWrappedVaultKey = body.newWrappedVaultKey;
+      const creds = parseV2CredentialPayload(body.newSaltB64, body.newAuthPubKey, body.newWrappedVaultKey);
       const replaceItems = Array.isArray(body.items);
       const items = replaceItems ? (body.items as unknown[]) : [];
-
-      const saltBytes = fromBase64(newSaltB64);
-      const pubBytes = fromBase64(newAuthPubKey);
-      if (
-        !saltBytes ||
-        saltBytes.length < 16 ||
-        !pubBytes ||
-        pubBytes.length !== 32 ||
-        !isValidWrappedVaultKey(newWrappedVaultKey)
-      ) {
+      if (!creds) {
         return jsonResp({ error: 'Invalid v2 rekey payload' }, 400, allowedOrigin);
       }
 
       if (replaceItems) {
         for (const it of items) {
-          const item = it as { itemId?: unknown; envelope?: { itemId?: unknown } };
-          if (typeof item.itemId !== 'string' || !isValidEncryptedEnvelope(item.envelope) || item.envelope?.itemId !== item.itemId) {
+          if (!isValidEncryptedItem(it)) {
             return jsonResp({ error: 'Invalid rekey encrypted envelope' }, 400, allowedOrigin);
           }
         }
@@ -657,7 +664,7 @@ export default {
         env.DB.prepare('DELETE FROM auth_challenges WHERE email = ?').bind(normalizedEmail),
         env.DB.prepare(
           'UPDATE users SET salt_b64 = ?, auth_pubkey = ?, wrapped_vault_key_json = ?, session_version = ?, login_locked = 0, auth_locked_at = NULL WHERE id = ?'
-        ).bind(newSaltB64, newAuthPubKey, JSON.stringify(newWrappedVaultKey), nextSv, sess.uid),
+        ).bind(creds.saltB64, creds.authPubKey, JSON.stringify(creds.wrappedVaultKey), nextSv, sess.uid),
         env.DB.prepare("UPDATE approval_requests SET status = 'denied' WHERE user_id = ? AND status = 'pending'").bind(sess.uid),
       ];
 
@@ -713,18 +720,8 @@ export default {
       const writeStmts: D1PreparedStatement[] = [];
       const now = Date.now();
 
-      for (const raw of items) {
-        const item = raw as {
-          itemId?: unknown;
-          envelope?: Record<string, unknown>;
-          baseRevision?: unknown;
-          deleted?: unknown;
-        };
-        if (
-          typeof item.itemId !== 'string' ||
-          !isValidEncryptedEnvelope(item.envelope) ||
-          item.envelope?.itemId !== item.itemId
-        ) {
+      for (const item of items) {
+        if (!isValidEncryptedItem(item)) {
           return jsonResp({ error: 'Rejected non-compliant v2 or mismatched envelope' }, 400, allowedOrigin);
         }
         const baseRev = typeof item.baseRevision === 'number' ? item.baseRevision : 0;
@@ -922,15 +919,7 @@ export default {
     if (path === '/api/security/revoke-all') {
       const now = Date.now();
       const nextSv = currentSv + 1;
-      await env.DB.batch([
-        env.DB.prepare('UPDATE users SET session_version = ?, login_locked = 1, auth_locked_at = ? WHERE id = ?').bind(
-          nextSv,
-          now,
-          sess.uid
-        ),
-        env.DB.prepare('DELETE FROM auth_challenges WHERE email = ?').bind(sess.email),
-        env.DB.prepare("UPDATE approval_requests SET status = 'denied' WHERE user_id = ? AND status = 'pending'").bind(sess.uid),
-      ]);
+      await lockAccountAndRevokeSessions(env.DB, sess.uid, sess.email, now, nextSv);
       const deviceName =
         typeof body.deviceName === 'string' && body.deviceName.trim() ? body.deviceName.trim() : 'Android 控制台';
       await recordSecurityEvent(
@@ -1005,14 +994,7 @@ export default {
       }
       await recordSecurityEvent(env.DB, request, sess.uid, eventType, deviceName, detail);
       if (eventType === 'duress_triggered') {
-        const now = Date.now();
-        await env.DB.batch([
-          env.DB.prepare(
-            'UPDATE users SET session_version = session_version + 1, login_locked = 1, auth_locked_at = ? WHERE id = ?'
-          ).bind(now, sess.uid),
-          env.DB.prepare('DELETE FROM auth_challenges WHERE email = ?').bind(sess.email),
-          env.DB.prepare("UPDATE approval_requests SET status = 'denied' WHERE user_id = ? AND status = 'pending'").bind(sess.uid),
-        ]);
+        await lockAccountAndRevokeSessions(env.DB, sess.uid, sess.email, Date.now());
       }
       return jsonResp({ ok: true }, 200, allowedOrigin);
     }

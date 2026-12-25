@@ -17,6 +17,7 @@ Requires **Node.js 22** (needed for `apps/cf-sync` Vitest tests using `node:sqli
 
 ```bash
 npm ci
+npm run typecheck
 npm test
 ```
 
@@ -40,9 +41,10 @@ cargo test --locked
 
 ### 3. Android Kotlin (`apps/android-native`)
 
-Requires **JDK 17+** and **Gradle 8.9** (`apps/android-native` does not include a `gradlew` wrapper script).
+Requires **JDK 17+** (uses the committed Gradle **8.9** Wrapper in `apps/android-native`).
 
 ```bash
 cd apps/android-native
-gradle :app:testDebugUnitTest --no-daemon
+./gradlew :app:testDebugUnitTest --no-daemon
+./gradlew :app:assembleDebug --no-daemon
 ```

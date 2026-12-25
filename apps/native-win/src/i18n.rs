@@ -70,6 +70,9 @@ mod tests {
         for key in zh.keys() {
             assert!(en.contains_key(key), "Missing key in en-US.json: {}", key);
         }
+        for key in en.keys() {
+            assert!(zh.contains_key(key), "Missing key in zh-CN.json: {}", key);
+        }
         assert_eq!(tf(Lang::EnUs, "vault.count_items", &["5"]), "5 items");
         assert_eq!(tf(Lang::ZhCn, "vault.count_items", &["5"]), "5 项");
     }

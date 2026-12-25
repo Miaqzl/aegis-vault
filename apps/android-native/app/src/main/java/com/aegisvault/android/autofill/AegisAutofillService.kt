@@ -1,12 +1,15 @@
 package com.aegisvault.android.autofill
 
 import android.app.assist.AssistStructure
+import android.os.Build
 import android.os.CancellationSignal
 import android.service.autofill.AutofillService
 import android.service.autofill.Dataset
+import android.service.autofill.Field
 import android.service.autofill.FillCallback
 import android.service.autofill.FillRequest
 import android.service.autofill.FillResponse
+import android.service.autofill.Presentations
 import android.service.autofill.SaveCallback
 import android.service.autofill.SaveRequest
 import android.view.View
@@ -90,24 +93,36 @@ class AegisAutofillService : AutofillService() {
                         setTextViewText(android.R.id.text1, title)
                         setTextViewText(android.R.id.text2, user.ifBlank { "AegisVault 凭证" })
                     }
-                    val ds = Dataset.Builder()
-                    var hasField = false
-                    if (user.isNotBlank()) {
-                        for (uid in form.usernameIds) {
-                            @Suppress("DEPRECATION")
-                            ds.setValue(uid, AutofillValue.forText(user), presentation)
-                            hasField = true
+                    val dataset = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val presentations = Presentations.Builder()
+                            .setMenuPresentation(presentation)
+                            .build()
+                        val ds = Dataset.Builder(presentations)
+                        var hasField = false
+                        if (user.isNotBlank()) {
+                            for (uid in form.usernameIds) {
+                                ds.setField(
+                                    uid,
+                                    Field.Builder().setValue(AutofillValue.forText(user)).build(),
+                                )
+                                hasField = true
+                            }
                         }
-                    }
-                    if (pass.isNotBlank()) {
-                        for (pid in form.passwordIds) {
-                            @Suppress("DEPRECATION")
-                            ds.setValue(pid, AutofillValue.forText(pass), presentation)
-                            hasField = true
+                        if (pass.isNotBlank()) {
+                            for (pid in form.passwordIds) {
+                                ds.setField(
+                                    pid,
+                                    Field.Builder().setValue(AutofillValue.forText(pass)).build(),
+                                )
+                                hasField = true
+                            }
                         }
+                        if (hasField) ds.build() else null
+                    } else {
+                        buildLegacyDataset(form, user, pass, presentation)
                     }
-                    if (hasField) {
-                        responseBuilder.addDataset(ds.build())
+                    if (dataset != null) {
+                        responseBuilder.addDataset(dataset)
                         added++
                     }
                 }
@@ -127,6 +142,30 @@ class AegisAutofillService : AutofillService() {
 
     override fun onSaveRequest(request: SaveRequest, callback: SaveCallback) {
         callback.onSuccess()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun buildLegacyDataset(
+        form: ParsedForm,
+        user: String,
+        pass: String,
+        presentation: RemoteViews,
+    ): Dataset? {
+        val ds = Dataset.Builder()
+        var hasField = false
+        if (user.isNotBlank()) {
+            for (uid in form.usernameIds) {
+                ds.setValue(uid, AutofillValue.forText(user), presentation)
+                hasField = true
+            }
+        }
+        if (pass.isNotBlank()) {
+            for (pid in form.passwordIds) {
+                ds.setValue(pid, AutofillValue.forText(pass), presentation)
+                hasField = true
+            }
+        }
+        return if (hasField) ds.build() else null
     }
 
     private fun traverseNode(node: AssistStructure.ViewNode?, out: ParsedForm) {
