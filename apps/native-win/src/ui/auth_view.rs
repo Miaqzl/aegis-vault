@@ -191,7 +191,7 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
                 .width(Length::Fill)
                 .padding([11, 16])
                 .style(pill_primary_btn(p))
-                .on_press_maybe(if app.pin_busy {
+                .on_press_maybe(if app.busy || app.pin_busy {
                     None
                 } else {
                     Some(Message::RequestPinUnlock)
@@ -220,7 +220,7 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
                 .width(Length::Fill)
                 .padding([11, 16])
                 .style(pill_tonal_btn(p))
-                .on_press_maybe(if app.remote_login_pending {
+                .on_press_maybe(if app.busy || app.remote_login_pending {
                     None
                 } else {
                     Some(Message::StartRemotePhoneLogin)
@@ -273,6 +273,8 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
         let cd_rem = app.cooldown_remaining_secs();
         let unlock_lbl = if cd_rem > 0 {
             tf(lang, "auth.unlock_cooldown", &[&cd_rem.to_string()])
+        } else if app.busy {
+            t(lang, "auth.unlock_busy").to_string()
         } else {
             t(lang, "auth.unlock_btn").to_string()
         };
@@ -283,7 +285,7 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
                     .width(Length::Fill)
                     .padding([11, 18])
                     .style(pill_primary_btn(p))
-                    .on_press_maybe(if cd_rem > 0 {
+                    .on_press_maybe(if app.busy || cd_rem > 0 {
                         None
                     } else {
                         Some(Message::SubmitUnlock)
@@ -465,7 +467,9 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
                 .on_toggle(Message::ToggleSaveDpapi),
         );
 
-        let submit_key = if app.auth_mode == AuthMode::Create {
+        let submit_key = if app.busy {
+            "auth.setup_busy"
+        } else if app.auth_mode == AuthMode::Create {
             "auth.create_submit"
         } else {
             "auth.restore_submit"
@@ -475,7 +479,11 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
                 .width(Length::Fill)
                 .padding([11, 18])
                 .style(pill_primary_btn(p))
-                .on_press(Message::SubmitAuthSetup),
+                .on_press_maybe(if app.busy {
+                    None
+                } else {
+                    Some(Message::SubmitAuthSetup)
+                }),
         );
         col.into()
     };
