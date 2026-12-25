@@ -8,7 +8,7 @@ pub mod update;
 pub mod vault_view;
 
 use crate::crypto::AuthOnlyBundle;
-use crate::i18n::{t, Lang};
+use crate::i18n::{t, tf, Lang};
 use crate::models::{
     ApprovalRequestHandle, BreachHit, CustomField, LockoutState, PasswordHistoryEntry,
     StoredEncryptedRecord, VaultMeta, VaultServiceSummary, DEFAULT_SYNC_URL,
@@ -16,13 +16,16 @@ use crate::models::{
 use crate::password_tools;
 use crate::ui::components::{icon_svg, Icon};
 use crate::ui::spring::SpringF32;
-use crate::ui::theme::{badge_box_style, pill_danger_btn, pill_ghost_btn, M3Seed, Palette};
+use crate::ui::theme::{
+    badge_box_style, elevated_card_style, panel_bg, pill_danger_btn, pill_ghost_btn,
+    pill_primary_btn, pill_tonal_btn, M3Seed, Palette,
+};
 use crate::vault::{self, BgSyncResult, VaultSession};
 use crate::win_security::{platform, SecurityShieldStatus};
 use iced::futures::SinkExt;
 use iced::keyboard;
-use iced::widget::{button, column, container, row, stack, text, text_input};
-use iced::{window, Alignment, Element, Length, Size, Subscription, Task, Theme};
+use iced::widget::{button, column, container, row, stack, text, text_input, Column, Space};
+use iced::{window, Alignment, Color, Element, Length, Size, Subscription, Task, Theme};
 use raw_window_handle::RawWindowHandle;
 use std::fmt;
 use std::path::PathBuf;
@@ -166,6 +169,23 @@ impl Drop for EditForm {
             c.value.zeroize();
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingConfirm {
+    SignOutLocal,
+    ShredService {
+        service_id: String,
+        service_title: String,
+    },
+    EnableSelfDestruct,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToastNotice {
+    pub message: String,
+    pub expires_at: Instant,
+    pub action: Option<(String, Message)>,
 }
 
 #[derive(Clone)]
@@ -325,7 +345,8 @@ pub struct AegisApp {
     // Clipboard & Toast & Sync
     pub clipboard_label: Option<String>,
     pub clipboard_until: Option<Instant>,
-    pub toast: Option<(String, Instant)>,
+    pub toast: Option<ToastNotice>,
+    pub pending_confirm: Option<PendingConfirm>,
     pub sync_status: String,
     pub sync_inflight: bool,
     pub last_activity: Instant,
@@ -397,6 +418,9 @@ pub enum Message {
     },
     DisablePinUnlock,
     SignOutLocal,
+    ConfirmPendingAction,
+    CancelPendingAction,
+    ToggleSelfDestruct(bool),
     StartRemotePhoneLogin,
     RemoteLoginCreated {
         epoch: u64,
@@ -633,6 +657,7 @@ impl AegisApp {
             clipboard_label: None,
             clipboard_until: None,
             toast: None,
+            pending_confirm: None,
             sync_status: t(
                 lang,
                 if local_only {
@@ -809,55 +834,69 @@ impl AegisApp {
         if self.quick_window_id == Some(id) {
             return quick_access::view_quick_access(self, p);
         }
-        if self.session.is_none() {
-            return auth_view::view_auth(self, p);
-        }
 
-        let main_content: Element<'_, Message> = match self.tab {
-            RailTab::Audit => tools_view::view_audit(self, p),
-            RailTab::Generator => tools_view::view_generator(self, p),
-            RailTab::Settings => tools_view::view_settings(self, p),
-            _ => vault_view::view_vault_split(self, p),
-        };
+        let base_view: Element<'_, Message> = if self.session.is_none() {
+            auth_view::view_auth(self, p)
+        } else {
+            let main_content: Element<'_, Message> = match self.tab {
+                RailTab::Audit => tools_view::view_audit(self, p),
+                RailTab::Generator => tools_view::view_generator(self, p),
+                RailTab::Settings => tools_view::view_settings(self, p),
+                _ => vault_view::view_vault_split(self, p),
+            };
 
-        let right_pane: Element<'_, Message> =
-            if let Some(err_banner) = view_storage_error_banner(self, p) {
-                column![
-                    container(err_banner).padding(iced::Padding {
-                        top: 12.0,
-                        right: 16.0,
-                        bottom: 0.0,
-                        left: 16.0,
-                    }),
+            let right_pane: Element<'_, Message> =
+                if let Some(err_banner) = view_storage_error_banner(self, p) {
+                    column![
+                        container(err_banner).padding(iced::Padding {
+                            top: 12.0,
+                            right: 16.0,
+                            bottom: 0.0,
+                            left: 16.0,
+                        }),
+                        main_content
+                    ]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+                } else {
                     main_content
-                ]
+                };
+
+            row![vault_view::view_sidebar(self, p), right_pane]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
-            } else {
-                main_content
-            };
+        };
 
-        let workspace = row![vault_view::view_sidebar(self, p), right_pane]
-            .width(Length::Fill)
-            .height(Length::Fill);
-
-        let mut layers = stack![workspace];
-        if self.editor.is_some() {
+        let mut layers = stack![base_view];
+        if self.session.is_some() && self.editor.is_some() {
             layers = layers.push(vault_view::view_editor_modal(self, p));
         }
-        if let Some((ref msg, _)) = self.toast {
+        if let Some(ref confirm) = self.pending_confirm {
+            layers = layers.push(self.view_confirm_modal(confirm, p));
+        }
+        if let Some(ref toast) = self.toast {
+            let mut toast_row = row![
+                icon_svg(Icon::Check, 15.0, p.on_primary),
+                text(&toast.message).size(13).color(p.on_primary),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+
+            if let Some((ref action_label, ref action_msg)) = toast.action {
+                toast_row = toast_row.push(
+                    button(text(action_label).size(12))
+                        .padding([4, 12])
+                        .style(pill_tonal_btn(p))
+                        .on_press(action_msg.clone()),
+                );
+            }
+
             let toast_banner = container(
-                container(
-                    row![
-                        icon_svg(Icon::Check, 15.0, p.on_primary),
-                        text(msg).size(13).color(p.on_primary),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .padding([9, 16])
-                .style(badge_box_style(p.primary, 999.0)),
+                container(toast_row)
+                    .padding([9, 16])
+                    .style(badge_box_style(p.primary, 999.0)),
             )
             .width(Length::Fill)
             .height(Length::Fill)
@@ -868,6 +907,119 @@ impl AegisApp {
         }
 
         layers.into()
+    }
+
+    fn view_confirm_modal<'a>(
+        &'a self,
+        confirm: &'a PendingConfirm,
+        p: Palette,
+    ) -> Element<'a, Message> {
+        let lang = self.lang;
+        let is_local_only = self
+            .meta
+            .as_ref()
+            .map(|m| m.local_only || m.server_url.trim().is_empty())
+            .unwrap_or(false);
+
+        let (title, body, local_only_warn, action_label) = match confirm {
+            PendingConfirm::SignOutLocal => {
+                let account = self
+                    .meta
+                    .as_ref()
+                    .map(|m| m.email.as_str())
+                    .filter(|e| !e.trim().is_empty())
+                    .unwrap_or("-");
+                (
+                    t(lang, "confirm.signout_title").to_string(),
+                    tf(lang, "confirm.signout_body", &[account]),
+                    if is_local_only {
+                        Some(t(lang, "confirm.signout_local_only_warn").to_string())
+                    } else {
+                        None
+                    },
+                    t(lang, "confirm.signout_action").to_string(),
+                )
+            }
+            PendingConfirm::ShredService { service_title, .. } => (
+                t(lang, "confirm.shred_title").to_string(),
+                tf(lang, "confirm.shred_body", &[service_title]),
+                None,
+                t(lang, "confirm.shred_action").to_string(),
+            ),
+            PendingConfirm::EnableSelfDestruct => (
+                t(lang, "confirm.self_destruct_title").to_string(),
+                t(lang, "confirm.self_destruct_body").to_string(),
+                if is_local_only {
+                    Some(t(lang, "confirm.self_destruct_local_only_warn").to_string())
+                } else {
+                    None
+                },
+                t(lang, "confirm.self_destruct_action").to_string(),
+            ),
+        };
+
+        let mut modal_col = Column::new()
+            .spacing(14)
+            .padding(22)
+            .push(
+                row![
+                    container(icon_svg(Icon::AlertTriangle, 18.0, p.danger))
+                        .width(34)
+                        .height(34)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .style(badge_box_style(p.danger_bg, 10.0)),
+                    text(title).size(17).color(p.text),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .push(text(body).size(13).color(p.text_muted));
+
+        if let Some(warn_text) = local_only_warn {
+            modal_col = modal_col.push(
+                container(
+                    row![
+                        icon_svg(Icon::AlertTriangle, 15.0, p.danger),
+                        text(warn_text).size(12).color(p.danger),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([10, 12])
+                .style(badge_box_style(p.danger_bg, 10.0)),
+            );
+        }
+
+        // Cancel is styled as the prominent safe default; destructive action is explicitly danger-styled.
+        modal_col = modal_col.push(
+            row![
+                Space::with_width(Length::Fill),
+                button(text(t(lang, "confirm.cancel")).size(13))
+                    .padding([9, 18])
+                    .style(pill_primary_btn(p))
+                    .on_press(Message::CancelPendingAction),
+                button(text(action_label).size(13))
+                    .padding([9, 18])
+                    .style(pill_danger_btn(p))
+                    .on_press(Message::ConfirmPendingAction),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
+
+        let dialog_card = container(column![modal_col])
+            .width(460)
+            .style(elevated_card_style(p, 16.0));
+
+        container(dialog_card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(panel_bg(Color::from_rgba(0.0, 0.0, 0.0, 0.48)))
+            .into()
     }
 }
 

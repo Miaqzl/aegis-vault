@@ -443,6 +443,75 @@ pub fn view_settings<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> 
     .padding(18)
     .style(card_style(p, 14.0));
 
+    let self_destruct_on = app.lockout.self_destruct_enabled;
+    let self_destruct_card = container(
+        column![
+            row![
+                icon_svg(
+                    Icon::AlertTriangle,
+                    17.0,
+                    if self_destruct_on {
+                        p.danger
+                    } else {
+                        p.text_muted
+                    }
+                ),
+                text(t(lang, "settings.self_destruct_title"))
+                    .size(15)
+                    .color(p.text),
+                Space::with_width(Length::Fill),
+                status_pill(
+                    t(
+                        lang,
+                        if self_destruct_on {
+                            "settings.self_destruct_status_on"
+                        } else {
+                            "settings.self_destruct_status_off"
+                        }
+                    ),
+                    if self_destruct_on {
+                        p.danger
+                    } else {
+                        p.text_muted
+                    },
+                    if self_destruct_on {
+                        p.danger_bg
+                    } else {
+                        p.surface_rail
+                    },
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(t(lang, "settings.self_destruct_desc"))
+                .size(12)
+                .color(p.text_muted),
+            row![if self_destruct_on {
+                button(text(t(lang, "settings.self_destruct_disable_btn")).size(12))
+                    .padding([9, 16])
+                    .style(pill_tonal_btn(p))
+                    .on_press_maybe(if app.decoy_mode {
+                        None
+                    } else {
+                        Some(Message::ToggleSelfDestruct(false))
+                    })
+            } else {
+                button(text(t(lang, "settings.self_destruct_enable_btn")).size(12))
+                    .padding([9, 16])
+                    .style(pill_danger_btn(p))
+                    .on_press_maybe(if app.decoy_mode {
+                        None
+                    } else {
+                        Some(Message::ToggleSelfDestruct(true))
+                    })
+            }],
+        ]
+        .spacing(10),
+    )
+    .width(Length::Fill)
+    .padding(18)
+    .style(card_style(p, 14.0));
+
     let sync_card = container(
         column![
             text(t(lang, "settings.sync_title")).size(15).color(p.text),
@@ -643,6 +712,7 @@ pub fn view_settings<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> 
         text(t(lang, "settings.title")).size(22).color(p.text),
         appearance_card,
         pin_card,
+        self_destruct_card,
         sync_card,
         shield_card,
         rekey_card,

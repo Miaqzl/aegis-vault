@@ -8,8 +8,9 @@ use crate::password_tools;
 use crate::shamir;
 use crate::ui::{
     extract_hwnd_task, set_session_unlocked, shuffled_keypad, touch_activity, AegisApp, AuthMode,
-    AuthSetupOutcome, BoxedSession, ColdBackupOutcome, EditForm, JitReveal, Message, RailTab,
-    RemotePollOutcome, StorageErrorBanner, StorageRetryAction, UnlockOutcome,
+    AuthSetupOutcome, BoxedSession, ColdBackupOutcome, EditForm, JitReveal, Message,
+    PendingConfirm, RailTab, RemotePollOutcome, StorageErrorBanner, StorageRetryAction,
+    ToastNotice, UnlockOutcome,
 };
 use crate::vault::{self, RemoteLoginPollResult, VaultSession};
 use crate::win_security::platform;
@@ -23,7 +24,25 @@ use zeroize::Zeroize;
 
 impl AegisApp {
     fn set_toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(3)));
+        self.toast = Some(ToastNotice {
+            message: msg.into(),
+            expires_at: Instant::now() + Duration::from_secs(3),
+            action: None,
+        });
+    }
+
+    fn set_toast_with_action(
+        &mut self,
+        msg: impl Into<String>,
+        action_label: impl Into<String>,
+        action_msg: Message,
+        secs: u64,
+    ) {
+        self.toast = Some(ToastNotice {
+            message: msg.into(),
+            expires_at: Instant::now() + Duration::from_secs(secs),
+            action: Some((action_label.into(), action_msg)),
+        });
     }
 
     fn set_storage_error(&mut self, err: &str, retry: StorageRetryAction) {
@@ -82,6 +101,7 @@ impl AegisApp {
         self.jit_reveal = None;
         self.large_type_pw = None;
         self.editor = None;
+        self.pending_confirm = None;
         self.decoy_mode = false;
         self.master_pw_input.zeroize();
         self.secret_key_input.zeroize();
@@ -149,15 +169,15 @@ impl AegisApp {
         Some((svc, acc))
     }
 
-    fn set_trashed(&mut self, id: &str, trashed_at: Option<i64>) {
+    fn set_trashed(&mut self, id: &str, trashed_at: Option<i64>) -> bool {
         if self.decoy_mode {
-            return;
+            return false;
         }
         let Some(rec) = self.records.iter().find(|r| r.item_id == id).cloned() else {
-            return;
+            return false;
         };
         let Some(sess) = self.session.as_mut() else {
-            return;
+            return false;
         };
         if let Ok(mut svc) = sess.decrypt_record_jit(&rec.item_id, &rec.envelope) {
             svc.trashed_at = trashed_at;
@@ -174,6 +194,7 @@ impl AegisApp {
                         self.records = next_records;
                         self.summaries = sess.build_summaries(&self.records);
                         self.storage_error = None;
+                        return true;
                     }
                     Err(e) => {
                         self.set_storage_error(
@@ -187,6 +208,7 @@ impl AegisApp {
                 }
             }
         }
+        false
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -226,8 +248,8 @@ impl AegisApp {
                         self.jit_reveal = None;
                     }
                 }
-                if let Some((_, exp)) = &self.toast {
-                    if now >= *exp {
+                if let Some(ref toast) = self.toast {
+                    if now >= toast.expires_at {
                         self.toast = None;
                     }
                 }
@@ -246,8 +268,8 @@ impl AegisApp {
                         self.jit_reveal = None;
                     }
                 }
-                if let Some((_, exp)) = &self.toast {
-                    if now >= *exp {
+                if let Some(ref toast) = self.toast {
+                    if now >= toast.expires_at {
                         self.toast = None;
                     }
                 }
@@ -265,6 +287,12 @@ impl AegisApp {
             Message::KeyEvent(keyboard::Event::KeyPressed { key, .. }) => {
                 self.last_activity = Instant::now();
                 touch_activity();
+                if self.pending_confirm.is_some() {
+                    if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
+                        self.pending_confirm = None;
+                    }
+                    return Task::none();
+                }
                 if self.quick_window_id.is_some() {
                     match key {
                         keyboard::Key::Named(keyboard::key::Named::Escape) => {
@@ -351,13 +379,52 @@ impl AegisApp {
                 Task::none()
             }
             Message::SignOutLocal => {
-                vault::clear_local_account();
-                self.meta = None;
-                self.has_dpapi_sk = false;
-                self.has_dpapi_auth_bundle = false;
-                self.has_dpapi_pin_ring = false;
-                self.lock_now(None);
-                self.secret_key_input = password_tools::generate_secret_key();
+                self.pending_confirm = Some(PendingConfirm::SignOutLocal);
+                Task::none()
+            }
+            Message::CancelPendingAction => {
+                self.pending_confirm = None;
+                Task::none()
+            }
+            Message::ConfirmPendingAction => {
+                let Some(action) = self.pending_confirm.take() else {
+                    return Task::none();
+                };
+                match action {
+                    PendingConfirm::SignOutLocal => {
+                        vault::clear_local_account();
+                        self.meta = None;
+                        self.has_dpapi_sk = false;
+                        self.has_dpapi_auth_bundle = false;
+                        self.has_dpapi_pin_ring = false;
+                        self.lock_now(None);
+                        self.secret_key_input = password_tools::generate_secret_key();
+                        self.set_toast(t(self.lang, "toast.signout_ok"));
+                    }
+                    PendingConfirm::ShredService { service_id, .. } => {
+                        self.execute_shred_service(service_id);
+                    }
+                    PendingConfirm::EnableSelfDestruct => {
+                        if !self.decoy_mode {
+                            self.lockout.self_destruct_enabled = true;
+                            vault::save_lockout_state(&self.lockout);
+                            self.set_toast(t(self.lang, "toast.self_destruct_enabled"));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::ToggleSelfDestruct(enable) => {
+                if self.decoy_mode {
+                    return Task::none();
+                }
+                if enable {
+                    self.pending_confirm = Some(PendingConfirm::EnableSelfDestruct);
+                } else {
+                    self.lockout.self_destruct_enabled = false;
+                    vault::save_lockout_state(&self.lockout);
+                    self.set_toast(t(self.lang, "toast.self_destruct_disabled"));
+                }
                 Task::none()
             }
             Message::SubmitAuthSetup => self.handle_auth_setup(),
@@ -468,12 +535,13 @@ impl AegisApp {
                             self.has_dpapi_sk = false;
                             self.has_dpapi_auth_bundle = false;
                             self.has_dpapi_pin_ring = false;
-                            self.auth_error =
-                                Some(t(self.lang, "auth.err_self_destruct").to_string());
-                        } else {
-                            self.auth_error =
-                                Some(tf(self.lang, "auth.err_wrong_pw", &[&fails.to_string()]));
                         }
+                        self.auth_error = Some(vault::format_unlock_error(
+                            self.lang,
+                            fails,
+                            self.lockout.self_destruct_enabled,
+                            destroyed,
+                        ));
                     }
                 }
                 Task::none()
@@ -928,37 +996,42 @@ impl AegisApp {
                 Task::none()
             }
             Message::MoveToTrash(id) => {
-                self.set_trashed(&id, Some(now_ms()));
+                if !self.decoy_mode {
+                    let title = self
+                        .summaries
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(|s| s.title.clone())
+                        .unwrap_or_default();
+                    if self.set_trashed(&id, Some(now_ms())) {
+                        self.set_toast_with_action(
+                            tf(self.lang, "toast.trashed", &[&title]),
+                            t(self.lang, "toast.undo"),
+                            Message::RestoreFromTrash(id),
+                            5,
+                        );
+                    }
+                }
                 Task::none()
             }
             Message::RestoreFromTrash(id) => {
-                self.set_trashed(&id, None);
+                if !self.decoy_mode && self.set_trashed(&id, None) {
+                    self.set_toast(t(self.lang, "toast.restored_trash"));
+                }
                 Task::none()
             }
             Message::ShredService(id) => {
-                if let Some(sess) = self.session.as_mut() {
-                    if let Ok(shred_env) = sess.shred_envelope(&id) {
-                        let mut next_records = self.records.clone();
-                        if let Some(rec) = next_records.iter_mut().find(|r| r.item_id == id) {
-                            rec.envelope = shred_env;
-                            rec.deleted = true;
-                            rec.dirty = true;
-                            rec.updated_at = now_ms();
-                        }
-                        match vault::save_records(&next_records) {
-                            Ok(()) => {
-                                self.records = next_records;
-                                self.summaries = sess.build_summaries(&self.records);
-                                self.selected_service_id =
-                                    self.summaries.first().map(|s| s.id.clone());
-                                self.storage_error = None;
-                                self.set_toast(t(self.lang, "toast.shred_ok"));
-                            }
-                            Err(e) => {
-                                self.set_storage_error(&e, StorageRetryAction::ShredService(id));
-                            }
-                        }
-                    }
+                if !self.decoy_mode {
+                    let service_title = self
+                        .summaries
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(|s| s.title.clone())
+                        .unwrap_or_else(|| id.clone());
+                    self.pending_confirm = Some(PendingConfirm::ShredService {
+                        service_id: id,
+                        service_title,
+                    });
                 }
                 Task::none()
             }
@@ -1607,7 +1680,10 @@ impl AegisApp {
                     StorageRetryAction::ToggleFavorite(id) => {
                         self.update(Message::ToggleFavorite(id))
                     }
-                    StorageRetryAction::ShredService(id) => self.update(Message::ShredService(id)),
+                    StorageRetryAction::ShredService(id) => {
+                        self.execute_shred_service(id);
+                        Task::none()
+                    }
                     StorageRetryAction::SaveEditor => self.handle_save_editor(),
                     StorageRetryAction::WriteColdBackup(path) => {
                         self.start_cold_backup_write_to_path(path)
@@ -2016,6 +2092,32 @@ impl AegisApp {
         .abortable();
         self.auth_abort = Some(handle);
         task
+    }
+
+    fn execute_shred_service(&mut self, id: String) {
+        if let Some(sess) = self.session.as_mut() {
+            if let Ok(shred_env) = sess.shred_envelope(&id) {
+                let mut next_records = self.records.clone();
+                if let Some(rec) = next_records.iter_mut().find(|r| r.item_id == id) {
+                    rec.envelope = shred_env;
+                    rec.deleted = true;
+                    rec.dirty = true;
+                    rec.updated_at = now_ms();
+                }
+                match vault::save_records(&next_records) {
+                    Ok(()) => {
+                        self.records = next_records;
+                        self.summaries = sess.build_summaries(&self.records);
+                        self.selected_service_id = self.summaries.first().map(|s| s.id.clone());
+                        self.storage_error = None;
+                        self.set_toast(t(self.lang, "toast.shred_ok"));
+                    }
+                    Err(e) => {
+                        self.set_storage_error(&e, StorageRetryAction::ShredService(id));
+                    }
+                }
+            }
+        }
     }
 
     fn handle_save_editor(&mut self) -> Task<Message> {
@@ -2567,5 +2669,137 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(unwritable.parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod confirmation_tests {
+    use super::*;
+    use crate::i18n::Lang;
+    use crate::models::{LockoutState, VaultServiceSecret};
+
+    fn test_app_with_service() -> (AegisApp, String) {
+        let (mut app, _) = AegisApp::boot(false, false, false);
+        let salt = password_tools::generate_salt_b64();
+        let sk = password_tools::generate_secret_key();
+        let (mut sess, wrapped) =
+            VaultSession::create_new("user@example.com", "MasterPass!2026", &sk, &salt).unwrap();
+        let canary = sess.create_canary().unwrap();
+        let svc = VaultServiceSecret {
+            id: "svc-confirm-test".into(),
+            category: "login".into(),
+            title: "GitHub".into(),
+            url: "https://github.com".into(),
+            favorite: false,
+            is_honeypot: false,
+            trashed_at: None,
+            accounts: Vec::new(),
+            updated_at: 1000,
+        };
+        let env = sess.encrypt_service(&svc).unwrap();
+        let records = vec![StoredEncryptedRecord {
+            item_id: svc.id.clone(),
+            envelope: env,
+            revision: 1,
+            deleted: false,
+            updated_at: 1000,
+            dirty: false,
+        }];
+        let summaries = sess.build_summaries(&records);
+        let meta = VaultMeta {
+            email: "user@example.com".into(),
+            salt_b64: salt,
+            server_url: String::new(),
+            local_only: true,
+            allow_insecure_local: false,
+            wrapped_vault_key: wrapped,
+            auto_sync: false,
+            require_phone_approval: false,
+            meta_policy_mac: String::new(),
+            duress_hash: String::new(),
+            last_pull_since: 0,
+            canary_envelope: canary,
+        };
+
+        app.lang = Lang::EnUs;
+        app.meta = Some(meta);
+        app.session = Some(sess);
+        app.records = records;
+        app.summaries = summaries;
+        app.decoy_mode = false;
+        app.lockout = LockoutState::default();
+        app.selected_service_id = Some("svc-confirm-test".into());
+        app.toast = None;
+        app.pending_confirm = None;
+        app.storage_error = None;
+        (app, "svc-confirm-test".into())
+    }
+
+    #[test]
+    fn destructive_actions_require_confirmation_and_escape_dismisses() {
+        let (mut app, svc_id) = test_app_with_service();
+
+        // SignOutLocal opens confirmation without clearing meta
+        let _ = app.update(Message::SignOutLocal);
+        assert_eq!(app.pending_confirm, Some(PendingConfirm::SignOutLocal));
+        assert!(app.meta.is_some());
+
+        // Escape dismisses confirmation cleanly
+        let _ = app.update(Message::KeyEvent(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+        }));
+        assert!(app.pending_confirm.is_none());
+        assert!(app.meta.is_some());
+
+        // ShredService opens confirmation with service title without overwriting record
+        let _ = app.update(Message::ShredService(svc_id.clone()));
+        assert_eq!(
+            app.pending_confirm,
+            Some(PendingConfirm::ShredService {
+                service_id: svc_id.clone(),
+                service_title: "GitHub".into(),
+            })
+        );
+        assert!(!app.records[0].deleted);
+
+        // Cancel leaves record intact
+        let _ = app.update(Message::CancelPendingAction);
+        assert!(app.pending_confirm.is_none());
+        assert!(!app.records[0].deleted);
+
+        // ToggleSelfDestruct(true) requires confirmation; stays false until confirmed
+        assert!(!app.lockout.self_destruct_enabled);
+        let _ = app.update(Message::ToggleSelfDestruct(true));
+        assert_eq!(
+            app.pending_confirm,
+            Some(PendingConfirm::EnableSelfDestruct)
+        );
+        assert!(!app.lockout.self_destruct_enabled);
+    }
+
+    #[test]
+    fn move_to_trash_shows_undo_toast_and_restores_in_one_click() {
+        let (mut app, svc_id) = test_app_with_service();
+
+        let _ = app.update(Message::MoveToTrash(svc_id.clone()));
+        assert!(app.summaries[0].trashed_at.is_some());
+
+        let toast = app.toast.as_ref().expect("undo toast should be present");
+        let (action_label, action_msg) = toast.action.as_ref().expect("undo action expected");
+        assert_eq!(action_label, "Undo");
+        assert!(matches!(action_msg, Message::RestoreFromTrash(id) if id == &svc_id));
+
+        // Clicking Undo restores immediately
+        let undo_msg = action_msg.clone();
+        let _ = app.update(undo_msg);
+        assert!(app.summaries[0].trashed_at.is_none());
+        assert!(app.toast.as_ref().and_then(|t| t.action.as_ref()).is_none());
     }
 }
