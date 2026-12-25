@@ -1,5 +1,5 @@
-import { xchacha20poly1305 } from '@noble/ciphers/chacha';
 import { gcmsiv } from '@noble/ciphers/aes';
+import { xchacha20poly1305 } from '@noble/ciphers/chacha';
 import { hkdf } from '@noble/hashes/hkdf';
 import { sha512 } from '@noble/hashes/sha2';
 import type { VaultKeyRing } from './kdf.js';
@@ -27,10 +27,19 @@ export interface EncryptedEnvelope {
   ciphertext: string;
 }
 
-function deriveItemKeys(vaultKey: Uint8Array, itemId: string): { innerKey: Uint8Array; outerKey: Uint8Array } {
+function deriveItemKeys(
+  vaultKey: Uint8Array,
+  itemId: string,
+): { innerKey: Uint8Array; outerKey: Uint8Array } {
   const itemSalt = utf8ToBytes(itemId);
   const innerKey = hkdf(sha512, vaultKey, itemSalt, utf8ToBytes('aegis-vault:v2:item-xchacha'), 32);
-  const outerKey = hkdf(sha512, vaultKey, itemSalt, utf8ToBytes('aegis-vault:v2:item-aes-gcm-siv'), 32);
+  const outerKey = hkdf(
+    sha512,
+    vaultKey,
+    itemSalt,
+    utf8ToBytes('aegis-vault:v2:item-aes-gcm-siv'),
+    32,
+  );
   return { innerKey, outerKey };
 }
 
@@ -46,7 +55,7 @@ function buildAAD(itemId: string, layer: 'inner' | 'outer', extra: string): Uint
 export function encryptEnvelope<T>(
   payload: T,
   itemId: string,
-  keys: Pick<VaultKeyRing, 'vaultKey'>
+  keys: Pick<VaultKeyRing, 'vaultKey'>,
 ): EncryptedEnvelope {
   if (!itemId) throw new Error('itemId is required');
   const { innerKey, outerKey } = deriveItemKeys(keys.vaultKey, itemId);
@@ -82,7 +91,7 @@ export function encryptEnvelope<T>(
 export function decryptEnvelope<T>(
   envelope: EncryptedEnvelope,
   keys: Pick<VaultKeyRing, 'vaultKey'>,
-  expectedItemId?: string
+  expectedItemId?: string,
 ): T {
   const UNIFIED_ERR = 'Decryption authentication failed';
   const boundItemId = expectedItemId ?? envelope.itemId;
@@ -121,7 +130,11 @@ export function decryptEnvelope<T>(
   let layer1: Uint8Array | null = null;
   let plaintext: Uint8Array | null = null;
   try {
-    const outerAAD = buildAAD(boundItemId, 'outer', `${envelope.innerNonce}.${envelope.outerNonce}`);
+    const outerAAD = buildAAD(
+      boundItemId,
+      'outer',
+      `${envelope.innerNonce}.${envelope.outerNonce}`,
+    );
     layer1 = gcmsiv(outerKey, outerNonce, outerAAD).decrypt(layer2);
 
     const innerAAD = buildAAD(boundItemId, 'inner', envelope.innerNonce);

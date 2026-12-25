@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   bytesToBase64,
+  combineShamirShares,
   createVaultKeyRing,
   decryptEnvelope,
   deriveMasterKeys,
@@ -11,7 +12,6 @@ import {
   randomBytes,
   signAuthChallenge,
   splitSecretShamir,
-  combineShamirShares,
   unwrapVaultKey,
   verifyAuthChallenge,
   wrapVaultKey,
@@ -28,9 +28,17 @@ describe('@aegis/crypto-core v2 (Ed25519 + VaultKey DEK + XChaCha20-Poly1305 -> 
     const pubB64 = getAuthPublicKeyB64(mk.authEd25519Seed);
     expect(pubB64).toBe(bytesToBase64(mk.authPubKey));
 
-    const sig = signAuthChallenge(mk.authEd25519Seed, 'vector@aegis.dev', 'FIXED_V2_CHALLENGE_2026');
-    expect(verifyAuthChallenge(pubB64, 'vector@aegis.dev', 'FIXED_V2_CHALLENGE_2026', sig)).toBe(true);
-    expect(verifyAuthChallenge(pubB64, 'other@aegis.dev', 'FIXED_V2_CHALLENGE_2026', sig)).toBe(false);
+    const sig = signAuthChallenge(
+      mk.authEd25519Seed,
+      'vector@aegis.dev',
+      'FIXED_V2_CHALLENGE_2026',
+    );
+    expect(verifyAuthChallenge(pubB64, 'vector@aegis.dev', 'FIXED_V2_CHALLENGE_2026', sig)).toBe(
+      true,
+    );
+    expect(verifyAuthChallenge(pubB64, 'other@aegis.dev', 'FIXED_V2_CHALLENGE_2026', sig)).toBe(
+      false,
+    );
     expect(verifyAuthChallenge(pubB64, 'vector@aegis.dev', 'WRONG_CHALLENGE', sig)).toBe(false);
 
     // Print deterministic v2 cross-platform vector for Rust & Kotlin parity tests
@@ -65,11 +73,15 @@ describe('@aegis/crypto-core v2 (Ed25519 + VaultKey DEK + XChaCha20-Poly1305 -> 
     expect(decryptEnvelope<typeof payload>(env, ring, 'item-github-1')).toEqual(payload);
 
     // Cross-item transplant must fail
-    expect(() => decryptEnvelope(env, ring, 'item-other-2')).toThrow('Decryption authentication failed');
+    expect(() => decryptEnvelope(env, ring, 'item-other-2')).toThrow(
+      'Decryption authentication failed',
+    );
 
     // Tampered ciphertext must fail with unified error
-    const tampered = { ...env, ciphertext: env.ciphertext.slice(0, -4) + 'AAAA' };
-    expect(() => decryptEnvelope(tampered, ring, 'item-github-1')).toThrow('Decryption authentication failed');
+    const tampered = { ...env, ciphertext: `${env.ciphertext.slice(0, -4)}AAAA` };
+    expect(() => decryptEnvelope(tampered, ring, 'item-github-1')).toThrow(
+      'Decryption authentication failed',
+    );
 
     ring.wipe();
     mk.wipe();

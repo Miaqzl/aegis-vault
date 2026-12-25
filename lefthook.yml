@@ -1,0 +1,25 @@
+pre-commit:
+  parallel: true
+  commands:
+    ts-biome:
+      glob: "{packages/crypto-core,apps/cf-sync}/**/*.{ts,tsx,js,mjs,cjs,json,jsonc}"
+      run: npx biome check --error-on-warnings --no-errors-on-unmatched {staged_files}
+    ts-typecheck:
+      glob: "{packages/crypto-core,apps/cf-sync}/**/*.{ts,tsx}"
+      run: npm run typecheck
+    rust-fmt:
+      glob: "apps/native-win/**/*.rs"
+      run: cargo fmt --manifest-path apps/native-win/Cargo.toml --check
+    rust-clippy:
+      glob: "apps/native-win/**/*.rs"
+      run: cargo clippy --manifest-path apps/native-win/Cargo.toml -- -D warnings
+    kotlin-check:
+      glob: "apps/android-native/**/*.{kt,kts}"
+      run: |
+        if command -v ktlint >/dev/null 2>&1; then
+          ktlint {staged_files}
+        elif command -v gradle >/dev/null 2>&1 && [ -n "${ANDROID_HOME:-}${ANDROID_SDK_ROOT:-}" ]; then
+          gradle -p apps/android-native :app:testDebugUnitTest --no-daemon
+        else
+          echo "Skipping Kotlin check: neither ktlint nor Android SDK + Gradle toolchain is available locally."
+        fi

@@ -31,7 +31,12 @@ export interface TotpResult {
 /**
  * Computes RFC 6238 TOTP (6-digit, 30s period) strictly locally.
  */
-export function generateTotp(secretBase32: string, timestampMs = Date.now(), period = 30, digits = 6): TotpResult {
+export function generateTotp(
+  secretBase32: string,
+  timestampMs = Date.now(),
+  period = 30,
+  digits = 6,
+): TotpResult {
   const key = base32Decode(secretBase32);
   if (key.length === 0) {
     return { code: '------', remainingSeconds: period, period };

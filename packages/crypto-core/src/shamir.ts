@@ -1,4 +1,11 @@
-import { base64ToBytes, bytesToBase64, randomBytes, utf8ToBytes, bytesToUtf8, zeroize } from './utils.js';
+import {
+  base64ToBytes,
+  bytesToBase64,
+  bytesToUtf8,
+  randomBytes,
+  utf8ToBytes,
+  zeroize,
+} from './utils.js';
 
 /**
  * GF(256) Shamir's Secret Sharing (AES irreducible polynomial 0x11B: x^8 + x^4 + x^3 + x + 1).

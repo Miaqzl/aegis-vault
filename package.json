@@ -8,10 +8,21 @@
     "apps/cf-sync"
   ],
   "scripts": {
+    "prepare": "lefthook install",
     "test:crypto": "npm test -w @aegis/crypto-core",
     "test:cf": "npm test -w @aegis/cf-sync",
     "test": "npm run test:crypto && npm run test:cf",
+    "lint": "biome lint --error-on-warnings packages/crypto-core apps/cf-sync",
+    "format": "biome format --write packages/crypto-core apps/cf-sync",
+    "format:check": "biome format packages/crypto-core apps/cf-sync",
+    "typecheck": "tsc --noEmit -p packages/crypto-core/tsconfig.json && tsc --noEmit -p apps/cf-sync/tsconfig.json",
+    "check": "biome check --error-on-warnings packages/crypto-core apps/cf-sync && npm run typecheck",
     "dev:cf": "npm run dev -w @aegis/cf-sync",
     "deploy:cf": "npm run deploy -w @aegis/cf-sync"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
+    "@types/node": "^22.20.8",
+    "lefthook": "^2.3.3"
   }
 }

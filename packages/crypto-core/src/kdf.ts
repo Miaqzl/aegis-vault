@@ -1,10 +1,10 @@
+import { xchacha20poly1305 } from '@noble/ciphers/chacha';
+import { ed25519 } from '@noble/curves/ed25519';
 import { argon2id } from '@noble/hashes/argon2';
+import { blake3 } from '@noble/hashes/blake3';
 import { hkdf } from '@noble/hashes/hkdf';
 import { hmac } from '@noble/hashes/hmac';
 import { sha256, sha512 } from '@noble/hashes/sha2';
-import { blake3 } from '@noble/hashes/blake3';
-import { ed25519 } from '@noble/curves/ed25519';
-import { xchacha20poly1305 } from '@noble/ciphers/chacha';
 import {
   base64ToBytes,
   bytesToBase64,
@@ -69,7 +69,10 @@ export function generateSecretKey(): string {
 }
 
 export function normalizeSecretKey(secretKey: string): string {
-  return secretKey.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return secretKey
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
 }
 
 /**
@@ -80,7 +83,7 @@ export function deriveMasterKeys(
   masterPassword: string,
   secretKey: string,
   salt: Uint8Array,
-  params: KdfParams = DEFAULT_KDF_PARAMS
+  params: KdfParams = DEFAULT_KDF_PARAMS,
 ): MasterDerivedKeys {
   if (!masterPassword) throw new Error('Master password is required');
   if (!secretKey) throw new Error('Secret key is required');
@@ -98,9 +101,21 @@ export function deriveMasterKeys(
     dkLen: 64,
   });
 
-  const authEd25519Seed = hkdf(sha512, masterSeed, salt, utf8ToBytes('aegis-vault:v2:auth-ed25519'), 32);
+  const authEd25519Seed = hkdf(
+    sha512,
+    masterSeed,
+    salt,
+    utf8ToBytes('aegis-vault:v2:auth-ed25519'),
+    32,
+  );
   const authPubKey = ed25519.getPublicKey(authEd25519Seed);
-  const approvalMacKey = hkdf(sha512, masterSeed, salt, utf8ToBytes('aegis-vault:v2:approval-mac'), 32);
+  const approvalMacKey = hkdf(
+    sha512,
+    masterSeed,
+    salt,
+    utf8ToBytes('aegis-vault:v2:approval-mac'),
+    32,
+  );
   const kek = hkdf(sha512, masterSeed, salt, utf8ToBytes('aegis-vault:v2:vault-kek'), 32);
 
   zeroize(pwBytes, skBytes, combinedInput, kdfSalt, masterSeed);
@@ -120,7 +135,11 @@ export function generateVaultKey(): Uint8Array {
   return randomBytes(32);
 }
 
-export function wrapVaultKey(vaultKey: Uint8Array, kek: Uint8Array, email: string): WrappedVaultKey {
+export function wrapVaultKey(
+  vaultKey: Uint8Array,
+  kek: Uint8Array,
+  email: string,
+): WrappedVaultKey {
   if (vaultKey.length !== 32 || kek.length !== 32) {
     throw new Error('Invalid key length for wrapVaultKey');
   }
@@ -135,7 +154,11 @@ export function wrapVaultKey(vaultKey: Uint8Array, kek: Uint8Array, email: strin
   };
 }
 
-export function unwrapVaultKey(wrapped: WrappedVaultKey, kek: Uint8Array, email: string): Uint8Array {
+export function unwrapVaultKey(
+  wrapped: WrappedVaultKey,
+  kek: Uint8Array,
+  email: string,
+): Uint8Array {
   if (wrapped.v !== 2 || wrapped.alg !== 'XCHACHA20P1305') {
     throw new Error('Unsupported wrapped vault key format');
   }
@@ -183,7 +206,11 @@ export function getAuthPublicKeyB64(authEd25519Seed: Uint8Array): string {
  * Signs a zero-knowledge login challenge with the client's Ed25519 private key.
  * Message: utf8("aegis-auth-v2|" + email.trim().toLowerCase() + "|" + challenge)
  */
-export function signAuthChallenge(authEd25519Seed: Uint8Array, email: string, challenge: string): string {
+export function signAuthChallenge(
+  authEd25519Seed: Uint8Array,
+  email: string,
+  challenge: string,
+): string {
   const msg = utf8ToBytes(`aegis-auth-v2|${email.trim().toLowerCase()}|${challenge}`);
   const sig = ed25519.sign(msg, authEd25519Seed);
   return bytesToBase64(sig);
@@ -192,7 +219,12 @@ export function signAuthChallenge(authEd25519Seed: Uint8Array, email: string, ch
 /**
  * Verifies an Ed25519 login challenge signature against a Base64 raw public key.
  */
-export function verifyAuthChallenge(authPubKeyB64: string, email: string, challenge: string, sigB64: string): boolean {
+export function verifyAuthChallenge(
+  authPubKeyB64: string,
+  email: string,
+  challenge: string,
+  sigB64: string,
+): boolean {
   try {
     const pub = base64ToBytes(authPubKeyB64.trim());
     const sig = base64ToBytes(sigB64.trim());
@@ -210,8 +242,10 @@ export function signApprovalDecisionV2(
   challengeNonce: string,
   decision: string,
   actionDigest: string,
-  payloadDigest: string
+  payloadDigest: string,
 ): string {
-  const msg = utf8ToBytes(`aegis-approval-v2|${requestId}|${challengeNonce}|${decision}|${actionDigest}|${payloadDigest}`);
+  const msg = utf8ToBytes(
+    `aegis-approval-v2|${requestId}|${challengeNonce}|${decision}|${actionDigest}|${payloadDigest}`,
+  );
   return bytesToBase64(hmac(sha256, approvalMacKey, msg));
 }
