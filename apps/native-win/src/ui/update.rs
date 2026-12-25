@@ -194,15 +194,11 @@ impl AegisApp {
             }
             Message::SecurityLockTriggered(reason_key) => {
                 if self.session.is_some() {
-                    if reason_key == "toast.lock_debugger" {
-                        self.shield.debugger_detected = true;
-                    }
                     self.lock_now(Some(t(self.lang, reason_key).to_string()));
                 }
                 Task::none()
             }
             Message::KeyEvent(keyboard::Event::KeyPressed { key, .. }) => {
-                self.last_activity = Instant::now();
                 touch_activity();
                 if self.quick_window_id.is_some() {
                     match key {
@@ -345,7 +341,6 @@ impl AegisApp {
                             self.master_pw_input.zeroize();
                             self.secret_key_input.zeroize();
                             self.auth_error = None;
-                            self.last_activity = Instant::now();
                             self.set_toast(t(self.lang, "toast.pin_unlocked"));
                         } else {
                             let _ = platform::dpapi_clear_pin_ring();
@@ -496,7 +491,6 @@ impl AegisApp {
             // ===== Navigation & Vault Actions =====
             Message::SelectTab(t) => {
                 self.tab = t;
-                self.last_activity = Instant::now();
                 touch_activity();
                 Task::none()
             }
@@ -515,7 +509,6 @@ impl AegisApp {
                 self.selected_account_idx = 0;
                 self.jit_reveal = None;
                 self.large_type_pw = None;
-                self.last_activity = Instant::now();
                 touch_activity();
                 Task::none()
             }
@@ -1271,8 +1264,6 @@ impl AegisApp {
                             has_password: true,
                             strength_score: 3,
                             has_totp: false,
-                            has_notes: !a.notes.is_empty(),
-                            history_count: 0,
                         })
                         .collect(),
                     updated_at: s.updated_at,
@@ -1327,7 +1318,6 @@ impl AegisApp {
             self.master_pw_input.zeroize();
             self.secret_key_input.zeroize();
             self.auth_error = None;
-            self.last_activity = Instant::now();
             self.set_toast(t(self.lang, "toast.unlocked"));
         } else {
             let (fails, _, destroyed) = vault::record_unlock_failure(&mut self.lockout);

@@ -46,26 +46,14 @@ pub fn view_audit<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
             button(
                 row![
                     icon_svg(Icon::Shield, 15.0, p.on_primary),
-                    text(t(
-                        lang,
-                        if app.breach_scanning {
-                            "audit.running"
-                        } else {
-                            "audit.run_btn"
-                        }
-                    ))
-                    .size(13),
+                    text(t(lang, "audit.run_btn")).size(13),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
             )
             .padding([9, 16])
             .style(pill_primary_btn(p))
-            .on_press_maybe(if app.breach_scanning {
-                None
-            } else {
-                Some(Message::RunBreachAudit)
-            }),
+            .on_press(Message::RunBreachAudit),
         ]
         .align_y(Alignment::Center),
     );
@@ -542,11 +530,7 @@ pub fn view_settings<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> 
                 button(text(t(lang, "settings.rekey_btn")).size(12))
                     .padding([9, 16])
                     .style(pill_primary_btn(p))
-                    .on_press_maybe(if app.busy {
-                        None
-                    } else {
-                        Some(Message::SubmitInstantRekey)
-                    }),
+                    .on_press(Message::SubmitInstantRekey),
             ]
             .spacing(8),
             text(t(lang, "settings.duress_desc"))

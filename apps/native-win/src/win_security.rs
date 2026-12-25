@@ -3,17 +3,11 @@ use serde::Serialize;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecurityShieldStatus {
-    pub platform: String,
     pub anti_screen_capture: bool,
     pub anti_dll_injection: bool,
     pub anti_extension_hooks: bool,
     pub anti_memory_read_dacl: bool,
     pub crypt_protect_memory: bool,
-    pub mica_backdrop: bool,
-    pub suspicious_dlls: Vec<String>,
-    pub debugger_detected: bool,
-    pub memory_locked: bool,
-    pub protected_clipboard: bool,
 }
 
 #[cfg(windows)]
@@ -625,20 +619,13 @@ pub mod platform {
         hooks: bool,
         dacl: bool,
         capture: bool,
-        mica: bool,
     ) -> SecurityShieldStatus {
         SecurityShieldStatus {
-            platform: "windows".into(),
             anti_screen_capture: capture,
             anti_dll_injection: dll,
             anti_extension_hooks: hooks,
             anti_memory_read_dacl: dacl,
             crypt_protect_memory: true,
-            mica_backdrop: mica,
-            suspicious_dlls: Vec::new(),
-            debugger_detected: false,
-            memory_locked: true,
-            protected_clipboard: true,
         }
     }
 }
@@ -738,20 +725,13 @@ pub mod platform {
         hooks: bool,
         dacl: bool,
         capture: bool,
-        mica: bool,
     ) -> SecurityShieldStatus {
         SecurityShieldStatus {
-            platform: std::env::consts::OS.into(),
             anti_screen_capture: capture,
             anti_dll_injection: dll,
             anti_extension_hooks: hooks,
             anti_memory_read_dacl: dacl,
             crypt_protect_memory: true,
-            mica_backdrop: mica,
-            suspicious_dlls: Vec::new(),
-            debugger_detected: false,
-            memory_locked: true,
-            protected_clipboard: true,
         }
     }
 }

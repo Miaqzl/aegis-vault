@@ -363,8 +363,6 @@ impl VaultSession {
                 has_password: !a.password.is_empty(),
                 strength_score: password_tools::evaluate_strength(&a.password, Lang::EnUs).0,
                 has_totp: !a.totp_secret.trim().is_empty(),
-                has_notes: !a.notes.trim().is_empty(),
-                history_count: a.password_history.len(),
             })
             .collect();
         VaultServiceSummary {
@@ -731,9 +729,7 @@ impl VaultSession {
                             let cnt: u64 = cnt_str.trim().parse().unwrap_or(0);
                             if cnt > 0 {
                                 hits.push(BreachHit {
-                                    service_id: svc.id.clone(),
                                     service_title: svc.title.clone(),
-                                    account_id: acc.id.clone(),
                                     account_label: acc.label.clone(),
                                     username: acc.username.clone(),
                                     pwn_count: cnt,
@@ -1018,10 +1014,6 @@ pub fn create_remote_login_request(
                 .to_string(),
             challenge_nonce,
             action_digest,
-            expires_at_ms: res
-                .get("expiresAt")
-                .and_then(|v| v.as_i64())
-                .unwrap_or_else(|| now_ms() + 60_000),
         },
         win_priv,
     ))

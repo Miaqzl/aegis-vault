@@ -113,8 +113,6 @@ pub struct AccountSummary {
     pub has_password: bool,
     pub strength_score: u8,
     pub has_totp: bool,
-    pub has_notes: bool,
-    pub history_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,11 +205,7 @@ pub struct ColdBackupBundle {
 
 #[derive(Debug, Clone)]
 pub struct BreachHit {
-    #[allow(dead_code)]
-    pub service_id: String,
     pub service_title: String,
-    #[allow(dead_code)]
-    pub account_id: String,
     pub account_label: String,
     pub username: String,
     pub pwn_count: u64,
@@ -223,6 +217,4 @@ pub struct ApprovalRequestHandle {
     pub request_id: String,
     pub challenge_nonce: String,
     pub action_digest: String,
-    #[allow(dead_code)]
-    pub expires_at_ms: i64,
 }

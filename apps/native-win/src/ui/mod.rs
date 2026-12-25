@@ -202,7 +202,6 @@ pub struct AegisApp {
     pub allow_insecure_local_opt: bool,
     pub save_dpapi_opt: bool,
     pub auth_error: Option<String>,
-    pub busy: bool,
     pub show_vkb: bool,
     pub vkb_keys: Vec<char>,
 
@@ -231,11 +230,8 @@ pub struct AegisApp {
     pub clipboard_until: Option<Instant>,
     pub toast: Option<(String, Instant)>,
     pub sync_status: String,
-    pub sync_inflight: bool,
-    pub last_activity: Instant,
 
     // Watchtower & Generator & Settings
-    pub breach_scanning: bool,
     pub breach_hits: Vec<BreachHit>,
     pub gen_passphrase_mode: bool,
     pub gen_len: usize,
@@ -436,7 +432,7 @@ impl AegisApp {
             lang,
             seed,
             dark_mode,
-            shield: platform::build_status_initial(dll_ok, hooks_ok, dacl_ok, false, false),
+            shield: platform::build_status_initial(dll_ok, hooks_ok, dacl_ok, false),
             strength_spring: SpringF32::new((init_score as f32 + 1.0) / 5.0, 260.0, 26.0),
             error_shake_at: None,
             meta: meta.clone(),
@@ -459,7 +455,6 @@ impl AegisApp {
             allow_insecure_local_opt: allow_insecure,
             save_dpapi_opt: true,
             auth_error: None,
-            busy: false,
             show_vkb: false,
             vkb_keys: shuffled_keypad(),
             remote_login_pending: false,
@@ -488,9 +483,6 @@ impl AegisApp {
                 },
             )
             .to_string(),
-            sync_inflight: false,
-            last_activity: Instant::now(),
-            breach_scanning: false,
             breach_hits: Vec::new(),
             gen_passphrase_mode: false,
             gen_len: 20,

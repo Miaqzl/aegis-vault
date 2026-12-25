@@ -134,11 +134,7 @@ pub fn view_vault_split<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messag
         button(icon_svg(Icon::Refresh, 14.0, p.on_primary_container))
             .padding([8, 10])
             .style(pill_tonal_btn(p))
-            .on_press_maybe(if app.sync_inflight {
-                None
-            } else {
-                Some(Message::TriggerSync)
-            }),
+            .on_press(Message::TriggerSync),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
