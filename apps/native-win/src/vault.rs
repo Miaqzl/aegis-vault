@@ -84,7 +84,7 @@ pub struct VaultServiceSecret {
 }
 
 /// Sanitized metadata kept in UI list RAM — ZERO plaintext passwords or TOTP secrets.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountSummary {
     pub id: String,
     pub label: String,
@@ -96,7 +96,7 @@ pub struct AccountSummary {
     pub history_count: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultServiceSummary {
     pub id: String,
     pub category: String,
@@ -635,6 +635,37 @@ pub fn copy_with_auto_clear(secret: &str, delay_secs: u64) -> Result<u32, String
     Ok(seq)
 }
 
+#[cfg(test)]
+mod perf_counters {
+    use std::cell::Cell;
+
+    thread_local! {
+        static UNSEAL_COUNT: Cell<usize> = const { Cell::new(0) };
+        static DECRYPT_COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn reset() {
+        UNSEAL_COUNT.with(|c| c.set(0));
+        DECRYPT_COUNT.with(|c| c.set(0));
+    }
+
+    pub fn inc_unseal() {
+        UNSEAL_COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn inc_decrypt() {
+        DECRYPT_COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn unseals() -> usize {
+        UNSEAL_COUNT.with(|c| c.get())
+    }
+
+    pub fn decrypts() -> usize {
+        DECRYPT_COUNT.with(|c| c.get())
+    }
+}
+
 /// Sealed session holding the master key ring ONLY inside Win32 CryptProtectMemory + VirtualLock RAM.
 pub struct VaultSession {
     sealed_keys: ProtectedRamBuffer,
@@ -674,6 +705,8 @@ impl VaultSession {
     where
         F: FnOnce(&DerivedKeyRing) -> Result<R, String>,
     {
+        #[cfg(test)]
+        perf_counters::inc_unseal();
         self.sealed_keys.with_unsealed(|raw| {
             if raw.len() != 128 {
                 return Err("密钥缓冲区异常".into());
@@ -718,50 +751,119 @@ impl VaultSession {
         self.decrypt_record_jit(&env.item_id, env)
     }
 
-    /// Decrypts a stored record envelope while enforcing `expected_item_id == env.item_id` (anti-transplant).
-    pub fn decrypt_record_jit(&mut self, expected_item_id: &str, env: &EncryptedEnvelope) -> Result<VaultServiceSecret, String> {
-        let mut json = self.with_ring(|r| crypto::decrypt_envelope_for_item(env, expected_item_id, r))?;
+    /// Decrypts a stored record envelope using an already-unsealed key ring while enforcing
+    /// `expected_item_id == env.item_id` (anti-transplant).
+    fn decrypt_record_with_ring(
+        expected_item_id: &str,
+        env: &EncryptedEnvelope,
+        ring: &DerivedKeyRing,
+    ) -> Result<VaultServiceSecret, String> {
+        #[cfg(test)]
+        perf_counters::inc_decrypt();
+        let mut json = crypto::decrypt_envelope_for_item(env, expected_item_id, ring)?;
         let parsed = serde_json::from_str::<VaultServiceSecret>(&json).map_err(|e| e.to_string());
         json.zeroize();
         parsed
     }
 
+    /// Decrypts a stored record envelope while enforcing `expected_item_id == env.item_id` (anti-transplant).
+    pub fn decrypt_record_jit(&mut self, expected_item_id: &str, env: &EncryptedEnvelope) -> Result<VaultServiceSecret, String> {
+        self.with_ring(|r| Self::decrypt_record_with_ring(expected_item_id, env, r))
+    }
+
+    fn summary_from_service(svc: &VaultServiceSecret) -> VaultServiceSummary {
+        let accounts = svc
+            .accounts
+            .iter()
+            .map(|a| AccountSummary {
+                id: a.id.clone(),
+                label: if a.label.is_empty() { "主力号".into() } else { a.label.clone() },
+                username: a.username.clone(),
+                has_password: !a.password.is_empty(),
+                strength_score: evaluate_strength(&a.password).0,
+                has_totp: !a.totp_secret.trim().is_empty(),
+                has_notes: !a.notes.trim().is_empty(),
+                history_count: a.password_history.len(),
+            })
+            .collect();
+        VaultServiceSummary {
+            id: svc.id.clone(),
+            category: svc.category.clone(),
+            title: svc.title.clone(),
+            url: svc.url.clone(),
+            favorite: svc.favorite,
+            is_honeypot: svc.is_honeypot,
+            trashed_at: svc.trashed_at,
+            accounts,
+            updated_at: svc.updated_at,
+        }
+    }
+
+    fn sort_summaries(summaries: &mut [VaultServiceSummary]) {
+        summaries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+    }
+
     pub fn build_summaries(&mut self, records: &[StoredEncryptedRecord]) -> Vec<VaultServiceSummary> {
-        let mut out = Vec::new();
-        for rec in records {
-            if rec.deleted || rec.item_id != rec.envelope.item_id {
-                continue;
-            }
-            if let Ok(svc) = self.decrypt_record_jit(&rec.item_id, &rec.envelope) {
-                let accounts = svc
-                    .accounts
-                    .iter()
-                    .map(|a| AccountSummary {
-                        id: a.id.clone(),
-                        label: if a.label.is_empty() { "主力号".into() } else { a.label.clone() },
-                        username: a.username.clone(),
-                        has_password: !a.password.is_empty(),
-                        strength_score: evaluate_strength(&a.password).0,
-                        has_totp: !a.totp_secret.trim().is_empty(),
-                        has_notes: !a.notes.trim().is_empty(),
-                        history_count: a.password_history.len(),
-                    })
-                    .collect();
-                out.push(VaultServiceSummary {
-                    id: svc.id.clone(),
-                    category: svc.category.clone(),
-                    title: svc.title.clone(),
-                    url: svc.url.clone(),
-                    favorite: svc.favorite,
-                    is_honeypot: svc.is_honeypot,
-                    trashed_at: svc.trashed_at,
-                    accounts,
-                    updated_at: svc.updated_at,
-                });
+        let active: Vec<&StoredEncryptedRecord> = records
+            .iter()
+            .filter(|rec| !rec.deleted && rec.item_id == rec.envelope.item_id)
+            .collect();
+        if active.is_empty() {
+            return Vec::new();
+        }
+        let mut out = self
+            .with_ring(|r| {
+                let mut list = Vec::with_capacity(active.len());
+                for rec in &active {
+                    if let Ok(svc) = Self::decrypt_record_with_ring(&rec.item_id, &rec.envelope, r) {
+                        list.push(Self::summary_from_service(&svc));
+                    }
+                }
+                Ok(list)
+            })
+            .unwrap_or_default();
+        Self::sort_summaries(&mut out);
+        out
+    }
+
+    /// Incrementally updates, inserts, or removes only the specified `changed_ids` in `summaries`
+    /// using a single batched key-ring unseal, preserving descending `updated_at` order.
+    pub fn patch_summaries(
+        &mut self,
+        summaries: &mut Vec<VaultServiceSummary>,
+        records: &[StoredEncryptedRecord],
+        changed_ids: &[String],
+    ) {
+        if changed_ids.is_empty() {
+            return;
+        }
+        let changed_set: std::collections::HashSet<&str> =
+            changed_ids.iter().map(|s| s.as_str()).collect();
+        summaries.retain(|s| !changed_set.contains(s.id.as_str()));
+
+        let to_decrypt: Vec<&StoredEncryptedRecord> = records
+            .iter()
+            .filter(|rec| {
+                changed_set.contains(rec.item_id.as_str())
+                    && !rec.deleted
+                    && rec.item_id == rec.envelope.item_id
+            })
+            .collect();
+
+        if !to_decrypt.is_empty() {
+            if let Ok(patched) = self.with_ring(|r| {
+                let mut list = Vec::with_capacity(to_decrypt.len());
+                for rec in &to_decrypt {
+                    if let Ok(svc) = Self::decrypt_record_with_ring(&rec.item_id, &rec.envelope, r) {
+                        list.push(Self::summary_from_service(&svc));
+                    }
+                }
+                Ok(list)
+            }) {
+                summaries.extend(patched);
             }
         }
-        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        out
+        Self::sort_summaries(summaries);
     }
 
     pub fn authenticate_cf(&mut self, meta: &VaultMeta) -> Result<String, String> {
@@ -829,16 +931,20 @@ impl VaultSession {
         Ok(out)
     }
 
-    /// Inspects an encrypted record by decrypting and authenticating its inner JSON payload.
+    /// Inspects an encrypted record by decrypting and authenticating its inner JSON payload
+    /// using an already-unsealed key ring.
     /// Returns `Some((is_genuine_shredded_tombstone, authenticated_inner_updated_at_ms))`.
     /// Rejects tampered ciphertexts, cross-item transplants, and fake server-flipped `deleted = true` flags.
-    fn inspect_authenticated_record(&mut self, rec: &StoredEncryptedRecord) -> Option<(bool, i64)> {
+    fn inspect_authenticated_record_with_ring(
+        rec: &StoredEncryptedRecord,
+        ring: &DerivedKeyRing,
+    ) -> Option<(bool, i64)> {
         if rec.item_id != rec.envelope.item_id {
             return None;
         }
-        let mut plain = self
-            .with_ring(|r| crypto::decrypt_envelope_for_item(&rec.envelope, &rec.item_id, r))
-            .ok()?;
+        #[cfg(test)]
+        perf_counters::inc_decrypt();
+        let mut plain = crypto::decrypt_envelope_for_item(&rec.envelope, &rec.item_id, ring).ok()?;
         let parsed = serde_json::from_str::<serde_json::Value>(&plain).ok();
         plain.zeroize();
         let val = parsed?;
@@ -859,55 +965,106 @@ impl VaultSession {
     }
 
     /// Merges remote cloud records into local_records with authenticated anti-rollback & anti-fake-delete checks.
+    /// Short-circuits byte-identical envelopes before unsealing the key ring, batches key-ring unsealing
+    /// once for all non-identical candidates, and returns the list of changed `item_id`s.
+    pub fn merge_cloud_records_with_changes(
+        &mut self,
+        local_records: &mut Vec<StoredEncryptedRecord>,
+        remote_records: Vec<StoredEncryptedRecord>,
+    ) -> Vec<String> {
+        let mut merged: HashMap<String, StoredEncryptedRecord> = HashMap::new();
+        for r in local_records.drain(..) {
+            merged.insert(r.item_id.clone(), r);
+        }
+
+        // Pre-filter before unsealing the key ring: skip identical envelopes whose `deleted` flag
+        // matches and that do not advance `revision` on a clean local record.
+        // Never short-circuit when `sr.deleted != ex.deleted` so fake server-flipped deletions
+        // still fall through to authenticated inspection and get rejected.
+        let mut candidates: Vec<StoredEncryptedRecord> = Vec::new();
+        for sr in remote_records {
+            if sr.item_id != sr.envelope.item_id {
+                continue;
+            }
+            if let Some(ex) = merged.get(&sr.item_id) {
+                if sr.envelope == ex.envelope
+                    && sr.deleted == ex.deleted
+                    && (ex.dirty || sr.revision <= ex.revision)
+                {
+                    continue;
+                }
+            }
+            candidates.push(sr);
+        }
+
+        if candidates.is_empty() {
+            *local_records = merged.into_values().collect();
+            return Vec::new();
+        }
+
+        let mut changed_ids: Vec<String> = Vec::new();
+        let mut changed_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let _ = self.with_ring(|ring| {
+            for mut sr in candidates {
+                let Some((sr_shred, sr_inner_ts)) =
+                    Self::inspect_authenticated_record_with_ring(&sr, ring)
+                else {
+                    // Skip undecryptable, transplanted, or fake-deleted record!
+                    continue;
+                };
+                if sr_shred {
+                    sr.deleted = true;
+                }
+
+                let take = match merged.get(&sr.item_id) {
+                    None => true,
+                    Some(ex) => {
+                        if let Some((ex_shred, ex_inner_ts)) =
+                            Self::inspect_authenticated_record_with_ring(ex, ring)
+                        {
+                            if sr_inner_ts < ex_inner_ts {
+                                // Anti-rollback: never overwrite a newer authenticated state with an older ciphertext!
+                                false
+                            } else if sr_inner_ts > ex_inner_ts {
+                                true
+                            } else if sr_shred && !ex_shred {
+                                true
+                            } else {
+                                !ex.dirty && sr.revision > ex.revision
+                            }
+                        } else {
+                            true
+                        }
+                    }
+                };
+                if take {
+                    let id = sr.item_id.clone();
+                    merged.insert(id.clone(), sr);
+                    if changed_seen.insert(id.clone()) {
+                        changed_ids.push(id);
+                    }
+                }
+            }
+            Ok(())
+        });
+
+        *local_records = merged.into_values().collect();
+        if !changed_ids.is_empty() {
+            let _ = save_records(local_records);
+        }
+        changed_ids
+    }
+
+    /// Merges remote cloud records into local_records with authenticated anti-rollback & anti-fake-delete checks.
     /// Rejects older replayed ciphertexts even if a malicious server bumps outer `revision` or `updatedAt`.
     pub fn merge_cloud_records(
         &mut self,
         local_records: &mut Vec<StoredEncryptedRecord>,
         remote_records: Vec<StoredEncryptedRecord>,
     ) -> bool {
-        let mut changed = false;
-        let mut merged: HashMap<String, StoredEncryptedRecord> = HashMap::new();
-        for r in local_records.drain(..) {
-            merged.insert(r.item_id.clone(), r);
-        }
-        for mut sr in remote_records {
-            let Some((sr_shred, sr_inner_ts)) = self.inspect_authenticated_record(&sr) else {
-                // Skip undecryptable, transplanted, or fake-deleted record!
-                continue;
-            };
-            if sr_shred {
-                sr.deleted = true;
-            }
-
-            let take = match merged.get(&sr.item_id) {
-                None => true,
-                Some(ex) => {
-                    if let Some((ex_shred, ex_inner_ts)) = self.inspect_authenticated_record(ex) {
-                        if sr_inner_ts < ex_inner_ts {
-                            // Anti-rollback: never overwrite a newer authenticated state with an older ciphertext!
-                            false
-                        } else if sr_inner_ts > ex_inner_ts {
-                            true
-                        } else if sr_shred && !ex_shred {
-                            true
-                        } else {
-                            !ex.dirty && sr.revision > ex.revision
-                        }
-                    } else {
-                        true
-                    }
-                }
-            };
-            if take {
-                merged.insert(sr.item_id.clone(), sr);
-                changed = true;
-            }
-        }
-        *local_records = merged.into_values().collect();
-        if changed {
-            let _ = save_records(local_records);
-        }
-        changed
+        !self
+            .merge_cloud_records_with_changes(local_records, remote_records)
+            .is_empty()
     }
 
     pub fn sync_cloudflare(
@@ -1298,16 +1455,21 @@ pub fn restore_from_cloudflare(
     )?;
     let mut records = Vec::new();
     if let Some(arr) = pull.get("items").and_then(|v| v.as_array()) {
-        for v in arr {
-            if let Ok(mut rec) = serde_json::from_value::<StoredEncryptedRecord>(v.clone()) {
-                if let Some((is_shred, _)) = session.inspect_authenticated_record(&rec) {
-                    if is_shred {
-                        rec.deleted = true;
+        if !arr.is_empty() {
+            let _ = session.with_ring(|ring| {
+                for v in arr {
+                    if let Ok(mut rec) = serde_json::from_value::<StoredEncryptedRecord>(v.clone()) {
+                        if let Some((is_shred, _)) = VaultSession::inspect_authenticated_record_with_ring(&rec, ring) {
+                            if is_shred {
+                                rec.deleted = true;
+                            }
+                            rec.dirty = false;
+                            records.push(rec);
+                        }
                     }
-                    rec.dirty = false;
-                    records.push(rec);
                 }
-            }
+                Ok(())
+            });
         }
     }
 
@@ -1881,5 +2043,313 @@ mod tests {
         assert_eq!(compute_cooldown_ms(7), 300_000);
         assert_eq!(compute_cooldown_ms(9), 300_000);
         assert_eq!(build_decoy_services().len(), 3);
+    }
+
+    fn make_test_session() -> VaultSession {
+        let ring = DerivedKeyRing {
+            auth_key: [11u8; 32],
+            inner_key: [22u8; 32],
+            custom_key: [33u8; 32],
+            outer_key: [44u8; 32],
+        };
+        VaultSession::from_ring(&ring).unwrap()
+    }
+
+    fn make_test_service(id: &str, title: &str, updated_at: i64, account_count: usize) -> VaultServiceSecret {
+        let accounts = (0..account_count)
+            .map(|i| AccountSecret {
+                id: format!("{}-acc-{}", id, i),
+                label: if i == 0 { "主力号".into() } else { format!("账户 {}", i + 1) },
+                username: format!("user{}@example.com", i),
+                password: format!("S3cure!Pass#{}", i),
+                totp_secret: String::new(),
+                notes: String::new(),
+                custom_fields: Vec::new(),
+                password_history: Vec::new(),
+                updated_at,
+            })
+            .collect();
+        VaultServiceSecret {
+            id: id.into(),
+            category: "login".into(),
+            title: title.into(),
+            url: format!("https://{}.example.com", id),
+            favorite: false,
+            is_honeypot: false,
+            trashed_at: None,
+            accounts,
+            updated_at,
+        }
+    }
+
+    fn make_stored_record(
+        sess: &mut VaultSession,
+        svc: &VaultServiceSecret,
+        revision: i64,
+    ) -> StoredEncryptedRecord {
+        let env = sess.encrypt_service(svc).unwrap();
+        StoredEncryptedRecord {
+            item_id: svc.id.clone(),
+            envelope: env,
+            revision,
+            deleted: false,
+            updated_at: svc.updated_at,
+            dirty: false,
+        }
+    }
+
+    #[test]
+    fn merge_idle_poll_short_circuits_zero_decrypts_zero_unseals() {
+        let mut sess = make_test_session();
+        let n = 50usize;
+        let mut local: Vec<StoredEncryptedRecord> = (0..n)
+            .map(|i| {
+                let svc = make_test_service(&format!("svc-{:03}", i), &format!("App {}", i), 1000 + i as i64, 1);
+                make_stored_record(&mut sess, &svc, 1)
+            })
+            .collect();
+        let remote = local.clone();
+
+        perf_counters::reset();
+        let changed = sess.merge_cloud_records(&mut local, remote);
+        assert!(!changed);
+        assert_eq!(perf_counters::decrypts(), 0, "idle poll must perform 0 decryptions");
+        assert_eq!(perf_counters::unseals(), 0, "idle poll must perform 0 with_ring unseals");
+    }
+
+    #[test]
+    fn merge_k_changed_of_n_unseals_once_and_updates_only_k() {
+        let mut sess = make_test_session();
+        let n = 40usize;
+        let k = 3usize;
+        let mut local: Vec<StoredEncryptedRecord> = (0..n)
+            .map(|i| {
+                let svc = make_test_service(&format!("svc-{:03}", i), &format!("App {}", i), 1000 + i as i64, 1);
+                make_stored_record(&mut sess, &svc, 1)
+            })
+            .collect();
+
+        let mut remote = local.clone();
+        let mut expected_changed = Vec::new();
+        for idx in [2usize, 15, 37] {
+            let id = format!("svc-{:03}", idx);
+            let mut updated_svc = make_test_service(&id, &format!("App {} Updated", idx), 5000 + idx as i64, 1);
+            updated_svc.favorite = true;
+            remote[idx] = make_stored_record(&mut sess, &updated_svc, 2);
+            expected_changed.push(id);
+        }
+
+        let mut summaries = sess.build_summaries(&local);
+
+        perf_counters::reset();
+        let changed_ids = sess.merge_cloud_records_with_changes(&mut local, remote);
+        let merge_unseals = perf_counters::unseals();
+        let merge_decrypts = perf_counters::decrypts();
+
+        assert_eq!(changed_ids.len(), k);
+        for id in &expected_changed {
+            assert!(changed_ids.contains(id));
+        }
+        assert_eq!(merge_unseals, 1, "merge batch must unseal key ring exactly once");
+        assert!(
+            merge_decrypts <= 2 * k,
+            "merge must decrypt at most 2K={} records, got {}",
+            2 * k,
+            merge_decrypts
+        );
+
+        perf_counters::reset();
+        sess.patch_summaries(&mut summaries, &local, &changed_ids);
+        assert_eq!(perf_counters::unseals(), 1, "patch_summaries must unseal key ring once");
+        assert_eq!(perf_counters::decrypts(), k, "patch_summaries must decrypt only K changed items");
+
+        let full = sess.build_summaries(&local);
+        assert_eq!(summaries, full, "patched summaries must match full build_summaries");
+    }
+
+    #[test]
+    fn incremental_patch_summaries_matches_build_summaries_for_single_item_mutations() {
+        let mut sess = make_test_session();
+        let mut records: Vec<StoredEncryptedRecord> = (0..25)
+            .map(|i| {
+                let svc = make_test_service(&format!("svc-{:02}", i), &format!("Service {}", i), 1000 + i as i64 * 10, 2);
+                make_stored_record(&mut sess, &svc, 1)
+            })
+            .collect();
+        let mut summaries = sess.build_summaries(&records);
+
+        // 1. Simulate toggle_service_favorite on svc-05
+        {
+            let target_id = "svc-05";
+            let rec = records.iter().find(|r| r.item_id == target_id).unwrap().clone();
+            let mut full_svc = sess.decrypt_service_jit(&rec.envelope).unwrap();
+            full_svc.favorite = !full_svc.favorite;
+            full_svc.updated_at = 9000;
+            let env = sess.encrypt_service(&full_svc).unwrap();
+            let r = records.iter_mut().find(|r| r.item_id == target_id).unwrap();
+            r.envelope = env;
+            r.updated_at = full_svc.updated_at;
+            r.dirty = true;
+
+            perf_counters::reset();
+            sess.patch_summaries(&mut summaries, &records, &[target_id.to_string()]);
+            assert_eq!(perf_counters::unseals(), 1);
+            assert_eq!(perf_counters::decrypts(), 1);
+            assert_eq!(summaries, sess.build_summaries(&records));
+            assert_eq!(summaries[0].id, target_id);
+            assert!(summaries[0].favorite);
+        }
+
+        // 2. Simulate delete_account (sub-account removal) on svc-10
+        {
+            let target_id = "svc-10";
+            let rec = records.iter().find(|r| r.item_id == target_id).unwrap().clone();
+            let mut full_svc = sess.decrypt_service_jit(&rec.envelope).unwrap();
+            full_svc.accounts.retain(|a| a.id != "svc-10-acc-1");
+            full_svc.updated_at = 9100;
+            let env = sess.encrypt_service(&full_svc).unwrap();
+            let r = records.iter_mut().find(|r| r.item_id == target_id).unwrap();
+            r.envelope = env;
+            r.updated_at = full_svc.updated_at;
+            r.dirty = true;
+
+            perf_counters::reset();
+            sess.patch_summaries(&mut summaries, &records, &[target_id.to_string()]);
+            assert_eq!(perf_counters::unseals(), 1);
+            assert_eq!(perf_counters::decrypts(), 1);
+            assert_eq!(summaries, sess.build_summaries(&records));
+            assert_eq!(summaries[0].id, target_id);
+            assert_eq!(summaries[0].accounts.len(), 1);
+        }
+
+        // 3. Simulate delete_account (last account -> moved to Trash) on svc-10
+        {
+            let target_id = "svc-10";
+            let rec = records.iter().find(|r| r.item_id == target_id).unwrap().clone();
+            let mut trashed = sess.decrypt_service_jit(&rec.envelope).unwrap();
+            trashed.trashed_at = Some(9200);
+            trashed.updated_at = 9200;
+            let env = sess.encrypt_service(&trashed).unwrap();
+            let r = records.iter_mut().find(|r| r.item_id == target_id).unwrap();
+            r.envelope = env;
+            r.updated_at = 9200;
+            r.dirty = true;
+
+            perf_counters::reset();
+            sess.patch_summaries(&mut summaries, &records, &[target_id.to_string()]);
+            assert_eq!(perf_counters::unseals(), 1);
+            assert_eq!(perf_counters::decrypts(), 1);
+            assert_eq!(summaries, sess.build_summaries(&records));
+            assert_eq!(summaries[0].trashed_at, Some(9200));
+        }
+
+        // 4. Simulate save_edit_form (create new service)
+        {
+            let new_id = "svc-new-99";
+            let new_svc = make_test_service(new_id, "New Vault Entry", 9300, 1);
+            let env = sess.encrypt_service(&new_svc).unwrap();
+            records.push(StoredEncryptedRecord {
+                item_id: new_id.into(),
+                envelope: env,
+                revision: 0,
+                deleted: false,
+                updated_at: 9300,
+                dirty: true,
+            });
+
+            perf_counters::reset();
+            sess.patch_summaries(&mut summaries, &records, &[new_id.to_string()]);
+            assert_eq!(perf_counters::unseals(), 1);
+            assert_eq!(perf_counters::decrypts(), 1);
+            assert_eq!(summaries, sess.build_summaries(&records));
+            assert_eq!(summaries[0].id, new_id);
+        }
+
+        // 5. Simulate permanent shred (deleted = true removes item with 0 decryptions)
+        {
+            let target_id = "svc-00";
+            let shred_env = sess.shred_envelope(target_id).unwrap();
+            let r = records.iter_mut().find(|r| r.item_id == target_id).unwrap();
+            r.envelope = shred_env;
+            r.deleted = true;
+            r.updated_at = 9400;
+            r.dirty = true;
+
+            perf_counters::reset();
+            sess.patch_summaries(&mut summaries, &records, &[target_id.to_string()]);
+            assert_eq!(perf_counters::unseals(), 0);
+            assert_eq!(perf_counters::decrypts(), 0);
+            assert_eq!(summaries, sess.build_summaries(&records));
+            assert!(!summaries.iter().any(|s| s.id == target_id));
+        }
+    }
+
+    #[test]
+    fn benchmark_500_item_vault_idle_and_k_changed_poll() {
+        use std::time::Instant;
+
+        let mut sess = make_test_session();
+        let n = 500usize;
+        let mut local: Vec<StoredEncryptedRecord> = (0..n)
+            .map(|i| {
+                let svc = make_test_service(&format!("svc-{:04}", i), &format!("Item {}", i), 10_000 + i as i64, 1);
+                make_stored_record(&mut sess, &svc, 1)
+            })
+            .collect();
+
+        // Measure full build_summaries (batched to 1 unseal)
+        perf_counters::reset();
+        let t0 = Instant::now();
+        let mut summaries = sess.build_summaries(&local);
+        let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let build_unseals = perf_counters::unseals();
+        let build_decrypts = perf_counters::decrypts();
+        assert_eq!(summaries.len(), n);
+        assert_eq!(build_unseals, 1);
+        assert_eq!(build_decrypts, n);
+
+        // Measure idle poll (N unchanged remote records)
+        let remote_idle = local.clone();
+        perf_counters::reset();
+        let t1 = Instant::now();
+        let idle_changed = sess.merge_cloud_records_with_changes(&mut local, remote_idle);
+        let idle_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let idle_unseals = perf_counters::unseals();
+        let idle_decrypts = perf_counters::decrypts();
+        assert!(idle_changed.is_empty());
+        assert_eq!(idle_decrypts, 0);
+        assert_eq!(idle_unseals, 0);
+
+        // Measure K=3 changed records out of 500
+        let mut remote_k = local.clone();
+        for idx in [10usize, 250, 499] {
+            let id = format!("svc-{:04}", idx);
+            let mut updated = make_test_service(&id, &format!("Item {} Edited", idx), 50_000 + idx as i64, 1);
+            updated.favorite = true;
+            let pos = remote_k.iter().position(|r| r.item_id == id).unwrap();
+            remote_k[pos] = make_stored_record(&mut sess, &updated, 2);
+        }
+        perf_counters::reset();
+        let t2 = Instant::now();
+        let k_changed = sess.merge_cloud_records_with_changes(&mut local, remote_k);
+        let k_merge_unseals = perf_counters::unseals();
+        let k_merge_decrypts = perf_counters::decrypts();
+        sess.patch_summaries(&mut summaries, &local, &k_changed);
+        let k_total_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        let k_total_unseals = perf_counters::unseals();
+        let k_total_decrypts = perf_counters::decrypts();
+
+        assert_eq!(k_changed.len(), 3);
+        assert_eq!(k_merge_unseals, 1);
+        assert_eq!(k_merge_decrypts, 6);
+        assert_eq!(k_total_unseals, 2); // 1 for merge + 1 for patch_summaries
+        assert_eq!(k_total_decrypts, 9); // 6 merge + 3 summary patch
+
+        println!(
+            "[BENCH 500 items] full_build: {:.2}ms (unseals={}, decrypts={}) | idle_poll: {:.3}ms (unseals={}, decrypts={}) | k3_poll+patch: {:.2}ms (unseals={}, decrypts={})",
+            build_ms, build_unseals, build_decrypts,
+            idle_ms, idle_unseals, idle_decrypts,
+            k_total_ms, k_total_unseals, k_total_decrypts
+        );
     }
 }

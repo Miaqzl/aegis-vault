@@ -2995,7 +2995,7 @@ impl AegisNativeApp {
                                     r.dirty = true;
                                 }
                                 let _ = vault::save_records(&self.records);
-                                self.summaries = sess.build_summaries(&self.records);
+                                sess.patch_summaries(&mut self.summaries, &self.records, &[svc.id.clone()]);
                                 self.bump_local_records_version();
                                 self.selected_service_id = None;
                                 self.set_toast("已彻底粉碎原密文并销毁");
@@ -3016,7 +3016,7 @@ impl AegisNativeApp {
                                             r.dirty = true;
                                         }
                                         let _ = vault::save_records(&self.records);
-                                        self.summaries = sess.build_summaries(&self.records);
+                                        sess.patch_summaries(&mut self.summaries, &self.records, &[svc.id.clone()]);
                                         self.bump_local_records_version();
                                         self.rail_tab = RailTab::All;
                                         self.set_toast("已从回收站还原");
@@ -3477,7 +3477,7 @@ impl AegisNativeApp {
                 r.dirty = true;
             }
             let _ = vault::save_records(&self.records);
-            self.summaries = sess.build_summaries(&self.records);
+            sess.patch_summaries(&mut self.summaries, &self.records, &[service_id.to_string()]);
             self.bump_local_records_version();
             self.set_toast(if is_fav { "已加入星标收藏" } else { "已取消星标" });
             self.do_auto_sync();
@@ -3517,7 +3517,7 @@ impl AegisNativeApp {
             toast_msg = "已删除该子账户";
         }
         let _ = vault::save_records(&self.records);
-        self.summaries = sess.build_summaries(&self.records);
+        sess.patch_summaries(&mut self.summaries, &self.records, &[service_id.to_string()]);
         self.bump_local_records_version();
         // If the entire service was moved to Trash, immediately advance selection to the next active item!
         if full.accounts.is_empty() {
@@ -3739,7 +3739,7 @@ impl AegisNativeApp {
                     });
                 }
                 let _ = vault::save_records(&self.records);
-                self.summaries = sess.build_summaries(&self.records);
+                sess.patch_summaries(&mut self.summaries, &self.records, &[svc_id.clone()]);
                 self.bump_local_records_version();
                 self.selected_service_id = Some(svc_id);
                 self.selected_account_id = Some(acc.id.clone());

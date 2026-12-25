@@ -20,7 +20,7 @@ pub struct DerivedKeyRing {
     pub outer_key: [u8; 32],
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EncryptedEnvelope {
     pub v: u8,
