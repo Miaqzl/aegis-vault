@@ -177,6 +177,9 @@ export const App: React.FC = () => {
   const csvInputRef = useRef<HTMLInputElement | null>(null);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const privacyRestoreBtnRef = useRef<HTMLButtonElement | null>(null);
+  const prevFocusedElRef = useRef<HTMLElement | null>(null);
+  const wasPrivacyBlurredRef = useRef(false);
 
   // Breach check (k-Anonymity) & Shamir restore helper states
   const [breachBusy, setBreachBusy] = useState(false);
@@ -230,13 +233,26 @@ export const App: React.FC = () => {
   // Privacy Blur Curtain when window loses focus
   useEffect(() => {
     if (!unlocked) return;
+    const saveFocusedElement = () => {
+      if (wasPrivacyBlurredRef.current || prevFocusedElRef.current) return;
+      const activeEl = document.activeElement;
+      if (
+        activeEl instanceof HTMLElement &&
+        activeEl !== document.body &&
+        activeEl !== document.documentElement
+      ) {
+        prevFocusedElRef.current = activeEl;
+      }
+    };
     const onBlur = () => {
+      saveFocusedElement();
       setPrivacyBlurred(true);
       setJitRevealed(null);
     };
     const onFocus = () => setPrivacyBlurred(false);
     const onVis = () => {
       if (document.hidden) {
+        saveFocusedElement();
         setPrivacyBlurred(true);
         setJitRevealed(null);
       } else {
@@ -252,6 +268,25 @@ export const App: React.FC = () => {
       document.removeEventListener('visibilitychange', onVis);
     };
   }, [unlocked]);
+
+  // Manage focus when privacy curtain opens or closes
+  useEffect(() => {
+    if (privacyBlurred) {
+      wasPrivacyBlurredRef.current = true;
+      privacyRestoreBtnRef.current?.focus();
+    } else if (wasPrivacyBlurredRef.current) {
+      wasPrivacyBlurredRef.current = false;
+      const prevEl = prevFocusedElRef.current;
+      prevFocusedElRef.current = null;
+      if (unlocked) {
+        if (prevEl && prevEl.isConnected && !prevEl.hasAttribute('disabled')) {
+          prevEl.focus();
+        } else {
+          searchInputRef.current?.focus();
+        }
+      }
+    }
+  }, [privacyBlurred, unlocked]);
 
   const lockVault = useCallback(async () => {
     await lockCryptoSession();
@@ -502,7 +537,7 @@ export const App: React.FC = () => {
 
   // Global keyboard shortcuts: Ctrl+K search, ArrowUp/Down list nav, Ctrl+Shift+C silent Rust copy
   useEffect(() => {
-    if (!unlocked) return;
+    if (!unlocked || privacyBlurred) return;
     const onShortcut = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const inInput = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
@@ -544,7 +579,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onShortcut);
     return () => window.removeEventListener('keydown', onShortcut);
-  }, [unlocked, activeTab, editing, filteredServices, selectedServiceId, selectedService, selectedAccount, records, showToastMsg]);
+  }, [unlocked, privacyBlurred, activeTab, editing, filteredServices, selectedServiceId, selectedService, selectedAccount, records, showToastMsg]);
 
   const handleJitReveal = async () => {
     if (!selectedService || !selectedAccount) return;
@@ -1220,16 +1255,45 @@ export const App: React.FC = () => {
       <input ref={backupInputRef} type="file" accept=".aegis,.json" style={{ display: 'none' }} onChange={handleImportColdBackup} />
 
       {privacyBlurred && (
-        <div className="privacy-curtain" onClick={() => setPrivacyBlurred(false)}>
-          <Shield size={44} color="var(--accent)" />
-          <div style={{ fontSize: 18, fontWeight: 700 }}>防窥屏隐私保护已激活</div>
-          <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-            窗口失焦已自动清除明文显示并模糊界面，点击恢复
-          </div>
+        <div
+          className="privacy-curtain"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="privacy-curtain-title"
+          aria-describedby="privacy-curtain-desc"
+          onClick={() => setPrivacyBlurred(false)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' || e.key === 'Enter') {
+              e.preventDefault();
+              setPrivacyBlurred(false);
+            } else if (e.key === 'Tab') {
+              e.preventDefault();
+              privacyRestoreBtnRef.current?.focus();
+            }
+          }}
+        >
+          <Shield size={44} color="var(--accent)" aria-hidden="true" />
+          <h2 id="privacy-curtain-title" style={{ fontSize: 18, fontWeight: 700 }}>
+            防窥屏隐私保护已激活
+          </h2>
+          <p id="privacy-curtain-desc" style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+            窗口失焦已自动清除明文显示并模糊界面，点击按钮或按 Esc / Enter 恢复
+          </p>
+          <button
+            ref={privacyRestoreBtnRef}
+            type="button"
+            className="btn-primary privacy-curtain-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              setPrivacyBlurred(false);
+            }}
+          >
+            恢复显示
+          </button>
         </div>
       )}
 
-      <div className="app-layout">
+      <div className="app-layout" inert={privacyBlurred}>
         <aside className="sidebar">
           <div className="sidebar-header">
             <div className="sidebar-brand">
@@ -2159,7 +2223,7 @@ export const App: React.FC = () => {
         </main>
       </div>
 
-      <nav className="mobile-tabbar">
+      <nav className="mobile-tabbar" inert={privacyBlurred}>
         <button className={`mobile-tab ${activeTab === 'all' ? 'active' : ''}`} onClick={() => setActiveTab('all')}>
           <KeyRound size={18} /> 服务
         </button>
