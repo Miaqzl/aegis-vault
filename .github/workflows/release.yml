@@ -1,0 +1,165 @@
+name: Release AegisVault (Windows + Android)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Pure Rust Windows (.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Pure Native Windows Executable (Zero WebView)
+        working-directory: apps/native-win
+        run: cargo build --release
+
+      - name: Stage Windows Binary
+        shell: pwsh
+        run: Copy-Item -Path apps\native-win\target\release\aegis-vault-native.exe -Destination AegisVault-Windows.exe
+
+      - name: Upload Windows Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AegisVault-Windows-Native
+          path: AegisVault-Windows.exe
+          if-no-files-found: error
+
+  build-android:
+    name: Pure Kotlin Android (.apk)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Configure Android Release Signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -z "$ANDROID_KEYSTORE_BASE64" ] && missing+=("ANDROID_KEYSTORE_BASE64")
+          [ -z "$ANDROID_KEYSTORE_PASSWORD" ] && missing+=("ANDROID_KEYSTORE_PASSWORD")
+          [ -z "$ANDROID_KEY_ALIAS" ] && missing+=("ANDROID_KEY_ALIAS")
+          [ -z "$ANDROID_KEY_PASSWORD" ] && missing+=("ANDROID_KEY_PASSWORD")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required Android signing secrets: ${missing[*]}"
+            exit 1
+          fi
+
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > apps/android-native/release.keystore
+          printf 'storeFile=release.keystore\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$ANDROID_KEYSTORE_PASSWORD" \
+            "$ANDROID_KEY_ALIAS" \
+            "$ANDROID_KEY_PASSWORD" \
+            > apps/android-native/keystore.properties
+          chmod 600 apps/android-native/release.keystore apps/android-native/keystore.properties
+
+      - name: Build Signed Android Release APK
+        working-directory: apps/android-native
+        run: gradle :app:assembleRelease --no-daemon
+
+      - name: Stage Signed Android APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp apps/android-native/app/build/outputs/apk/release/app-release.apk AegisVault-Android.apk
+
+      - name: Upload Android Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AegisVault-Android-Native
+          path: AegisVault-Android.apk
+          if-no-files-found: error
+
+      - name: Clean up Android Signing Credentials
+        if: always()
+        shell: bash
+        run: rm -f apps/android-native/release.keystore apps/android-native/keystore.properties
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download Windows Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: AegisVault-Windows-Native
+          path: release-assets
+
+      - name: Download Android Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: AegisVault-Android-Native
+          path: release-assets
+
+      - name: Generate SHA-256 Checksums
+        shell: bash
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          sha256sum AegisVault-Windows.exe AegisVault-Android.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest Build Provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/AegisVault-Windows.exe
+            release-assets/AegisVault-Android.apk
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              release-assets/AegisVault-Windows.exe \
+              release-assets/AegisVault-Android.apk \
+              release-assets/SHA256SUMS.txt \
+              --repo "$GH_REPO" \
+              --clobber
+          else
+            gh release create "$RELEASE_TAG" \
+              release-assets/AegisVault-Windows.exe \
+              release-assets/AegisVault-Android.apk \
+              release-assets/SHA256SUMS.txt \
+              --repo "$GH_REPO" \
+              --title "$RELEASE_TAG" \
+              --generate-notes
+          fi
