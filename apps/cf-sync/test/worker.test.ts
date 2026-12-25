@@ -475,4 +475,260 @@ describe('@aegis/cf-sync Cloudflare Worker + D1 (Unified HMAC-SHA-256 + Approval
 
     ring.wipe();
   });
+
+  it('requires fresh challenge signature on /api/auth/rekey, bumps session_version, revokes prior sessions, and returns a fresh token', async () => {
+    const env: Env = {
+      DB: createMockD1(),
+      SESSION_SIGNING_SECRET: 'rekey-reauth-test-secret-0123456789abcdef',
+    };
+    const ctx = { waitUntil: () => {}, passThroughOnException: () => {} } as unknown as ExecutionContext;
+    const email = 'rekey-user@aegis.dev';
+    const oldSalt = randomBytes(32);
+    const sk = generateSecretKey();
+    const oldRing = deriveKeyRing('OldMasterPass!2026', sk, oldSalt, FAST_KDF);
+    const oldVerifier = computeAuthVerifier(oldRing.authKey, email);
+
+    // 1. Register user -> tokenA
+    const regResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email,
+          saltB64: bytesToBase64(oldSalt),
+          kdfParams: FAST_KDF,
+          authVerifier: oldVerifier,
+        }),
+      }),
+      env,
+      ctx
+    );
+    expect(regResp.status).toBe(201);
+    const { token: tokenA } = (await regResp.json()) as { token: string };
+
+    // 2. Login second session -> tokenB
+    const chLoginResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/auth/challenge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email }),
+      }),
+      env,
+      ctx
+    );
+    expect(chLoginResp.status).toBe(200);
+    const { challenge: loginChallenge } = (await chLoginResp.json()) as { challenge: string };
+    const verResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/auth/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email,
+          signature: signAuthChallenge(oldRing.authKey, email, loginChallenge),
+        }),
+      }),
+      env,
+      ctx
+    );
+    expect(verResp.status).toBe(200);
+    const { token: tokenB } = (await verResp.json()) as { token: string };
+
+    // Create a pending approval request to verify rekey denies pending approvals
+    const createApprovalBody = JSON.stringify({
+      requesterDevice: 'Windows (REKEY-PC)',
+      challengeNonce: bytesToBase64(randomBytes(32)),
+      ttlSec: 60,
+      actionEnvelope: {
+        v: 1,
+        alg: 'X25519-REMOTE-LOGIN-V1',
+        winPubKeyB64: 'B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9/AsrhtHHw=',
+        hmacSig: '12345678901234567890123456789012345678901234',
+      },
+    });
+    const createApprovalResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/approval/create', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/approval/create', createApprovalBody, tokenB),
+        body: createApprovalBody,
+      }),
+      env,
+      ctx
+    );
+    expect(createApprovalResp.status).toBe(201);
+    const { requestId } = (await createApprovalResp.json()) as { requestId: string };
+
+    // 3. Rekey without currentSignature MUST be rejected with 401
+    const noSigRekeyBody = JSON.stringify({
+      newSaltB64: 'MTIzNDU2Nzg5MDEyMzQ1Ng==',
+      newAuthVerifier: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      items: [],
+    });
+    const noSigRekeyResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/auth/rekey', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/auth/rekey', noSigRekeyBody, tokenA),
+        body: noSigRekeyBody,
+      }),
+      env,
+      ctx
+    );
+    expect(noSigRekeyResp.status).toBe(401);
+
+    // 4. Rekey with a signature when no active challenge exists (login consumed it) MUST return 401
+    const staleSigRekeyBody = JSON.stringify({
+      currentSignature: signAuthChallenge(oldRing.authKey, email, loginChallenge),
+      newSaltB64: 'MTIzNDU2Nzg5MDEyMzQ1Ng==',
+      newAuthVerifier: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      items: [],
+    });
+    const staleSigRekeyResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/auth/rekey', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/auth/rekey', staleSigRekeyBody, tokenA),
+        body: staleSigRekeyBody,
+      }),
+      env,
+      ctx
+    );
+    expect(staleSigRekeyResp.status).toBe(401);
+
+    // 5. Request fresh challenge; invalid signature MUST return 401 and NOT consume the challenge
+    const chRekeyResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/auth/challenge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email }),
+      }),
+      env,
+      ctx
+    );
+    expect(chRekeyResp.status).toBe(200);
+    const { challenge: rekeyChallenge } = (await chRekeyResp.json()) as { challenge: string };
+
+    const newSalt = randomBytes(32);
+    const newRing = deriveKeyRing('NewMasterPass!2026', sk, newSalt, FAST_KDF);
+    const newVerifier = computeAuthVerifier(newRing.authKey, email);
+    const reEncryptedEnv = encryptEnvelope({ title: 'AfterRekey' }, 'item-1', newRing);
+
+    const badSigRekeyBody = JSON.stringify({
+      currentSignature: 'INVALID_REKEY_SIGNATURE_BASE64_XXXXXXXXXXXXX',
+      newSaltB64: bytesToBase64(newSalt),
+      newAuthVerifier: newVerifier,
+      items: [{ itemId: 'item-1', envelope: reEncryptedEnv, deleted: false }],
+    });
+    const badSigRekeyResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/auth/rekey', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/auth/rekey', badSigRekeyBody, tokenA),
+        body: badSigRekeyBody,
+      }),
+      env,
+      ctx
+    );
+    expect(badSigRekeyResp.status).toBe(401);
+
+    // 6. Retry with valid currentSignature over the same unconsumed challenge -> 200
+    const validSig = signAuthChallenge(oldRing.authKey, email, rekeyChallenge);
+    const validRekeyBody = JSON.stringify({
+      currentSignature: validSig,
+      newSaltB64: bytesToBase64(newSalt),
+      newAuthVerifier: newVerifier,
+      items: [{ itemId: 'item-1', envelope: reEncryptedEnv, deleted: false }],
+    });
+    const validRekeyResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/auth/rekey', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/auth/rekey', validRekeyBody, tokenA),
+        body: validRekeyBody,
+      }),
+      env,
+      ctx
+    );
+    expect(validRekeyResp.status).toBe(200);
+    const rekeyJson = (await validRekeyResp.json()) as {
+      ok: boolean;
+      count: number;
+      sessionVersion: number;
+      token: string;
+    };
+    expect(rekeyJson.ok).toBe(true);
+    expect(rekeyJson.count).toBe(1);
+    expect(rekeyJson.sessionVersion).toBe(2);
+    expect(typeof rekeyJson.token).toBe('string');
+    expect(rekeyJson.token.length).toBeGreaterThan(20);
+
+    // 7. Pre-rekey session tokens (tokenB and tokenA) MUST be rejected with 401 + revoked: true
+    const pullBody = JSON.stringify({ since: 0 });
+    const pullBResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/sync/pull', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/sync/pull', pullBody, tokenB),
+        body: pullBody,
+      }),
+      env,
+      ctx
+    );
+    expect(pullBResp.status).toBe(401);
+    expect(((await pullBResp.json()) as { revoked?: boolean }).revoked).toBe(true);
+
+    const pullAResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/sync/pull', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/sync/pull', pullBody, tokenA),
+        body: pullBody,
+      }),
+      env,
+      ctx
+    );
+    expect(pullAResp.status).toBe(401);
+    expect(((await pullAResp.json()) as { revoked?: boolean }).revoked).toBe(true);
+
+    // 8. Returned fresh token MUST succeed on /api/sync/pull, see denied approval, and see security events
+    const pullFreshResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/sync/pull', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/sync/pull', pullBody, rekeyJson.token),
+        body: pullBody,
+      }),
+      env,
+      ctx
+    );
+    expect(pullFreshResp.status).toBe(200);
+    const pulledItems = (await pullFreshResp.json()) as { items: Array<{ itemId: string; envelope: typeof reEncryptedEnv }> };
+    expect(pulledItems.items).toHaveLength(1);
+    expect(decryptEnvelope<{ title: string }>(pulledItems.items[0].envelope, newRing)).toEqual({ title: 'AfterRekey' });
+
+    const approvalStatusBody = JSON.stringify({ requestId });
+    const approvalStatusResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/approval/status', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/approval/status', approvalStatusBody, rekeyJson.token),
+        body: approvalStatusBody,
+      }),
+      env,
+      ctx
+    );
+    expect(approvalStatusResp.status).toBe(200);
+    expect(((await approvalStatusResp.json()) as { status: string }).status).toBe('denied');
+
+    const evBody = JSON.stringify({});
+    const evResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/security/events', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/security/events', evBody, rekeyJson.token),
+        body: evBody,
+      }),
+      env,
+      ctx
+    );
+    expect(evResp.status).toBe(200);
+    const evJson = (await evResp.json()) as { sessionVersion: number; events: Array<{ eventType: string }> };
+    expect(evJson.sessionVersion).toBe(2);
+    const eventTypes = evJson.events.map((e) => e.eventType);
+    expect(eventTypes).toContain('rekey_fail');
+    expect(eventTypes).toContain('rekey');
+
+    oldRing.wipe();
+    newRing.wipe();
+  });
 });
