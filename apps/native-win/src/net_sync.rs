@@ -4,9 +4,13 @@ use rand::RngCore;
 use reqwest::blocking::Client;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
+
+static HTTPS_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+static LOCAL_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
 
 fn build_hardened_client(require_https: bool) -> Result<Client, String> {
     // Respect OS system proxy / VPN (required to reach *.workers.dev in restricted networks),
@@ -19,6 +23,17 @@ fn build_hardened_client(require_https: bool) -> Result<Client, String> {
         .user_agent("AegisVault-Native/2.0 (PureRust-ZeroWebView)")
         .build()
         .map_err(|e| e.to_string())
+}
+
+fn shared_hardened_client(require_https: bool) -> Result<&'static Client, String> {
+    let slot = if require_https {
+        &HTTPS_CLIENT
+    } else {
+        &LOCAL_CLIENT
+    };
+    slot.get_or_init(|| build_hardened_client(require_https))
+        .as_ref()
+        .map_err(|e| e.clone())
 }
 
 fn is_localhost_url(url: &str) -> bool {
@@ -60,7 +75,7 @@ pub fn hardened_post_json(url: &str, bearer_token: Option<&str>, body: &Value) -
         return Err("安全拦截：非本地同步地址必须使用 HTTPS".into());
     }
     let raw_body = serde_json::to_string(body).map_err(|e| e.to_string())?;
-    let client = build_hardened_client(require_https)?;
+    let client = shared_hardened_client(require_https)?;
     let mut req = client
         .post(url)
         .header("Content-Type", "application/json")
@@ -89,7 +104,7 @@ pub fn fetch_hibp_range_padded(prefix5: &str) -> Result<String, String> {
     if prefix5.len() != 5 || !prefix5.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("Invalid prefix".into());
     }
-    let client = build_hardened_client(true)?;
+    let client = shared_hardened_client(true)?;
     let url = format!("https://api.pwnedpasswords.com/range/{}", prefix5.to_uppercase());
     let resp = client
         .get(&url)
@@ -100,4 +115,21 @@ pub fn fetch_hibp_range_padded(prefix5: &str) -> Result<String, String> {
         return Err(format!("HIBP HTTP {}", resp.status()));
     }
     resp.text().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_client_reuses_same_instance() {
+        let c1 = shared_hardened_client(true).expect("https client") as *const Client;
+        let c2 = shared_hardened_client(true).expect("https client") as *const Client;
+        assert_eq!(c1, c2);
+
+        let l1 = shared_hardened_client(false).expect("local client") as *const Client;
+        let l2 = shared_hardened_client(false).expect("local client") as *const Client;
+        assert_eq!(l1, l2);
+        assert_ne!(c1, l1);
+    }
 }
