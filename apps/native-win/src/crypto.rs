@@ -3,7 +3,7 @@ use aes_gcm_siv::{Aes256GcmSiv, Nonce as SivNonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use rand::RngCore;
@@ -399,38 +399,6 @@ pub fn sign_auth_challenge(
     Ok(B64.encode(sig.to_bytes()))
 }
 
-#[allow(dead_code)]
-pub fn verify_auth_challenge(
-    pubkey_b64: &str,
-    email: &str,
-    challenge: &str,
-    sig_b64: &str,
-) -> bool {
-    let Ok(pub_vec) = B64.decode(pubkey_b64.trim()) else {
-        return false;
-    };
-    let Ok(sig_vec) = B64.decode(sig_b64.trim()) else {
-        return false;
-    };
-    if pub_vec.len() != 32 || sig_vec.len() != 64 {
-        return false;
-    }
-    let mut pub_arr = [0u8; 32];
-    pub_arr.copy_from_slice(&pub_vec);
-    let mut sig_arr = [0u8; 64];
-    sig_arr.copy_from_slice(&sig_vec);
-    let Ok(vk) = VerifyingKey::from_bytes(&pub_arr) else {
-        return false;
-    };
-    let sig = Signature::from_bytes(&sig_arr);
-    let msg = format!(
-        "aegis-auth-v2|{}|{}",
-        email.trim().to_lowercase(),
-        challenge
-    );
-    vk.verify(msg.as_bytes(), &sig).is_ok()
-}
-
 pub fn compute_remote_login_action_digest(win_pub_b64: &str, hmac_sig: &str) -> String {
     let canonical = format!("x25519-login-v2|{}|{}", win_pub_b64.trim(), hmac_sig.trim());
     B64.encode(Sha256::digest(canonical.as_bytes()))
@@ -624,6 +592,38 @@ pub fn verify_duress_password(input_pw: &str, salt_b64: &str, expected_hash: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
+    fn verify_auth_challenge(
+        pubkey_b64: &str,
+        email: &str,
+        challenge: &str,
+        sig_b64: &str,
+    ) -> bool {
+        let Ok(pub_vec) = B64.decode(pubkey_b64.trim()) else {
+            return false;
+        };
+        let Ok(sig_vec) = B64.decode(sig_b64.trim()) else {
+            return false;
+        };
+        if pub_vec.len() != 32 || sig_vec.len() != 64 {
+            return false;
+        }
+        let mut pub_arr = [0u8; 32];
+        pub_arr.copy_from_slice(&pub_vec);
+        let mut sig_arr = [0u8; 64];
+        sig_arr.copy_from_slice(&sig_vec);
+        let Ok(vk) = VerifyingKey::from_bytes(&pub_arr) else {
+            return false;
+        };
+        let sig = Signature::from_bytes(&sig_arr);
+        let msg = format!(
+            "aegis-auth-v2|{}|{}",
+            email.trim().to_lowercase(),
+            challenge
+        );
+        vk.verify(msg.as_bytes(), &sig).is_ok()
+    }
 
     /// Verifies exact byte-for-byte parity with TypeScript `@aegis/crypto-core` v2 test vector!
     #[test]
