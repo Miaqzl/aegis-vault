@@ -7,10 +7,15 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
+import android.view.autofill.AutofillManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -2801,6 +2806,85 @@ fun AegisAndroidM3App(
                                                 },
                                             )
                                         }
+                                    }
+                                }
+                            }
+
+                            // System Autofill Status & Setup Card
+                            val lifecycleOwner = LocalLifecycleOwner.current
+                            val autofillManager = remember(activity) {
+                                activity.getSystemService(AutofillManager::class.java)
+                            }
+                            var autofillSupported by remember(autofillManager) {
+                                mutableStateOf(autofillManager?.isAutofillSupported == true)
+                            }
+                            var autofillEnabled by remember(autofillManager) {
+                                mutableStateOf(autofillManager?.hasEnabledAutofillServices() == true)
+                            }
+                            DisposableEffect(lifecycleOwner, autofillManager) {
+                                val observer = LifecycleEventObserver { _, event ->
+                                    if (event == Lifecycle.Event.ON_RESUME) {
+                                        autofillSupported = autofillManager?.isAutofillSupported == true
+                                        autofillEnabled = autofillManager?.hasEnabledAutofillServices() == true
+                                    }
+                                }
+                                lifecycleOwner.lifecycle.addObserver(observer)
+                                onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+                            }
+                            Surface(shape = RoundedCornerShape(22.dp), color = m3.surfaceLow, modifier = Modifier.fillMaxWidth()) {
+                                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text("系统自动填充服务", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = m3.text)
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = if (autofillEnabled) m3.successContainer else m3.tertiaryContainer,
+                                        ) {
+                                            Text(
+                                                when {
+                                                    !autofillSupported -> "设备不支持"
+                                                    autofillEnabled -> "已启用"
+                                                    else -> "未启用"
+                                                },
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (autofillEnabled) m3.success else m3.onTertiaryContainer,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        if (autofillEnabled) {
+                                            "AegisVault 已设为当前系统自动填充服务，支持生物识别解锁填充、手动搜索选号与新登录自动保存。"
+                                        } else {
+                                            "启用后可在其他 App 和浏览器中一键填充账号密码，并在提交新登录时加密保存到密码库。"
+                                        },
+                                        fontSize = 11.5.sp,
+                                        color = m3.textMuted,
+                                    )
+                                    Button(
+                                        onClick = {
+                                            try {
+                                                val intent = Intent(Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE).apply {
+                                                    data = Uri.parse("package:${activity.packageName}")
+                                                }
+                                                activity.startActivity(intent)
+                                            } catch (_: Exception) {
+                                                toastMsg = "无法直接打开系统自动填充设置，请在系统设置中手动选择 AegisVault"
+                                            }
+                                        },
+                                        enabled = autofillSupported,
+                                        shape = RoundedCornerShape(999.dp),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            if (autofillEnabled) "管理或切换系统自动填充服务" else "一键开启系统自动填充",
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
                                     }
                                 }
                             }
