@@ -1017,6 +1017,18 @@ impl VaultSession {
         let mut cloud_synced = false;
         if let Some(tok) = old_token {
             let base = meta.server_url.trim_end_matches('/');
+            let email = meta.email.trim().to_lowercase();
+            let ch = net_sync::hardened_post_json(
+                &format!("{}/api/auth/challenge", base),
+                Some(&tok),
+                &json!({ "email": email }),
+            )?;
+            let challenge = ch
+                .get("challenge")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "服务端未返回重加密挑战码".to_string())?;
+            let current_signature =
+                self.with_ring(|r| crypto::sign_auth_challenge(&r.auth_key, &email, challenge))?;
             let payload_items: Vec<_> = next_records
                 .iter()
                 .map(|r| json!({ "itemId": r.item_id, "envelope": r.envelope, "deleted": r.deleted }))
@@ -1025,6 +1037,7 @@ impl VaultSession {
                 &format!("{}/api/auth/rekey", base),
                 Some(&tok),
                 &json!({
+                    "currentSignature": current_signature,
                     "newSaltB64": new_salt_b64,
                     "newAuthVerifier": new_verifier,
                     "items": payload_items
@@ -1286,8 +1299,14 @@ pub fn restore_from_cloudflare(
     let mut records = Vec::new();
     if let Some(arr) = pull.get("items").and_then(|v| v.as_array()) {
         for v in arr {
-            if let Ok(rec) = serde_json::from_value::<StoredEncryptedRecord>(v.clone()) {
-                records.push(rec);
+            if let Ok(mut rec) = serde_json::from_value::<StoredEncryptedRecord>(v.clone()) {
+                if let Some((is_shred, _)) = session.inspect_authenticated_record(&rec) {
+                    if is_shred {
+                        rec.deleted = true;
+                    }
+                    rec.dirty = false;
+                    records.push(rec);
+                }
             }
         }
     }

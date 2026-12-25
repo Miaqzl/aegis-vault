@@ -117,15 +117,22 @@ export async function encryptEnvelopeSession<T>(payload: T, itemId: string): Pro
   return encryptEnvelope(payload, itemId, webKeyRing);
 }
 
-export async function decryptEnvelopeSession<T>(envelope: EncryptedEnvelope): Promise<T> {
+export async function decryptEnvelopeSession<T>(
+  envelope: EncryptedEnvelope,
+  expectedItemId: string
+): Promise<T> {
+  if (!expectedItemId || envelope.itemId !== expectedItemId) {
+    throw new Error('Envelope itemId mismatch');
+  }
   if (isTauriRuntime()) {
     const json = await window.__TAURI_INTERNALS__!.invoke<string>('decrypt_service_jit_native', {
       envelope,
+      expectedItemId,
     });
     return JSON.parse(json) as T;
   }
   if (!webKeyRing) throw new Error('Vault is locked');
-  return decryptEnvelope<T>(envelope, webKeyRing);
+  return decryptEnvelope<T>(envelope, webKeyRing, expectedItemId);
 }
 
 export async function computeAuthVerifierSession(email: string): Promise<string> {
@@ -153,20 +160,28 @@ export async function signAuthChallengeSession(email: string, challenge: string)
  */
 export async function copyAccountFieldDirect(
   envelope: EncryptedEnvelope,
+  expectedItemId: string,
   accountId: string,
   field: 'password' | 'username',
   clearAfterSecs = 20
 ): Promise<void> {
+  if (!expectedItemId || envelope.itemId !== expectedItemId) {
+    throw new Error('Envelope itemId mismatch');
+  }
   if (isTauriRuntime()) {
     await window.__TAURI_INTERNALS__!.invoke('copy_account_field_direct_native', {
       envelope,
+      expectedItemId,
       accountId,
       field,
       clearAfterSecs,
     });
     return;
   }
-  const plain = await decryptEnvelopeSession<{ accounts?: Array<Record<string, unknown>> }>(envelope);
+  const plain = await decryptEnvelopeSession<{ accounts?: Array<Record<string, unknown>> }>(
+    envelope,
+    expectedItemId
+  );
   const acc = plain.accounts?.find((a) => a.id === accountId);
   const val = typeof acc?.[field] === 'string' ? (acc[field] as string) : '';
   if (!val) throw new Error('字段为空');
@@ -184,6 +199,11 @@ export async function rekeyVaultSession(opts: {
   newAuthVerifier: string;
   items: Array<{ itemId: string; envelope: EncryptedEnvelope; deleted: boolean }>;
 }> {
+  for (const item of opts.items) {
+    if (!item.itemId || !item.envelope || item.envelope.itemId !== item.itemId) {
+      throw new Error(`Envelope itemId mismatch during rekey for ${item.itemId}`);
+    }
+  }
   if (isTauriRuntime()) {
     return window.__TAURI_INTERNALS__!.invoke('rekey_vault_native', {
       newMasterPassword: opts.newMasterPassword,
@@ -199,19 +219,24 @@ export async function rekeyVaultSession(opts: {
   for (let i = 0; i < rawSalt.length; i++) saltBytes[i] = rawSalt.charCodeAt(i);
   const newRing = deriveKeyRing(opts.newMasterPassword, opts.secretKey ?? '', saltBytes);
 
-  const outItems = opts.items.map((item) => {
-    const plain = decryptEnvelope<unknown>(item.envelope, webKeyRing!);
-    return {
-      itemId: item.itemId,
-      envelope: encryptEnvelope(plain, item.itemId, newRing),
-      deleted: item.deleted,
-    };
-  });
-  const newCanary = encryptEnvelope({ magic: 'AEGIS_VAULT_OK_V1' }, '__canary__', newRing);
-  const newAuthVerifier = computeAuthVerifier(newRing.authKey, opts.email);
-  webKeyRing.wipe();
-  webKeyRing = newRing;
-  return { newCanary, newAuthVerifier, items: outItems };
+  try {
+    const outItems = opts.items.map((item) => {
+      const plain = decryptEnvelope<unknown>(item.envelope, webKeyRing!, item.itemId);
+      return {
+        itemId: item.itemId,
+        envelope: encryptEnvelope(plain, item.itemId, newRing),
+        deleted: item.deleted,
+      };
+    });
+    const newCanary = encryptEnvelope({ magic: 'AEGIS_VAULT_OK_V1' }, '__canary__', newRing);
+    const newAuthVerifier = computeAuthVerifier(newRing.authKey, opts.email);
+    webKeyRing.wipe();
+    webKeyRing = newRing;
+    return { newCanary, newAuthVerifier, items: outItems };
+  } catch (err) {
+    newRing.wipe();
+    throw err;
+  }
 }
 
 export async function getSecurityShieldStatus(): Promise<SecurityShieldStatus> {

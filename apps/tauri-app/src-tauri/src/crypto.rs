@@ -285,8 +285,21 @@ pub fn encrypt_envelope(
 }
 
 pub fn decrypt_envelope(env: &EncryptedEnvelope, keys: &DerivedKeyRing) -> Result<String, String> {
+    decrypt_envelope_for_item(env, &env.item_id, keys)
+}
+
+/// Strictly authenticates and decrypts an envelope, binding `expected_item_id == env.item_id`
+/// to prevent cross-item transplant attacks.
+pub fn decrypt_envelope_for_item(
+    env: &EncryptedEnvelope,
+    expected_item_id: &str,
+    keys: &DerivedKeyRing,
+) -> Result<String, String> {
     if env.v != 1 || env.alg != "XCHACHA20P1305+CUSTOMMIX+AES256GCM" {
         return Err("Unsupported envelope version or algorithm".into());
+    }
+    if expected_item_id.is_empty() || env.item_id != expected_item_id {
+        return Err("Envelope itemId mismatch".into());
     }
 
     let inner_nonce = B64.decode(&env.inner_nonce).map_err(|e| e.to_string())?;
@@ -294,9 +307,17 @@ pub fn decrypt_envelope(env: &EncryptedEnvelope, keys: &DerivedKeyRing) -> Resul
     let outer_nonce = B64.decode(&env.outer_nonce).map_err(|e| e.to_string())?;
     let layer3 = B64.decode(&env.ciphertext).map_err(|e| e.to_string())?;
 
+    if inner_nonce.len() != 24
+        || custom_tweak.len() != 24
+        || outer_nonce.len() != 12
+        || layer3.len() < 32
+    {
+        return Err("Malformed envelope parameters".into());
+    }
+
     let outer_aad = format!(
         "aegis-envelope:v1:outer:{}:{}.{}.{}",
-        env.item_id, env.inner_nonce, env.custom_tweak, env.outer_nonce
+        expected_item_id, env.inner_nonce, env.custom_tweak, env.outer_nonce
     );
     let aes = Aes256Gcm::new((&keys.outer_key).into());
     let mut layer2 = aes
@@ -310,8 +331,9 @@ pub fn decrypt_envelope(env: &EncryptedEnvelope, keys: &DerivedKeyRing) -> Resul
         .map_err(|_| "Authentication failed (outer AES-256-GCM)".to_string())?;
 
     let mut layer1 = custom_mix_decrypt(&layer2, &keys.custom_key, &custom_tweak);
+    layer2.zeroize();
 
-    let inner_aad = format!("aegis-envelope:v1:inner:{}:{}", env.item_id, env.inner_nonce);
+    let inner_aad = format!("aegis-envelope:v1:inner:{}:{}", expected_item_id, env.inner_nonce);
     let xchacha = XChaCha20Poly1305::new((&keys.inner_key).into());
     let mut plaintext = xchacha
         .decrypt(
@@ -321,11 +343,16 @@ pub fn decrypt_envelope(env: &EncryptedEnvelope, keys: &DerivedKeyRing) -> Resul
                 aad: inner_aad.as_bytes(),
             },
         )
-        .map_err(|_| "Authentication failed (inner XChaCha20-Poly1305)".to_string())?;
-
-    let out = String::from_utf8(plaintext.clone()).map_err(|e| e.to_string())?;
-    layer2.zeroize();
+        .map_err(|_| {
+            layer1.zeroize();
+            "Authentication failed (inner XChaCha20-Poly1305)".to_string()
+        })?;
     layer1.zeroize();
+
+    let out = String::from_utf8(plaintext.clone()).map_err(|e| {
+        plaintext.zeroize();
+        e.to_string()
+    })?;
     plaintext.zeroize();
     Ok(out)
 }
