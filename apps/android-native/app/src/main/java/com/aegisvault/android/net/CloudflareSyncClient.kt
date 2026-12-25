@@ -52,9 +52,12 @@ data class SecurityEventItem(
 data class SecurityEventsResponse(
     val sessionVersion: Int,
     val events: List<SecurityEventItem>,
+    val loginLocked: Boolean = false,
 )
 
 class UnauthorizedException(message: String) : IllegalStateException(message)
+class SessionRevokedException(message: String) : IllegalStateException(message)
+class AccountLoginLockedException(message: String, val lockedAt: Long? = null) : IllegalStateException(message)
 class SyncConflictException(val serverRevision: Long, message: String) : IllegalStateException(message)
 
 /**
@@ -99,8 +102,15 @@ class CloudflareSyncClient(private val baseUrl: String) {
             val json = try { JSONObject(text) } catch (_: Exception) { JSONObject() }
             if (resp.code == 401) {
                 val baseMsg = json.optString("error", "HTTP 401 Unauthorized")
-                val msg = if (json.optBoolean("revoked", false)) "revoked: $baseMsg" else baseMsg
-                throw UnauthorizedException(msg)
+                if (json.optBoolean("revoked", false)) {
+                    throw SessionRevokedException(baseMsg)
+                }
+                throw UnauthorizedException(baseMsg)
+            }
+            if (resp.code == 423 && json.optBoolean("locked", false)) {
+                val baseMsg = json.optString("error", "账号已因安全熔断锁定新设备登录")
+                val lockedAt = if (json.has("lockedAt") && !json.isNull("lockedAt")) json.optLong("lockedAt") else null
+                throw AccountLoginLockedException(baseMsg, lockedAt)
             }
             if (!resp.isSuccessful) {
                 throw IllegalStateException(json.optString("error", "HTTP ${resp.code}"))
@@ -151,6 +161,8 @@ class CloudflareSyncClient(private val baseUrl: String) {
         val cleanEmail = email.trim().lowercase()
         val ch = try {
             postJson("/api/auth/challenge", JSONObject().put("email", cleanEmail))
+        } catch (e: AccountLoginLockedException) {
+            throw IllegalStateException("该账号已因远程熔断或胁迫触发被锁定登录，请先在受信任设备上修改主密码或手动解除锁定")
         } catch (e: Exception) {
             if (e.message?.contains("not found", ignoreCase = true) == true || e.message?.contains("404") == true) {
                 throw IllegalStateException("云端未找到该账号：请先在电脑端点击「云同步」，或在此切换到「注册新账号」")
@@ -320,11 +332,21 @@ class CloudflareSyncClient(private val baseUrl: String) {
         return Pair(res.optInt("sessionVersion", 1), res.getString("token"))
     }
 
+    /** Active Defense: Explicit recovery unlock on a surviving trusted session after remote revoke. */
+    fun unlockAccountLogin(token: String, deviceName: String) {
+        postJson(
+            "/api/security/unlock-login",
+            JSONObject().put("deviceName", deviceName),
+            token,
+        )
+    }
+
     /** Active Defense: Fetch recent Cloudflare edge security audit events & current session version. */
     fun fetchSecurityEvents(token: String): SecurityEventsResponse {
         val res = postJson("/api/security/events", JSONObject(), token)
         val sv = res.optInt("sessionVersion", 1)
-        val arr = res.optJSONArray("events") ?: return SecurityEventsResponse(sv, emptyList())
+        val locked = res.optBoolean("loginLocked", false)
+        val arr = res.optJSONArray("events") ?: return SecurityEventsResponse(sv, emptyList(), locked)
         val out = mutableListOf<SecurityEventItem>()
         for (i in 0 until arr.length()) {
             val e = arr.getJSONObject(i)
@@ -340,6 +362,6 @@ class CloudflareSyncClient(private val baseUrl: String) {
                 )
             )
         }
-        return SecurityEventsResponse(sv, out)
+        return SecurityEventsResponse(sv, out, locked)
     }
 }
