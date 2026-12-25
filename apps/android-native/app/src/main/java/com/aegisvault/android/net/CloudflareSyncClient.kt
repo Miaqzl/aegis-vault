@@ -4,12 +4,12 @@ import com.aegisvault.android.crypto.AegisCrypto
 import com.aegisvault.android.crypto.DerivedKeyRing
 import com.aegisvault.android.crypto.EncryptedEnvelope
 import com.aegisvault.android.crypto.WrappedVaultKey
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
-import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
@@ -83,10 +83,10 @@ class CloudflareSyncClient(private val baseUrl: String) {
         .build()
 
     private fun postJson(path: String, body: JSONObject, token: String? = null): JSONObject {
-        val fullUrl = "${baseUrl.trimEnd('/')}$path"
+        val requestUrl = "${baseUrl.trimEnd('/')}$path".toHttpUrl()
         val rawBody = body.toString()
         val reqBuilder = Request.Builder()
-            .url(fullUrl)
+            .url(requestUrl)
             .post(rawBody.toRequestBody(jsonType))
             .header("User-Agent", "AegisVault-Android/2.5 (PureKotlin-V2)")
 
@@ -96,7 +96,7 @@ class CloudflareSyncClient(private val baseUrl: String) {
             val bodyHash = AegisCrypto.b64Encode(
                 MessageDigest.getInstance("SHA-256").digest(rawBody.toByteArray(Charsets.UTF_8))
             )
-            val urlPath = URL(fullUrl).path
+            val urlPath = requestUrl.encodedPath
             val sig = AegisCrypto.hmacSha256B64(
                 "aegis-req-key:$token",
                 "POST|$urlPath|$ts|$nonce|$bodyHash"

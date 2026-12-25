@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -58,7 +59,6 @@ import com.aegisvault.android.net.UnauthorizedException
 import com.aegisvault.android.security.AndroidSecurity
 import com.aegisvault.android.security.ColdBackupBundle
 import com.aegisvault.android.security.ColdBackupCodec
-import com.aegisvault.android.sync.SyncMergeEngine
 import com.aegisvault.android.ui.ClipboardProgressBanner
 import com.aegisvault.android.ui.ColorCodedPasswordText
 import com.aegisvault.android.ui.LargeTypePasswordDialog
@@ -2451,7 +2451,7 @@ fun AegisAndroidM3App(
                                                             val recs = withValidToken(r) { client, t ->
                                                                 client.pullAllRecords(t, 0L)
                                                             }
-                                                            val mergeRes = SyncMergeEngine.mergeAuthenticatedRecordsWithCursor(emptyList(), recs, r)
+                                                            val mergeRes = mergeAuthenticatedRecords(emptyList(), recs, r)
                                                             lastPullSince = mergeRes.maxAcceptedUpdatedAt
                                                             cachedRecords = mergeRes.records
                                                             services = parseSummaries(mergeRes.records, r)
@@ -3113,7 +3113,7 @@ fun AegisAndroidM3App(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Spacer(Modifier.width(4.dp))
-                                Icon(Icons.Rounded.OpenInNew, "打开网址", tint = m3.primary, modifier = Modifier.size(13.dp))
+                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, "打开网址", tint = m3.primary, modifier = Modifier.size(13.dp))
                             }
                         } else {
                             Text(activeDetailSvc.url.ifBlank { "零知识三层加密条目" }, fontSize = 12.sp, color = m3.textMuted)
