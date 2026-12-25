@@ -104,9 +104,14 @@ function constantTimeEqualStr(a: string, b: string): boolean {
   return diff === 0;
 }
 
-function isUserLoginLocked(user: Pick<UserRow, 'login_locked' | 'auth_locked_at'> | null | undefined): boolean {
+function isUserLoginLocked(
+  user: Pick<UserRow, 'login_locked' | 'auth_locked_at'> | null | undefined,
+): boolean {
   if (!user) return false;
-  return Boolean(user.login_locked) || (typeof user.auth_locked_at === 'number' && user.auth_locked_at > 0);
+  return (
+    Boolean(user.login_locked) ||
+    (typeof user.auth_locked_at === 'number' && user.auth_locked_at > 0)
+  );
 }
 
 function securityHeaders(origin: string): HeadersInit {
@@ -131,12 +136,20 @@ function jsonResp(data: unknown, status: number, origin: string): Response {
 }
 
 function loginLockedResp(user: Pick<UserRow, 'auth_locked_at'>, origin: string): Response {
-  return jsonResp({ error: LOGIN_LOCKED_ERROR_MESSAGE, locked: true, lockedAt: user.auth_locked_at ?? null }, 423, origin);
+  return jsonResp(
+    { error: LOGIN_LOCKED_ERROR_MESSAGE, locked: true, lockedAt: user.auth_locked_at ?? null },
+    423,
+    origin,
+  );
 }
 
 function inferDeviceLabel(request: Request): string {
   const ua = request.headers.get('User-Agent') ?? 'Unknown Client';
-  return ua.includes('Android') ? 'Android 客户端' : ua.includes('Native') ? 'Windows 电脑端' : '未知客户端';
+  return ua.includes('Android')
+    ? 'Android 客户端'
+    : ua.includes('Native')
+      ? 'Windows 电脑端'
+      : '未知客户端';
 }
 
 function randomBase64Url(byteLen = 32): string {
@@ -151,7 +164,7 @@ async function hmacSha256B64(secret: string, message: string): Promise<string> {
     enc.encode(secret),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
-    ['sign']
+    ['sign'],
   );
   const sig = await crypto.subtle.sign('HMAC', key, enc.encode(message));
   return toBase64(new Uint8Array(sig));
@@ -173,7 +186,10 @@ async function createSessionToken(payload: SessionPayload, secret: string): Prom
   return `${body}.${sig}`;
 }
 
-async function verifySessionToken(authHeader: string | null, secret: string): Promise<SessionPayload | null> {
+async function verifySessionToken(
+  authHeader: string | null,
+  secret: string,
+): Promise<SessionPayload | null> {
   if (!authHeader?.startsWith('Bearer ')) return null;
   const token = authHeader.slice(7).trim();
   const dot = token.indexOf('.');
@@ -206,15 +222,17 @@ async function verifyEd25519Challenge(
   authPubKeyB64: string,
   email: string,
   challenge: string,
-  signatureB64: string
+  signatureB64: string,
 ): Promise<boolean> {
   const pubBytes = fromBase64(authPubKeyB64);
   const sigBytes = fromBase64(signatureB64);
-  if (!pubBytes || pubBytes.length !== 32 || !sigBytes || sigBytes.length !== 64) {
+  if (pubBytes?.length !== 32 || sigBytes?.length !== 64) {
     return false;
   }
   try {
-    const key = await crypto.subtle.importKey('raw', pubBytes, { name: 'Ed25519' }, false, ['verify']);
+    const key = await crypto.subtle.importKey('raw', pubBytes, { name: 'Ed25519' }, false, [
+      'verify',
+    ]);
     const msg = enc.encode(`aegis-auth-v2|${email.trim().toLowerCase()}|${challenge}`);
     return await crypto.subtle.verify({ name: 'Ed25519' }, key, sigBytes, msg);
   } catch {
@@ -263,21 +281,30 @@ function isValidEncryptedEnvelope(env: unknown): boolean {
 function parseV2CredentialPayload(
   rawSaltB64: unknown,
   rawAuthPubKey: unknown,
-  wrappedVaultKey: unknown
+  wrappedVaultKey: unknown,
 ): { saltB64: string; authPubKey: string; wrappedVaultKey: unknown } | null {
   const saltB64 = typeof rawSaltB64 === 'string' ? rawSaltB64 : '';
   const authPubKey = typeof rawAuthPubKey === 'string' ? rawAuthPubKey.trim() : '';
   const saltBytes = fromBase64(saltB64);
   const pubBytes = fromBase64(authPubKey);
-  if (!saltBytes || saltBytes.length < 16 || !pubBytes || pubBytes.length !== 32 || !isValidWrappedVaultKey(wrappedVaultKey)) {
+  if (
+    !saltBytes ||
+    saltBytes.length < 16 ||
+    !pubBytes ||
+    pubBytes.length !== 32 ||
+    !isValidWrappedVaultKey(wrappedVaultKey)
+  ) {
     return null;
   }
   return { saltB64, authPubKey, wrappedVaultKey };
 }
 
-function isValidEncryptedItem(
-  raw: unknown
-): raw is { itemId: string; envelope: Record<string, unknown>; baseRevision?: unknown; deleted?: unknown } {
+function isValidEncryptedItem(raw: unknown): raw is {
+  itemId: string;
+  envelope: Record<string, unknown>;
+  baseRevision?: unknown;
+  deleted?: unknown;
+} {
   if (!raw || typeof raw !== 'object') return false;
   const item = raw as { itemId?: unknown; envelope?: unknown };
   return (
@@ -303,7 +330,7 @@ async function verifyAntiReplay(
   request: Request,
   rawBody: string,
   authToken: string,
-  db: D1Database
+  db: D1Database,
 ): Promise<boolean> {
   const tsHeader = request.headers.get('X-Aegis-Timestamp');
   const nonce = request.headers.get('X-Aegis-Nonce');
@@ -322,7 +349,10 @@ async function verifyAntiReplay(
     return false;
   }
 
-  const existing = await db.prepare('SELECT nonce FROM replay_nonces WHERE nonce = ?').bind(nonce).first();
+  const existing = await db
+    .prepare('SELECT nonce FROM replay_nonces WHERE nonce = ?')
+    .bind(nonce)
+    .first();
   if (existing) {
     return false;
   }
@@ -331,7 +361,7 @@ async function verifyAntiReplay(
   const bodyHash = await sha256B64(rawBody);
   const expectedSig = await hmacSha256B64(
     `aegis-req-key:${authToken}`,
-    `${request.method.toUpperCase()}|${url.pathname}|${tsHeader}|${nonce}|${bodyHash}`
+    `${request.method.toUpperCase()}|${url.pathname}|${tsHeader}|${nonce}|${bodyHash}`,
   );
 
   if (!constantTimeEqualStr(expectedSig, sig.trim())) {
@@ -339,7 +369,9 @@ async function verifyAntiReplay(
   }
 
   await db.batch([
-    db.prepare('INSERT INTO replay_nonces (nonce, expires_at) VALUES (?, ?)').bind(nonce, now + REPLAY_WINDOW_MS * 2),
+    db
+      .prepare('INSERT INTO replay_nonces (nonce, expires_at) VALUES (?, ?)')
+      .bind(nonce, now + REPLAY_WINDOW_MS * 2),
     db.prepare('DELETE FROM replay_nonces WHERE expires_at < ?').bind(now),
   ]);
 
@@ -352,7 +384,7 @@ async function recordSecurityEvent(
   userId: string,
   eventType: string,
   deviceName: string,
-  detail: string
+  detail: string,
 ): Promise<void> {
   try {
     const cf = (request as Request & { cf?: { country?: string; city?: string } }).cf;
@@ -362,12 +394,21 @@ async function recordSecurityEvent(
     await db.batch([
       db
         .prepare(
-          'INSERT INTO security_events (id, user_id, event_type, device_name, ip_country, ip_city, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+          'INSERT INTO security_events (id, user_id, event_type, device_name, ip_country, ip_city, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
         )
-        .bind(crypto.randomUUID(), userId, eventType, deviceName.slice(0, 80), country, city.slice(0, 60), detail.slice(0, 240), now),
+        .bind(
+          crypto.randomUUID(),
+          userId,
+          eventType,
+          deviceName.slice(0, 80),
+          country,
+          city.slice(0, 60),
+          detail.slice(0, 240),
+          now,
+        ),
       db
         .prepare(
-          'DELETE FROM security_events WHERE user_id = ? AND id NOT IN (SELECT id FROM security_events WHERE user_id = ? ORDER BY created_at DESC LIMIT 60)'
+          'DELETE FROM security_events WHERE user_id = ? AND id NOT IN (SELECT id FROM security_events WHERE user_id = ? ORDER BY created_at DESC LIMIT 60)',
         )
         .bind(userId, userId),
     ]);
@@ -381,19 +422,29 @@ async function lockAccountAndRevokeSessions(
   userId: string,
   email: string,
   lockedAt: number,
-  nextSessionVersion?: number
+  nextSessionVersion?: number,
 ): Promise<void> {
   const updateUserStmt =
     typeof nextSessionVersion === 'number'
-      ? db.prepare('UPDATE users SET session_version = ?, login_locked = 1, auth_locked_at = ? WHERE id = ?').bind(nextSessionVersion, lockedAt, userId)
+      ? db
+          .prepare(
+            'UPDATE users SET session_version = ?, login_locked = 1, auth_locked_at = ? WHERE id = ?',
+          )
+          .bind(nextSessionVersion, lockedAt, userId)
       : db
-          .prepare('UPDATE users SET session_version = session_version + 1, login_locked = 1, auth_locked_at = ? WHERE id = ?')
+          .prepare(
+            'UPDATE users SET session_version = session_version + 1, login_locked = 1, auth_locked_at = ? WHERE id = ?',
+          )
           .bind(lockedAt, userId);
 
   await db.batch([
     updateUserStmt,
     db.prepare('DELETE FROM auth_challenges WHERE email = ?').bind(email),
-    db.prepare("UPDATE approval_requests SET status = 'denied' WHERE user_id = ? AND status = 'pending'").bind(userId),
+    db
+      .prepare(
+        "UPDATE approval_requests SET status = 'denied' WHERE user_id = ? AND status = 'pending'",
+      )
+      .bind(userId),
   ]);
 }
 
@@ -431,7 +482,7 @@ export default {
           activeDefense: true,
         },
         200,
-        allowedOrigin
+        allowedOrigin,
       );
     }
 
@@ -460,14 +511,16 @@ export default {
         return jsonResp({ error: 'Invalid v2 registration parameters' }, 400, allowedOrigin);
       }
 
-      const existing = await env.DB.prepare('SELECT id FROM users WHERE email = ?').bind(email).first();
+      const existing = await env.DB.prepare('SELECT id FROM users WHERE email = ?')
+        .bind(email)
+        .first();
       if (existing) {
         return jsonResp({ error: 'Account already exists' }, 409, allowedOrigin);
       }
 
       const userId = crypto.randomUUID();
       await env.DB.prepare(
-        'INSERT INTO users (id, email, salt_b64, kdf_params_json, auth_pubkey, wrapped_vault_key_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+        'INSERT INTO users (id, email, salt_b64, kdf_params_json, auth_pubkey, wrapped_vault_key_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
       )
         .bind(
           userId,
@@ -476,13 +529,13 @@ export default {
           JSON.stringify(kdfParams),
           creds.authPubKey,
           JSON.stringify(creds.wrappedVaultKey),
-          Date.now()
+          Date.now(),
         )
         .run();
 
       const token = await createSessionToken(
         { uid: userId, email, sv: 1, exp: Date.now() + 1000 * 60 * 60 * 12 },
-        env.SESSION_SIGNING_SECRET
+        env.SESSION_SIGNING_SECRET,
       );
       return jsonResp({ userId, email, token }, 201, allowedOrigin);
     }
@@ -492,17 +545,19 @@ export default {
       const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
       if (!email) return jsonResp({ error: 'Email required' }, 400, allowedOrigin);
 
-      const user = await env.DB.prepare('SELECT * FROM users WHERE email = ?').bind(email).first<UserRow>();
+      const user = await env.DB.prepare('SELECT * FROM users WHERE email = ?')
+        .bind(email)
+        .first<UserRow>();
       if (!user) return jsonResp({ error: 'Account not found' }, 404, allowedOrigin);
       if (isUserLoginLocked(user)) {
         let trustedSurvivingSession = false;
         const chAuthHeader = request.headers.get('Authorization');
         const chSess = await verifySessionToken(chAuthHeader, env.SESSION_SIGNING_SECRET);
-        if (chSess && chSess.uid === user.id) {
+        if (chAuthHeader && chSess && chSess.uid === user.id) {
           const curSv = typeof user.session_version === 'number' ? user.session_version : 1;
           const tokSv = typeof chSess.sv === 'number' ? chSess.sv : 1;
           if (tokSv >= curSv) {
-            const rawTok = chAuthHeader!.slice(7).trim();
+            const rawTok = chAuthHeader.slice(7).trim();
             trustedSurvivingSession = await verifyAntiReplay(request, rawBody, rawTok, env.DB);
           }
         }
@@ -514,7 +569,7 @@ export default {
       const challenge = randomBase64Url(32);
       const expiresAt = Date.now() + 120_000;
       await env.DB.prepare(
-        'INSERT INTO auth_challenges (email, challenge, expires_at) VALUES (?, ?, ?) ON CONFLICT(email) DO UPDATE SET challenge = excluded.challenge, expires_at = excluded.expires_at'
+        'INSERT INTO auth_challenges (email, challenge, expires_at) VALUES (?, ?, ?) ON CONFLICT(email) DO UPDATE SET challenge = excluded.challenge, expires_at = excluded.expires_at',
       )
         .bind(email, challenge, expiresAt)
         .run();
@@ -527,7 +582,7 @@ export default {
           wrappedVaultKey: JSON.parse(user.wrapped_vault_key_json),
         },
         200,
-        allowedOrigin
+        allowedOrigin,
       );
     }
 
@@ -535,9 +590,12 @@ export default {
     if (path === '/api/auth/verify') {
       const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
       const signature = typeof body.signature === 'string' ? body.signature : '';
-      if (!email || !signature) return jsonResp({ error: 'Missing credentials' }, 400, allowedOrigin);
+      if (!email || !signature)
+        return jsonResp({ error: 'Missing credentials' }, 400, allowedOrigin);
 
-      const user = await env.DB.prepare('SELECT * FROM users WHERE email = ?').bind(email).first<UserRow>();
+      const user = await env.DB.prepare('SELECT * FROM users WHERE email = ?')
+        .bind(email)
+        .first<UserRow>();
       if (user && isUserLoginLocked(user)) {
         return loginLockedResp(user, allowedOrigin);
       }
@@ -558,18 +616,25 @@ export default {
           user.id,
           'login_fail',
           devLabel,
-          'Ed25519 零知识挑战验签失败（疑似主密码或 Secret Key 错误）'
+          'Ed25519 零知识挑战验签失败（疑似主密码或 Secret Key 错误）',
         );
         return jsonResp({ error: 'Invalid authentication signature' }, 401, allowedOrigin);
       }
 
       await env.DB.prepare('DELETE FROM auth_challenges WHERE email = ?').bind(email).run();
-      await recordSecurityEvent(env.DB, request, user.id, 'login_ok', devLabel, 'Ed25519 零知识身份校验通过');
+      await recordSecurityEvent(
+        env.DB,
+        request,
+        user.id,
+        'login_ok',
+        devLabel,
+        'Ed25519 零知识身份校验通过',
+      );
 
       const sv = typeof user.session_version === 'number' ? user.session_version : 1;
       const token = await createSessionToken(
         { uid: user.id, email: user.email, sv, exp: Date.now() + 1000 * 60 * 60 * 12 },
-        env.SESSION_SIGNING_SECRET
+        env.SESSION_SIGNING_SECRET,
       );
       return jsonResp(
         {
@@ -580,28 +645,33 @@ export default {
           wrappedVaultKey: JSON.parse(user.wrapped_vault_key_json),
         },
         200,
-        allowedOrigin
+        allowedOrigin,
       );
     }
 
     // ===== Authenticated + Anti-Replay + Active Kill-Switch Protected Routes =====
     const authHeader = request.headers.get('Authorization');
     const sess = await verifySessionToken(authHeader, env.SESSION_SIGNING_SECRET);
-    if (!sess) {
+    if (!authHeader || !sess) {
       return jsonResp({ error: 'Unauthorized' }, 401, allowedOrigin);
     }
     const userSvRow = await env.DB.prepare(
-      'SELECT session_version, login_locked, auth_locked_at FROM users WHERE id = ?'
+      'SELECT session_version, login_locked, auth_locked_at FROM users WHERE id = ?',
     )
       .bind(sess.uid)
       .first<{ session_version?: number; login_locked?: number; auth_locked_at?: number | null }>();
-    const currentSv = typeof userSvRow?.session_version === 'number' ? userSvRow.session_version : 1;
+    const currentSv =
+      typeof userSvRow?.session_version === 'number' ? userSvRow.session_version : 1;
     const tokenSv = typeof sess.sv === 'number' ? sess.sv : 1;
     if (tokenSv < currentSv) {
-      return jsonResp({ error: 'Session revoked by remote kill-switch', revoked: true }, 401, allowedOrigin);
+      return jsonResp(
+        { error: 'Session revoked by remote kill-switch', revoked: true },
+        401,
+        allowedOrigin,
+      );
     }
 
-    const rawToken = authHeader!.slice(7).trim();
+    const rawToken = authHeader.slice(7).trim();
     const replayOk = await verifyAntiReplay(request, rawBody, rawToken, env.DB);
     if (!replayOk) {
       return jsonResp({ error: 'Anti-replay signature verification failed' }, 403, allowedOrigin);
@@ -615,10 +685,22 @@ export default {
           ? body.deviceName.trim()
           : defaultDevLabel;
 
-      const currentSignature = typeof body.currentSignature === 'string' ? body.currentSignature : '';
+      const currentSignature =
+        typeof body.currentSignature === 'string' ? body.currentSignature : '';
       if (!currentSignature) {
-        await recordSecurityEvent(env.DB, request, sess.uid, 'rekey_fail', deviceName, '缺少当前 Ed25519 挑战签名');
-        return jsonResp({ error: 'Current credential re-authentication required' }, 401, allowedOrigin);
+        await recordSecurityEvent(
+          env.DB,
+          request,
+          sess.uid,
+          'rekey_fail',
+          deviceName,
+          '缺少当前 Ed25519 挑战签名',
+        );
+        return jsonResp(
+          { error: 'Current credential re-authentication required' },
+          401,
+          allowedOrigin,
+        );
       }
 
       const normalizedEmail = sess.email.trim().toLowerCase();
@@ -630,17 +712,40 @@ export default {
         .first<ChallengeRow>();
 
       if (!user || !ch || ch.expires_at < Date.now()) {
-        await recordSecurityEvent(env.DB, request, sess.uid, 'rekey_fail', deviceName, '重认证挑战不存在或已过期');
+        await recordSecurityEvent(
+          env.DB,
+          request,
+          sess.uid,
+          'rekey_fail',
+          deviceName,
+          '重认证挑战不存在或已过期',
+        );
         return jsonResp({ error: 'Rekey challenge expired or invalid' }, 401, allowedOrigin);
       }
 
-      const validCurrentSig = await verifyEd25519Challenge(user.auth_pubkey, normalizedEmail, ch.challenge, currentSignature);
+      const validCurrentSig = await verifyEd25519Challenge(
+        user.auth_pubkey,
+        normalizedEmail,
+        ch.challenge,
+        currentSignature,
+      );
       if (!validCurrentSig) {
-        await recordSecurityEvent(env.DB, request, sess.uid, 'rekey_fail', deviceName, '当前 Ed25519 挑战签名校验失败');
+        await recordSecurityEvent(
+          env.DB,
+          request,
+          sess.uid,
+          'rekey_fail',
+          deviceName,
+          '当前 Ed25519 挑战签名校验失败',
+        );
         return jsonResp({ error: 'Invalid current authentication signature' }, 401, allowedOrigin);
       }
 
-      const creds = parseV2CredentialPayload(body.newSaltB64, body.newAuthPubKey, body.newWrappedVaultKey);
+      const creds = parseV2CredentialPayload(
+        body.newSaltB64,
+        body.newAuthPubKey,
+        body.newWrappedVaultKey,
+      );
       const replaceItems = Array.isArray(body.items);
       const items = replaceItems ? (body.items as unknown[]) : [];
       if (!creds) {
@@ -663,19 +768,31 @@ export default {
       const statements: D1PreparedStatement[] = [
         env.DB.prepare('DELETE FROM auth_challenges WHERE email = ?').bind(normalizedEmail),
         env.DB.prepare(
-          'UPDATE users SET salt_b64 = ?, auth_pubkey = ?, wrapped_vault_key_json = ?, session_version = ?, login_locked = 0, auth_locked_at = NULL WHERE id = ?'
-        ).bind(creds.saltB64, creds.authPubKey, JSON.stringify(creds.wrappedVaultKey), nextSv, sess.uid),
-        env.DB.prepare("UPDATE approval_requests SET status = 'denied' WHERE user_id = ? AND status = 'pending'").bind(sess.uid),
+          'UPDATE users SET salt_b64 = ?, auth_pubkey = ?, wrapped_vault_key_json = ?, session_version = ?, login_locked = 0, auth_locked_at = NULL WHERE id = ?',
+        ).bind(
+          creds.saltB64,
+          creds.authPubKey,
+          JSON.stringify(creds.wrappedVaultKey),
+          nextSv,
+          sess.uid,
+        ),
+        env.DB.prepare(
+          "UPDATE approval_requests SET status = 'denied' WHERE user_id = ? AND status = 'pending'",
+        ).bind(sess.uid),
       ];
 
       if (replaceItems) {
         statements.push(env.DB.prepare('DELETE FROM vault_items WHERE user_id = ?').bind(sess.uid));
         for (const it of items) {
-          const item = it as { itemId: string; envelope: Record<string, unknown>; deleted?: boolean };
+          const item = it as {
+            itemId: string;
+            envelope: Record<string, unknown>;
+            deleted?: boolean;
+          };
           statements.push(
             env.DB.prepare(
-              'INSERT INTO vault_items (user_id, item_id, envelope_json, revision, deleted, updated_at) VALUES (?, ?, ?, 1, ?, ?)'
-            ).bind(sess.uid, item.itemId, JSON.stringify(item.envelope), item.deleted ? 1 : 0, now)
+              'INSERT INTO vault_items (user_id, item_id, envelope_json, revision, deleted, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+            ).bind(sess.uid, item.itemId, JSON.stringify(item.envelope), item.deleted ? 1 : 0, now),
           );
         }
       }
@@ -690,12 +807,12 @@ export default {
         deviceName,
         wasLocked
           ? `主密码原子改密并解除锁定（会话版本 v${nextSv}），历史会话已失效`
-          : `主密码原子改密完成（会话版本 v${nextSv}），历史会话已失效`
+          : `主密码原子改密完成（会话版本 v${nextSv}），历史会话已失效`,
       );
 
       const freshToken = await createSessionToken(
         { uid: sess.uid, email: sess.email, sv: nextSv, exp: now + 1000 * 60 * 60 * 12 },
-        env.SESSION_SIGNING_SECRET
+        env.SESSION_SIGNING_SECRET,
       );
       return jsonResp(
         {
@@ -708,7 +825,7 @@ export default {
           token: freshToken,
         },
         200,
-        allowedOrigin
+        allowedOrigin,
       );
     }
 
@@ -722,13 +839,17 @@ export default {
 
       for (const item of items) {
         if (!isValidEncryptedItem(item)) {
-          return jsonResp({ error: 'Rejected non-compliant v2 or mismatched envelope' }, 400, allowedOrigin);
+          return jsonResp(
+            { error: 'Rejected non-compliant v2 or mismatched envelope' },
+            400,
+            allowedOrigin,
+          );
         }
         const baseRev = typeof item.baseRevision === 'number' ? item.baseRevision : 0;
         const del = item.deleted ? 1 : 0;
 
         const existing = await env.DB.prepare(
-          'SELECT revision FROM vault_items WHERE user_id = ? AND item_id = ?'
+          'SELECT revision FROM vault_items WHERE user_id = ? AND item_id = ?',
         )
           .bind(sess.uid, item.itemId)
           .first<{ revision: number }>();
@@ -744,14 +865,14 @@ export default {
         if (existing) {
           writeStmts.push(
             env.DB.prepare(
-              'UPDATE vault_items SET envelope_json = ?, revision = ?, deleted = ?, updated_at = ? WHERE user_id = ? AND item_id = ?'
-            ).bind(envJson, nextRev, del, now, sess.uid, item.itemId)
+              'UPDATE vault_items SET envelope_json = ?, revision = ?, deleted = ?, updated_at = ? WHERE user_id = ? AND item_id = ?',
+            ).bind(envJson, nextRev, del, now, sess.uid, item.itemId),
           );
         } else {
           writeStmts.push(
             env.DB.prepare(
-              'INSERT INTO vault_items (user_id, item_id, envelope_json, revision, deleted, updated_at) VALUES (?, ?, ?, ?, ?, ?)'
-            ).bind(sess.uid, item.itemId, envJson, nextRev, del, now)
+              'INSERT INTO vault_items (user_id, item_id, envelope_json, revision, deleted, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+            ).bind(sess.uid, item.itemId, envJson, nextRev, del, now),
           );
         }
 
@@ -769,7 +890,7 @@ export default {
     if (path === '/api/sync/pull') {
       const since = typeof body.since === 'number' ? body.since : 0;
       const result = await env.DB.prepare(
-        'SELECT * FROM vault_items WHERE user_id = ? AND updated_at > ? ORDER BY updated_at ASC'
+        'SELECT * FROM vault_items WHERE user_id = ? AND updated_at > ? ORDER BY updated_at ASC',
       )
         .bind(sess.uid, since)
         .all<VaultItemRow>();
@@ -786,14 +907,14 @@ export default {
           serverTime: Date.now(),
         },
         200,
-        allowedOrigin
+        allowedOrigin,
       );
     }
 
     // 7. Purge Shredded Tombstones
     if (path === '/api/sync/purge') {
       const countRow = await env.DB.prepare(
-        'SELECT COUNT(*) as cnt FROM vault_items WHERE user_id = ? AND deleted = 1'
+        'SELECT COUNT(*) as cnt FROM vault_items WHERE user_id = ? AND deleted = 1',
       )
         .bind(sess.uid)
         .first<{ cnt: number }>();
@@ -812,9 +933,14 @@ export default {
             ? body.requesterDevice.trim().slice(0, 80)
             : 'Windows PC';
       const challengeNonce = typeof body.challengeNonce === 'string' ? body.challengeNonce : '';
-      const ttlSec = typeof body.ttlSec === 'number' ? Math.min(Math.max(body.ttlSec, 15), 120) : 60;
+      const ttlSec =
+        typeof body.ttlSec === 'number' ? Math.min(Math.max(body.ttlSec, 15), 120) : 60;
 
-      if (!challengeNonce || challengeNonce.length < 16 || !isValidActionEnvelope(body.actionEnvelope)) {
+      if (
+        !challengeNonce ||
+        challengeNonce.length < 16 ||
+        !isValidActionEnvelope(body.actionEnvelope)
+      ) {
         return jsonResp({ error: 'Invalid encrypted v2 approval request' }, 400, allowedOrigin);
       }
 
@@ -824,8 +950,17 @@ export default {
       await env.DB.batch([
         env.DB.prepare('DELETE FROM approval_requests WHERE expires_at < ?').bind(now - 300_000),
         env.DB.prepare(
-          'INSERT INTO approval_requests (id, user_id, device_name, action_envelope_json, challenge_nonce, status, approver_signature, approver_payload, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)'
-        ).bind(requestId, sess.uid, deviceName, JSON.stringify(body.actionEnvelope), challengeNonce, 'pending', now, expiresAt),
+          'INSERT INTO approval_requests (id, user_id, device_name, action_envelope_json, challenge_nonce, status, approver_signature, approver_payload, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)',
+        ).bind(
+          requestId,
+          sess.uid,
+          deviceName,
+          JSON.stringify(body.actionEnvelope),
+          challengeNonce,
+          'pending',
+          now,
+          expiresAt,
+        ),
       ]);
 
       return jsonResp({ requestId, expiresAt }, 201, allowedOrigin);
@@ -834,7 +969,7 @@ export default {
     if (path === '/api/approval/pending') {
       const now = Date.now();
       const rows = await env.DB.prepare(
-        "SELECT * FROM approval_requests WHERE user_id = ? AND status = 'pending' AND expires_at > ? ORDER BY created_at DESC LIMIT 10"
+        "SELECT * FROM approval_requests WHERE user_id = ? AND status = 'pending' AND expires_at > ? ORDER BY created_at DESC LIMIT 10",
       )
         .bind(sess.uid, now)
         .all<ApprovalRow>();
@@ -851,14 +986,16 @@ export default {
           })),
         },
         200,
-        allowedOrigin
+        allowedOrigin,
       );
     }
 
     if (path === '/api/approval/respond') {
       const requestId = typeof body.requestId === 'string' ? body.requestId : '';
-      const decision = body.decision === 'approved' || body.decision === 'denied' ? body.decision : '';
-      const approverSignature = typeof body.approverSignature === 'string' ? body.approverSignature : '';
+      const decision =
+        body.decision === 'approved' || body.decision === 'denied' ? body.decision : '';
+      const approverSignature =
+        typeof body.approverSignature === 'string' ? body.approverSignature : '';
       const approverPayload =
         typeof body.approverPayload === 'string' && body.approverPayload.length <= 2048
           ? body.approverPayload
@@ -871,12 +1008,16 @@ export default {
         return jsonResp({ error: 'Approval requires cryptographic signature' }, 400, allowedOrigin);
       }
 
-      const row = await env.DB.prepare('SELECT * FROM approval_requests WHERE id = ? AND user_id = ?')
+      const row = await env.DB.prepare(
+        'SELECT * FROM approval_requests WHERE id = ? AND user_id = ?',
+      )
         .bind(requestId, sess.uid)
         .first<ApprovalRow>();
       if (!row) return jsonResp({ error: 'Approval request not found' }, 404, allowedOrigin);
       if (row.expires_at < Date.now()) {
-        await env.DB.prepare("UPDATE approval_requests SET status = 'expired' WHERE id = ?").bind(requestId).run();
+        await env.DB.prepare("UPDATE approval_requests SET status = 'expired' WHERE id = ?")
+          .bind(requestId)
+          .run();
         return jsonResp({ error: 'Approval request expired' }, 410, allowedOrigin);
       }
       if (row.status !== 'pending') {
@@ -884,7 +1025,7 @@ export default {
       }
 
       await env.DB.prepare(
-        'UPDATE approval_requests SET status = ?, approver_signature = ?, approver_payload = ? WHERE id = ? AND user_id = ?'
+        'UPDATE approval_requests SET status = ?, approver_signature = ?, approver_payload = ? WHERE id = ? AND user_id = ?',
       )
         .bind(decision, approverSignature, approverPayload, requestId, sess.uid)
         .run();
@@ -896,12 +1037,15 @@ export default {
       const requestId = typeof body.requestId === 'string' ? body.requestId : '';
       if (!requestId) return jsonResp({ error: 'requestId required' }, 400, allowedOrigin);
 
-      const row = await env.DB.prepare('SELECT * FROM approval_requests WHERE id = ? AND user_id = ?')
+      const row = await env.DB.prepare(
+        'SELECT * FROM approval_requests WHERE id = ? AND user_id = ?',
+      )
         .bind(requestId, sess.uid)
         .first<ApprovalRow>();
       if (!row) return jsonResp({ error: 'Approval request not found' }, 404, allowedOrigin);
 
-      const effectiveStatus = row.status === 'pending' && row.expires_at < Date.now() ? 'expired' : row.status;
+      const effectiveStatus =
+        row.status === 'pending' && row.expires_at < Date.now() ? 'expired' : row.status;
       return jsonResp(
         {
           requestId: row.id,
@@ -911,7 +1055,7 @@ export default {
           expiresAt: row.expires_at,
         },
         200,
-        allowedOrigin
+        allowedOrigin,
       );
     }
 
@@ -921,20 +1065,26 @@ export default {
       const nextSv = currentSv + 1;
       await lockAccountAndRevokeSessions(env.DB, sess.uid, sess.email, now, nextSv);
       const deviceName =
-        typeof body.deviceName === 'string' && body.deviceName.trim() ? body.deviceName.trim() : 'Android 控制台';
+        typeof body.deviceName === 'string' && body.deviceName.trim()
+          ? body.deviceName.trim()
+          : 'Android 控制台';
       await recordSecurityEvent(
         env.DB,
         request,
         sess.uid,
         'remote_revoke',
         deviceName,
-        `已触发全网远程熔断（会话版本升级至 v${nextSv}），所有其他设备强制踢下线并锁定新设备登录`
+        `已触发全网远程熔断（会话版本升级至 v${nextSv}），所有其他设备强制踢下线并锁定新设备登录`,
       );
       const freshToken = await createSessionToken(
         { uid: sess.uid, email: sess.email, sv: nextSv, exp: now + 1000 * 60 * 60 * 12 },
-        env.SESSION_SIGNING_SECRET
+        env.SESSION_SIGNING_SECRET,
       );
-      return jsonResp({ ok: true, sessionVersion: nextSv, loginLocked: true, token: freshToken }, 200, allowedOrigin);
+      return jsonResp(
+        { ok: true, sessionVersion: nextSv, loginLocked: true, token: freshToken },
+        200,
+        allowedOrigin,
+      );
     }
 
     // 9b. Active Defense: Explicit Authenticated Login Unlock
@@ -943,22 +1093,28 @@ export default {
         .bind(sess.uid)
         .run();
       const deviceName =
-        typeof body.deviceName === 'string' && body.deviceName.trim() ? body.deviceName.trim() : 'Android 控制台';
+        typeof body.deviceName === 'string' && body.deviceName.trim()
+          ? body.deviceName.trim()
+          : 'Android 控制台';
       await recordSecurityEvent(
         env.DB,
         request,
         sess.uid,
         'login_unlocked',
         deviceName,
-        '受信任设备已手动解除账号登录锁定，恢复新设备零知识登录'
+        '受信任设备已手动解除账号登录锁定，恢复新设备零知识登录',
       );
-      return jsonResp({ ok: true, sessionVersion: currentSv, loginLocked: false }, 200, allowedOrigin);
+      return jsonResp(
+        { ok: true, sessionVersion: currentSv, loginLocked: false },
+        200,
+        allowedOrigin,
+      );
     }
 
     // 10. Active Defense: Fetch Security Audit Event Radar
     if (path === '/api/security/events') {
       const rows = await env.DB.prepare(
-        'SELECT * FROM security_events WHERE user_id = ? ORDER BY created_at DESC LIMIT 30'
+        'SELECT * FROM security_events WHERE user_id = ? ORDER BY created_at DESC LIMIT 30',
       )
         .bind(sess.uid)
         .all<SecurityEventRow>();
@@ -978,17 +1134,28 @@ export default {
           })),
         },
         200,
-        allowedOrigin
+        allowedOrigin,
       );
     }
 
     // 11. Active Defense: Report Client Tripwire (Honeypot / Duress / Runtime Tamper)
     if (path === '/api/security/report') {
-      const allowedTypes = new Set(['honey_tripwire', 'duress_triggered', 'runtime_tamper', 'clipboard_tamper']);
-      const eventType = typeof body.eventType === 'string' && allowedTypes.has(body.eventType) ? body.eventType : '';
+      const allowedTypes = new Set([
+        'honey_tripwire',
+        'duress_triggered',
+        'runtime_tamper',
+        'clipboard_tamper',
+      ]);
+      const eventType =
+        typeof body.eventType === 'string' && allowedTypes.has(body.eventType)
+          ? body.eventType
+          : '';
       const deviceName =
-        typeof body.deviceName === 'string' && body.deviceName.trim() ? body.deviceName.trim() : 'Windows PC';
-      const detail = typeof body.detail === 'string' && body.detail.trim() ? body.detail.trim() : '主动防御触发';
+        typeof body.deviceName === 'string' && body.deviceName.trim()
+          ? body.deviceName.trim()
+          : 'Windows PC';
+      const detail =
+        typeof body.detail === 'string' && body.detail.trim() ? body.detail.trim() : '主动防御触发';
       if (!eventType) {
         return jsonResp({ error: 'Invalid security event type' }, 400, allowedOrigin);
       }
