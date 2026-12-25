@@ -34,10 +34,12 @@ import androidx.fragment.app.FragmentActivity
 import com.aegisvault.android.crypto.AegisCrypto
 import com.aegisvault.android.crypto.DerivedKeyRing
 import com.aegisvault.android.crypto.EncryptedEnvelope
+import com.aegisvault.android.net.AccountLoginLockedException
 import com.aegisvault.android.net.CloudVaultRecord
 import com.aegisvault.android.net.CloudflareSyncClient
 import com.aegisvault.android.net.PendingApprovalItem
 import com.aegisvault.android.net.SecurityEventItem
+import com.aegisvault.android.net.SessionRevokedException
 import com.aegisvault.android.net.SyncConflictException
 import com.aegisvault.android.net.UnauthorizedException
 import com.aegisvault.android.security.AndroidSecurity
@@ -202,7 +204,9 @@ fun AegisAndroidM3App(
     var pendingApprovals by remember { mutableStateOf<List<PendingApprovalItem>>(emptyList()) }
     var securityEvents by remember { mutableStateOf<List<SecurityEventItem>>(emptyList()) }
     var sessionVersion by remember { mutableIntStateOf(1) }
+    var loginLocked by remember { mutableStateOf(false) }
     var revokingAll by remember { mutableStateOf(false) }
+    var unlockingLogin by remember { mutableStateOf(false) }
 
     // Navigation & Filters
     var selectedTab by remember { mutableIntStateOf(0) } // 0=Vault, 1=Approvals, 2=Audit, 3=Generator, 4=Settings
@@ -284,22 +288,55 @@ fun AegisAndroidM3App(
         }
     }
 
-    /** Executes an authenticated Cloudflare API action with automatic 12h 401 token renewal! */
+    fun lockVaultOnRevocation(reason: String? = null) {
+        val active = ring
+        ring = null
+        token = null
+        active?.wipe()
+        services = emptyList()
+        pendingApprovals = emptyList()
+        detailSheetId = null
+        editorTarget = null
+        offlineMode = false
+        usePasswordFallback = true
+        onKeyRingChanged(null)
+        toastMsg = reason ?: "当前会话已被远程熔断吊销，已擦除内存密钥并锁定密码库"
+    }
+
+    /** Executes an authenticated Cloudflare API action with automatic 12h 401 token renewal (never on revocation!). */
     suspend fun <T> withValidToken(r: DerivedKeyRing, block: (CloudflareSyncClient, String) -> T): T {
         val client = CloudflareSyncClient(serverUrl)
-        val currentTok = token ?: withContext(Dispatchers.IO) {
-            client.authenticateWithRing(email, r)
-        }.also {
-            token = it
-            offlineMode = false
+        val currentTok = token ?: try {
+            withContext(Dispatchers.IO) {
+                client.authenticateWithRing(email, r)
+            }.also {
+                token = it
+                offlineMode = false
+            }
+        } catch (e: AccountLoginLockedException) {
+            lockVaultOnRevocation("账号已处于安全锁定状态，无法自动续期，请先在受信任设备解除锁定或修改主密码")
+            throw e
         }
         return try {
             withContext(Dispatchers.IO) { block(client, currentTok) }
+        } catch (e: SessionRevokedException) {
+            lockVaultOnRevocation()
+            throw e
         } catch (_: UnauthorizedException) {
-            val freshTok = withContext(Dispatchers.IO) { client.authenticateWithRing(email, r) }
+            val freshTok = try {
+                withContext(Dispatchers.IO) { client.authenticateWithRing(email, r) }
+            } catch (e: AccountLoginLockedException) {
+                lockVaultOnRevocation("账号已处于安全锁定状态，无法自动续期，请先在受信任设备解除锁定或修改主密码")
+                throw e
+            }
             token = freshTok
             offlineMode = false
-            withContext(Dispatchers.IO) { block(client, freshTok) }
+            try {
+                withContext(Dispatchers.IO) { block(client, freshTok) }
+            } catch (e: SessionRevokedException) {
+                lockVaultOnRevocation()
+                throw e
+            }
         }
     }
 
@@ -340,6 +377,9 @@ fun AegisAndroidM3App(
                     token = it
                     offlineMode = false
                 }
+            } catch (_: AccountLoginLockedException) {
+                lockVaultOnRevocation("账号已处于安全锁定状态，已停止后台同步并锁定密码库")
+                return@LaunchedEffect
             } catch (_: Exception) {
                 offlineMode = true
                 delay(3000)
@@ -354,6 +394,9 @@ fun AegisAndroidM3App(
                 if (hadNone && list.isNotEmpty() && selectedTab != 1) {
                     selectedTab = 1
                 }
+            } catch (_: SessionRevokedException) {
+                lockVaultOnRevocation()
+                return@LaunchedEffect
             } catch (_: UnauthorizedException) {
                 token = null
                 delay(500)
@@ -389,6 +432,9 @@ fun AegisAndroidM3App(
                     cachedRecords = computed.first
                     services = computed.second
                 }
+            } catch (_: SessionRevokedException) {
+                lockVaultOnRevocation()
+                return@LaunchedEffect
             } catch (_: UnauthorizedException) {
                 token = null
                 delay(500)
@@ -401,7 +447,15 @@ fun AegisAndroidM3App(
             try {
                 val secResp = withContext(Dispatchers.IO) { client.fetchSecurityEvents(activeTok) }
                 sessionVersion = secResp.sessionVersion
+                loginLocked = secResp.loginLocked
                 securityEvents = secResp.events
+            } catch (_: SessionRevokedException) {
+                lockVaultOnRevocation()
+                return@LaunchedEffect
+            } catch (_: UnauthorizedException) {
+                token = null
+                delay(500)
+                continue
             } catch (_: Exception) {
                 // Non-fatal if older Worker does not support /api/security/events yet
             }
@@ -688,6 +742,10 @@ fun AegisAndroidM3App(
                                             masterPassword = ""
                                             usePasswordFallback = false
                                             unlockWithKeyRing(res.ring, res.token, res.records)
+                                        } catch (lockedErr: AccountLoginLockedException) {
+                                            throw lockedErr
+                                        } catch (revokedErr: SessionRevokedException) {
+                                            throw revokedErr
                                         } catch (cloudErr: Exception) {
                                             // Offline Encrypted Cache Fallback!
                                             val cache = AndroidSecurity.loadOfflineCache(activity)
@@ -1406,12 +1464,15 @@ fun AegisAndroidM3App(
                                                                 }
                                                                 token = freshTok
                                                                 sessionVersion = nextSv
+                                                                loginLocked = true
                                                                 try {
-                                                                    securityEvents = withContext(Dispatchers.IO) {
-                                                                        CloudflareSyncClient(serverUrl).fetchSecurityEvents(freshTok).events
+                                                                    val secResp = withContext(Dispatchers.IO) {
+                                                                        CloudflareSyncClient(serverUrl).fetchSecurityEvents(freshTok)
                                                                     }
+                                                                    securityEvents = secResp.events
+                                                                    loginLocked = secResp.loginLocked
                                                                 } catch (_: Exception) {}
-                                                                toastMsg = "已触发全网远程熔断（v$nextSv）！所有电脑端将在 5 秒内强制锁屏"
+                                                                toastMsg = "已触发全网远程熔断（v$nextSv）并锁定新设备登录！所有电脑端将在 5 秒内强制锁屏"
                                                             } catch (e: Exception) {
                                                                 toastMsg = "熔断失败：${e.message}"
                                                             } finally {
@@ -1430,6 +1491,59 @@ fun AegisAndroidM3App(
                                             Icon(Icons.Rounded.PowerSettingsNew, null, modifier = Modifier.size(18.dp))
                                             Spacer(Modifier.width(6.dp))
                                             Text(if (revokingAll) "正在执行全网熔断..." else "扫脸 / 锁屏验证并一键熔断所有电脑", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                        }
+                                        if (loginLocked) {
+                                            Spacer(Modifier.height(10.dp))
+                                            OutlinedButton(
+                                                onClick = {
+                                                    val r = ring ?: return@OutlinedButton
+                                                    if (unlockingLogin) return@OutlinedButton
+                                                    AndroidSecurity.authenticateBiometric(
+                                                        activity = activity,
+                                                        title = "验证身份以解除新设备登录锁定",
+                                                        subtitle = "建议在确认安全后解除锁定，或优先修改主密码",
+                                                        onSuccess = {
+                                                            unlockingLogin = true
+                                                            scope.launch {
+                                                                try {
+                                                                    val dev = "Android (${android.os.Build.MODEL})"
+                                                                    withValidToken(r) { client, t ->
+                                                                        client.unlockAccountLogin(t, dev)
+                                                                    }
+                                                                    loginLocked = false
+                                                                    try {
+                                                                        val curTok = token
+                                                                        if (curTok != null) {
+                                                                            val secResp = withContext(Dispatchers.IO) {
+                                                                                CloudflareSyncClient(serverUrl).fetchSecurityEvents(curTok)
+                                                                            }
+                                                                            securityEvents = secResp.events
+                                                                            loginLocked = secResp.loginLocked
+                                                                        }
+                                                                    } catch (_: Exception) {}
+                                                                    toastMsg = "已解除账号登录锁定，新设备现可正常验证登录"
+                                                                } catch (e: Exception) {
+                                                                    toastMsg = "解除锁定失败：${e.message}"
+                                                                } finally {
+                                                                    unlockingLogin = false
+                                                                }
+                                                            }
+                                                        },
+                                                        onError = { err -> toastMsg = "身份验证未通过：$err" },
+                                                    )
+                                                },
+                                                enabled = !unlockingLogin,
+                                                shape = RoundedCornerShape(999.dp),
+                                                modifier = Modifier.fillMaxWidth().height(42.dp),
+                                            ) {
+                                                Icon(Icons.Rounded.LockOpen, null, modifier = Modifier.size(18.dp))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text(
+                                                    if (unlockingLogin) "正在解除登录锁定..." else "当前已锁定新登录 · 点击解除锁定",
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    fontSize = 12.5.sp,
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -1460,6 +1574,8 @@ fun AegisAndroidM3App(
                                         "runtime_tamper" -> Triple("运行时篡改拦截", true, false)
                                         "login_fail" -> Triple("密码/签名校验失败", false, true)
                                         "remote_revoke" -> Triple("远程一键熔断", false, true)
+                                        "login_unlocked" -> Triple("手动解除登录锁定", false, false)
+                                        "rekey_unlock" -> Triple("主密码轮换并解锁", false, false)
                                         else -> Triple("安全登录通过", false, false)
                                     }
                                     val pillBg = when {

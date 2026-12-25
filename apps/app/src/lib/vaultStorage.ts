@@ -135,7 +135,7 @@ export async function createCanaryEnvelopeSession(): Promise<EncryptedEnvelope> 
 
 export async function verifyCanaryEnvelopeSession(meta: VaultMeta): Promise<boolean> {
   try {
-    const res = await decryptEnvelopeSession<{ magic: string }>(meta.canaryEnvelope);
+    const res = await decryptEnvelopeSession<{ magic: string }>(meta.canaryEnvelope, '__canary__');
     return res.magic === 'AEGIS_VAULT_OK_V1';
   } catch {
     return false;
@@ -176,8 +176,10 @@ export async function buildServiceSummariesSession(
   const summaries: VaultServiceSummary[] = [];
   for (const rec of records) {
     if (rec.deleted) continue;
+    if (!rec.itemId || !rec.envelope || rec.itemId !== rec.envelope.itemId) continue;
     try {
-      const raw = await decryptEnvelopeSession<Record<string, unknown>>(rec.envelope);
+      const raw = await decryptEnvelopeSession<Record<string, unknown>>(rec.envelope, rec.itemId);
+      if (raw.deleted === true) continue;
       const svc = normalizeToServiceSecret(raw);
       summaries.push({
         id: svc.id,
@@ -211,13 +213,108 @@ export async function decryptServiceJITSession(
   serviceId: string
 ): Promise<VaultServiceSecret | null> {
   const rec = records.find((r) => r.itemId === serviceId && !r.deleted);
-  if (!rec) return null;
+  if (!rec || !rec.envelope || rec.itemId !== rec.envelope.itemId) return null;
   try {
-    const raw = await decryptEnvelopeSession<Record<string, unknown>>(rec.envelope);
+    const raw = await decryptEnvelopeSession<Record<string, unknown>>(rec.envelope, rec.itemId);
+    if (raw.deleted === true) return null;
     return normalizeToServiceSecret(raw);
   } catch {
     return null;
   }
+}
+
+export interface AuthenticatedRecordInspection {
+  isShreddedTombstone: boolean;
+  authenticatedUpdatedAt: number;
+}
+
+/**
+ * Decrypts and authenticates a sync record's inner payload, mirroring native-win's
+ * `inspect_authenticated_record`:
+ * - Rejects records whose outer `itemId` does not match `envelope.itemId`
+ * - Detects genuine shredded tombstones (`{ deleted: true, shreddedAt }`)
+ * - Rejects live envelopes where an untrusted server flipped outer `deleted = true`
+ * - Extracts the authenticated inner `updatedAt` (or `shreddedAt`) timestamp
+ */
+export async function inspectAuthenticatedRecord(
+  rec: StoredEncryptedRecord
+): Promise<AuthenticatedRecordInspection | null> {
+  if (!rec || !rec.itemId || !rec.envelope || rec.itemId !== rec.envelope.itemId) {
+    return null;
+  }
+  let raw: Record<string, unknown>;
+  try {
+    raw = await decryptEnvelopeSession<Record<string, unknown>>(rec.envelope, rec.itemId);
+  } catch {
+    return null;
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+
+  if (raw.deleted === true) {
+    const shreddedTs =
+      typeof raw.shreddedAt === 'number' && Number.isFinite(raw.shreddedAt) ? raw.shreddedAt : 0;
+    return { isShreddedTombstone: true, authenticatedUpdatedAt: shreddedTs };
+  }
+
+  // Anti-fake-delete: if server flipped outer `deleted = true` on a LIVE encrypted item, reject it!
+  if (rec.deleted) {
+    return null;
+  }
+
+  const innerTs =
+    typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0;
+  return { isShreddedTombstone: false, authenticatedUpdatedAt: innerTs };
+}
+
+async function mergeAuthenticatedCloudRecords(
+  localRecords: StoredEncryptedRecord[],
+  remoteRecords: StoredEncryptedRecord[]
+): Promise<StoredEncryptedRecord[]> {
+  const merged = new Map<string, StoredEncryptedRecord>();
+  for (const r of localRecords) merged.set(r.itemId, r);
+
+  for (const sr of remoteRecords) {
+    const srInfo = await inspectAuthenticatedRecord(sr);
+    if (!srInfo) {
+      // Skip undecryptable, transplanted, or fake-deleted record!
+      continue;
+    }
+    const normalizedSr: StoredEncryptedRecord = srInfo.isShreddedTombstone
+      ? { ...sr, deleted: true }
+      : sr;
+
+    const existing = merged.get(normalizedSr.itemId);
+    let take = false;
+    if (!existing) {
+      take = true;
+    } else {
+      const exInfo = await inspectAuthenticatedRecord(existing);
+      if (!exInfo) {
+        take = true;
+      } else if (srInfo.authenticatedUpdatedAt < exInfo.authenticatedUpdatedAt) {
+        // Anti-rollback: never overwrite a newer authenticated state with an older ciphertext!
+        take = false;
+      } else if (srInfo.authenticatedUpdatedAt > exInfo.authenticatedUpdatedAt) {
+        take = true;
+      } else if (srInfo.isShreddedTombstone && !exInfo.isShreddedTombstone) {
+        // Prefer genuine shredded tombstone on timestamp tie
+        take = true;
+      } else if (!srInfo.isShreddedTombstone && exInfo.isShreddedTombstone) {
+        // Never resurrect a shredded tombstone on timestamp tie
+        take = false;
+      } else {
+        take = normalizedSr.revision > existing.revision;
+      }
+    }
+
+    if (take) {
+      merged.set(normalizedSr.itemId, normalizedSr);
+    }
+  }
+
+  return Array.from(merged.values());
 }
 
 export async function shredDeletedEnvelopeSession(itemId: string): Promise<EncryptedEnvelope> {
@@ -284,16 +381,7 @@ export async function syncWithZeroKnowledgeServer(
     token
   );
 
-  const merged = new Map<string, StoredEncryptedRecord>();
-  for (const r of localRecords) merged.set(r.itemId, r);
-  for (const sr of pullRes.items) {
-    const existing = merged.get(sr.itemId);
-    if (!existing || sr.revision >= existing.revision) {
-      merged.set(sr.itemId, sr);
-    }
-  }
-
-  const finalRecords = Array.from(merged.values());
+  const finalRecords = await mergeAuthenticatedCloudRecords(localRecords, pullRes.items);
   saveEncryptedRecords(finalRecords);
   return { records: finalRecords, message: `已安全同步 ${finalRecords.length} 条三层密文记录` };
 }
@@ -331,6 +419,8 @@ export async function restoreFromCloudflareServer(
       ver.token
     );
 
+    const verifiedRecords = await mergeAuthenticatedCloudRecords([], pullRes.items);
+
     const newMeta: VaultMeta = {
       email,
       saltB64: ch.saltB64,
@@ -339,8 +429,8 @@ export async function restoreFromCloudflareServer(
       canaryEnvelope: await createCanaryEnvelopeSession(),
     };
     saveVaultMeta(newMeta);
-    saveEncryptedRecords(pullRes.items);
-    return { meta: newMeta, records: pullRes.items };
+    saveEncryptedRecords(verifiedRecords);
+    return { meta: newMeta, records: verifiedRecords };
   } catch (err) {
     await lockCryptoSession();
     throw err;
@@ -368,12 +458,18 @@ export async function changeMasterPasswordAndSync(
   newMasterPassword: string,
   secretKey?: string
 ): Promise<{ meta: VaultMeta; records: StoredEncryptedRecord[]; cloudSynced: boolean }> {
-  // Authenticate with OLD key first so we can push atomic rekey to Cloudflare
+  // Authenticate with OLD key first and sign a fresh rekey challenge before replacing the key ring
+  const baseUrl = meta.serverUrl.replace(/\/+$/, '');
+  const email = meta.email.toLowerCase().trim();
   let oldToken: string | null = null;
+  let currentSignature: string | null = null;
   try {
     oldToken = await authenticateServerSession(meta);
+    const ch = await hardenedPostJson<{ challenge: string }>(`${baseUrl}/api/auth/challenge`, { email }, oldToken);
+    currentSignature = await signAuthChallengeSession(email, ch.challenge);
   } catch {
     oldToken = null;
+    currentSignature = null;
   }
 
   const newSaltB64 = bytesToBase64(randomBytes(32));
@@ -404,11 +500,11 @@ export async function changeMasterPasswordAndSync(
   };
 
   let cloudSynced = false;
-  if (oldToken) {
-    const baseUrl = meta.serverUrl.replace(/\/+$/, '');
+  if (oldToken && currentSignature) {
     await hardenedPostJson(
       `${baseUrl}/api/auth/rekey`,
       {
+        currentSignature,
         newSaltB64,
         newAuthVerifier: res.newAuthVerifier,
         items: nextRecords.map((r) => ({
