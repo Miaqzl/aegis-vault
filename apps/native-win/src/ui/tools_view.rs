@@ -35,40 +35,48 @@ pub fn view_audit<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
         .count();
 
     let mut col = Column::new().spacing(14).padding(22);
-    col = col.push(
-        row![
-            column![
-                text(t(lang, "audit.title")).size(22).color(p.text),
-                text(t(lang, "audit.subtitle")).size(12).color(p.text_muted),
-            ]
-            .spacing(4)
-            .width(Length::Fill),
-            button(
-                row![
-                    icon_svg(Icon::Shield, 15.0, p.on_primary),
-                    text(t(
-                        lang,
-                        if app.breach_scanning {
-                            "audit.running"
-                        } else {
-                            "audit.run_btn"
-                        }
-                    ))
-                    .size(13),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .padding([9, 16])
-            .style(pill_primary_btn(p))
-            .on_press_maybe(if app.breach_scanning {
-                None
-            } else {
-                Some(Message::RunBreachAudit)
-            }),
+    let mut header_row = row![
+        column![
+            text(t(lang, "audit.title")).size(22).color(p.text),
+            text(t(lang, "audit.subtitle")).size(12).color(p.text_muted),
         ]
-        .align_y(Alignment::Center),
-    );
+        .spacing(4)
+        .width(Length::Fill),
+        button(
+            row![
+                icon_svg(Icon::Shield, 15.0, p.on_primary),
+                text(t(
+                    lang,
+                    if app.breach_scanning {
+                        "audit.running"
+                    } else {
+                        "audit.run_btn"
+                    }
+                ))
+                .size(13),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([9, 16])
+        .style(pill_primary_btn(p))
+        .on_press_maybe(if app.breach_scanning {
+            None
+        } else {
+            Some(Message::RunBreachAudit)
+        }),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    if app.breach_scanning {
+        header_row = header_row.push(
+            button(text(t(lang, "audit.cancel_btn")).size(13))
+                .padding([9, 14])
+                .style(pill_danger_btn(p))
+                .on_press(Message::CancelBreachAudit),
+        );
+    }
+    col = col.push(header_row);
 
     let stat_card = |label_key: &'static str, val: String, accent: Color| {
         container(
@@ -444,6 +452,75 @@ pub fn view_settings<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> 
     .padding(18)
     .style(card_style(p, 14.0));
 
+    let self_destruct_on = app.lockout.self_destruct_enabled;
+    let self_destruct_card = container(
+        column![
+            row![
+                icon_svg(
+                    Icon::AlertTriangle,
+                    17.0,
+                    if self_destruct_on {
+                        p.danger
+                    } else {
+                        p.text_muted
+                    }
+                ),
+                text(t(lang, "settings.self_destruct_title"))
+                    .size(15)
+                    .color(p.text),
+                Space::with_width(Length::Fill),
+                status_pill(
+                    t(
+                        lang,
+                        if self_destruct_on {
+                            "settings.self_destruct_status_on"
+                        } else {
+                            "settings.self_destruct_status_off"
+                        }
+                    ),
+                    if self_destruct_on {
+                        p.danger
+                    } else {
+                        p.text_muted
+                    },
+                    if self_destruct_on {
+                        p.danger_bg
+                    } else {
+                        p.surface_rail
+                    },
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(t(lang, "settings.self_destruct_desc"))
+                .size(12)
+                .color(p.text_muted),
+            row![if self_destruct_on {
+                button(text(t(lang, "settings.self_destruct_disable_btn")).size(12))
+                    .padding([9, 16])
+                    .style(pill_tonal_btn(p))
+                    .on_press_maybe(if app.decoy_mode {
+                        None
+                    } else {
+                        Some(Message::ToggleSelfDestruct(false))
+                    })
+            } else {
+                button(text(t(lang, "settings.self_destruct_enable_btn")).size(12))
+                    .padding([9, 16])
+                    .style(pill_danger_btn(p))
+                    .on_press_maybe(if app.decoy_mode {
+                        None
+                    } else {
+                        Some(Message::ToggleSelfDestruct(true))
+                    })
+            }],
+        ]
+        .spacing(10),
+    )
+    .width(Length::Fill)
+    .padding(18)
+    .style(card_style(p, 14.0));
+
     let sync_card = container(
         column![
             text(t(lang, "settings.sync_title")).size(15).color(p.text),
@@ -591,14 +668,40 @@ pub fn view_settings<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> 
                 .padding([8, 14])
                 .style(pill_tonal_btn(p))
                 .on_press(Message::GenerateShamir),
-            button(text(t(lang, "settings.export_btn")).size(12))
+            button(text(t(lang, "settings.shamir_recover_toggle")).size(12))
                 .padding([8, 14])
-                .style(pill_ghost_btn(p, false))
-                .on_press(Message::ExportColdBackup),
+                .style(pill_ghost_btn(p, app.show_shamir_recovery))
+                .on_press(Message::ToggleShamirRecovery),
+            button(
+                text(t(
+                    lang,
+                    if app.backup_inflight {
+                        "settings.export_busy"
+                    } else {
+                        "settings.export_btn"
+                    }
+                ))
+                .size(12)
+            )
+            .padding([8, 14])
+            .style(pill_ghost_btn(p, false))
+            .on_press_maybe(if app.backup_inflight {
+                None
+            } else {
+                Some(Message::ExportColdBackup)
+            }),
+            button(text(t(lang, "settings.import_btn")).size(12))
+                .padding([8, 14])
+                .style(pill_ghost_btn(p, app.pending_backup_import.is_some()))
+                .on_press(Message::PickSettingsImportBackup),
             button(text(t(lang, "settings.purge_btn")).size(12))
                 .padding([8, 14])
                 .style(pill_ghost_btn(p, false))
-                .on_press(Message::PurgeCloudTombstones),
+                .on_press_maybe(if app.busy {
+                    None
+                } else {
+                    Some(Message::PurgeCloudTombstones)
+                }),
         ]
         .spacing(8),
     );
@@ -622,10 +725,165 @@ pub fn view_settings<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> 
         );
     }
 
+    if app.show_shamir_recovery {
+        let mut rec_col = Column::new()
+            .spacing(8)
+            .push(
+                text_input(
+                    t(lang, "auth.shamir_shard1_placeholder"),
+                    &app.shamir_shard1_input,
+                )
+                .padding([8, 12])
+                .style(input_style(p, false))
+                .on_input(Message::ShamirShard1Changed),
+            )
+            .push(
+                text_input(
+                    t(lang, "auth.shamir_shard2_placeholder"),
+                    &app.shamir_shard2_input,
+                )
+                .padding([8, 12])
+                .style(input_style(p, false))
+                .on_input(Message::ShamirShard2Changed)
+                .on_submit(Message::SubmitShamirRecovery),
+            )
+            .push(
+                button(text(t(lang, "auth.shamir_recover_btn")).size(12))
+                    .padding([8, 14])
+                    .style(pill_primary_btn(p))
+                    .on_press(Message::SubmitShamirRecovery),
+            );
+        if let Some(ref err) = app.shamir_recovery_error {
+            rec_col = rec_col.push(
+                container(text(err).size(12).color(p.danger))
+                    .width(Length::Fill)
+                    .padding([8, 10])
+                    .style(badge_box_style(p.danger_bg, 8.0)),
+            );
+        }
+        if let Some(ref sk) = app.shamir_recovered_sk {
+            rec_col = rec_col.push(
+                container(
+                    column![
+                        text(t(lang, "settings.shamir_recovered_label"))
+                            .size(11)
+                            .color(p.text_muted),
+                        row![
+                            text(sk).size(13).color(p.success).width(Length::Fill),
+                            button(text(t(lang, "vault.copy")).size(12))
+                                .padding([5, 10])
+                                .style(pill_tonal_btn(p))
+                                .on_press(Message::CopyRawSecret("Secret Key".into(), sk.clone())),
+                            button(text(t(lang, "settings.shamir_wipe_btn")).size(12))
+                                .padding([5, 10])
+                                .style(pill_danger_btn(p))
+                                .on_press(Message::WipeRecoveredSecretKey),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(6),
+                )
+                .width(Length::Fill)
+                .padding(10)
+                .style(badge_box_style(p.success_bg, 10.0)),
+            );
+        }
+        shamir_col = shamir_col.push(
+            container(rec_col)
+                .width(Length::Fill)
+                .padding(12)
+                .style(badge_box_style(p.surface_rail, 10.0)),
+        );
+    }
+
+    if let Some(ref pending) = app.pending_backup_import {
+        let mut imp_col = Column::new()
+            .spacing(8)
+            .push(
+                text(t(lang, "settings.import_confirm_title"))
+                    .size(13)
+                    .color(p.text),
+            )
+            .push(
+                text(tf(
+                    lang,
+                    "settings.import_confirm_info",
+                    &[
+                        &pending.file_name,
+                        &pending.bundle.meta.email,
+                        &pending.bundle.records.len().to_string(),
+                    ],
+                ))
+                .size(12)
+                .color(p.text_muted),
+            );
+        if !pending.same_vault_key {
+            imp_col = imp_col
+                .push(
+                    text(t(lang, "settings.import_need_creds"))
+                        .size(12)
+                        .color(p.warning),
+                )
+                .push(
+                    text_input(
+                        t(lang, "auth.secret_key_placeholder"),
+                        &pending.secret_key_input,
+                    )
+                    .secure(true)
+                    .padding([8, 12])
+                    .style(input_style(p, false))
+                    .on_input(Message::ImportBackupSkChanged),
+                )
+                .push(
+                    text_input(
+                        t(lang, "auth.master_pw_unlock_placeholder"),
+                        &pending.master_pw_input,
+                    )
+                    .secure(true)
+                    .padding([8, 12])
+                    .style(input_style(p, false))
+                    .on_input(Message::ImportBackupPwChanged),
+                );
+        }
+        if let Some(ref err) = pending.error {
+            imp_col = imp_col.push(
+                container(text(err).size(12).color(p.danger))
+                    .width(Length::Fill)
+                    .padding([8, 10])
+                    .style(badge_box_style(p.danger_bg, 8.0)),
+            );
+        }
+        imp_col = imp_col.push(
+            row![
+                button(text(t(lang, "settings.import_merge_btn")).size(12))
+                    .padding([8, 14])
+                    .style(pill_primary_btn(p))
+                    .on_press(Message::ConfirmImportColdBackupMerge),
+                button(text(t(lang, "settings.import_replace_btn")).size(12))
+                    .padding([8, 14])
+                    .style(pill_danger_btn(p))
+                    .on_press(Message::ConfirmImportColdBackupReplace),
+                button(text(t(lang, "settings.import_cancel_btn")).size(12))
+                    .padding([8, 14])
+                    .style(pill_ghost_btn(p, false))
+                    .on_press(Message::CancelImportColdBackup),
+            ]
+            .spacing(8),
+        );
+        shamir_col = shamir_col.push(
+            container(imp_col)
+                .width(Length::Fill)
+                .padding(12)
+                .style(badge_box_style(p.surface_rail, 10.0)),
+        );
+    }
+
     let body = column![
         text(t(lang, "settings.title")).size(22).color(p.text),
         appearance_card,
         pin_card,
+        self_destruct_card,
         sync_card,
         shield_card,
         rekey_card,
