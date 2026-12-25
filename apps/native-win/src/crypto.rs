@@ -38,7 +38,7 @@ pub struct VaultKeyRing {
 
 /// Device-only passwordless login credentials (64 bytes sealed in DPAPI `ak.dpapi`).
 /// Contains ZERO vault decryption keys (`vault_key` / `kek`).
-#[derive(Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct AuthOnlyBundle {
     pub auth_ed25519_seed: [u8; 32],
     pub approval_mac_key: [u8; 32],

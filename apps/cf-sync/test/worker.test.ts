@@ -418,4 +418,265 @@ describe('@aegis/cf-sync v2 (Ed25519 Zero-Knowledge Auth + VaultKey DEK + Atomic
     mk.wipe();
     mk2.wipe();
   });
+
+  it('returns identical HTTP 423 locked responses from /api/auth/challenge and /api/auth/verify after revocation', async () => {
+    const env: Env = {
+      DB: createMockD1(),
+      SESSION_SIGNING_SECRET: 'super-secret-cf-worker-signing-key-2026-test',
+    };
+    const ctx = {
+      waitUntil: () => {},
+      passThroughOnException: () => {},
+    } as unknown as ExecutionContext;
+
+    const email = 'locked-verify@aegis.dev';
+    const salt = randomBytes(32);
+    const sk = generateSecretKey();
+    const mk = deriveMasterKeys('LockedVerifyPass#2026', sk, salt, FAST_KDF);
+    const vk = generateVaultKey();
+    const wrappedVaultKey = wrapVaultKey(vk, mk.kek, email);
+    const authPubKey = getAuthPublicKeyB64(mk.authEd25519Seed);
+
+    const regResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email,
+          saltB64: bytesToBase64(salt),
+          kdfParams: FAST_KDF,
+          authPubKey,
+          wrappedVaultKey,
+        }),
+      }),
+      env,
+      ctx,
+    );
+    expect(regResp.status).toBe(201);
+    const { token } = (await regResp.json()) as { token: string };
+
+    // Obtain a challenge before lockout so verify has a realistic signature payload
+    const chResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/auth/challenge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email }),
+      }),
+      env,
+      ctx,
+    );
+    expect(chResp.status).toBe(200);
+    const { challenge } = (await chResp.json()) as { challenge: string };
+    const signature = signAuthChallenge(mk.authEd25519Seed, email, challenge);
+
+    // Lock the account via remote kill-switch
+    const revokeBody = JSON.stringify({ deviceName: 'Android-Guard' });
+    const revokeResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/security/revoke-all', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/security/revoke-all', revokeBody, token),
+        body: revokeBody,
+      }),
+      env,
+      ctx,
+    );
+    expect(revokeResp.status).toBe(200);
+
+    const lockedChResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/auth/challenge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email }),
+      }),
+      env,
+      ctx,
+    );
+    expect(lockedChResp.status).toBe(423);
+    const lockedChJson = (await lockedChResp.json()) as {
+      error: string;
+      locked: boolean;
+      lockedAt: number | null;
+    };
+
+    const lockedVerResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/auth/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, signature }),
+      }),
+      env,
+      ctx,
+    );
+    expect(lockedVerResp.status).toBe(423);
+    const lockedVerJson = (await lockedVerResp.json()) as {
+      error: string;
+      locked: boolean;
+      lockedAt: number | null;
+    };
+
+    expect(lockedVerJson).toEqual(lockedChJson);
+    expect(lockedVerJson.locked).toBe(true);
+    expect(typeof lockedVerJson.lockedAt).toBe('number');
+    expect(lockedVerJson.error).toBe(
+      'Account login is locked after security revocation. Rotate credentials via rekey or unlock from a trusted session.',
+    );
+
+    mk.wipe();
+  });
+
+  it('locks account, increments session_version, clears challenges, and denies pending approvals on duress_triggered', async () => {
+    const env: Env = {
+      DB: createMockD1(),
+      SESSION_SIGNING_SECRET: 'super-secret-cf-worker-signing-key-2026-test',
+    };
+    const ctx = {
+      waitUntil: () => {},
+      passThroughOnException: () => {},
+    } as unknown as ExecutionContext;
+
+    const email = 'duress-lock@aegis.dev';
+    const salt = randomBytes(32);
+    const sk = generateSecretKey();
+    const mk = deriveMasterKeys('DuressLockPass#2026', sk, salt, FAST_KDF);
+    const vk = generateVaultKey();
+    const wrappedVaultKey = wrapVaultKey(vk, mk.kek, email);
+    const authPubKey = getAuthPublicKeyB64(mk.authEd25519Seed);
+
+    const regResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email,
+          saltB64: bytesToBase64(salt),
+          kdfParams: FAST_KDF,
+          authPubKey,
+          wrappedVaultKey,
+        }),
+      }),
+      env,
+      ctx,
+    );
+    expect(regResp.status).toBe(201);
+    const { token } = (await regResp.json()) as { token: string };
+
+    // Create a pending approval request and an active auth challenge before duress triggers
+    const createBody = JSON.stringify({
+      requesterDevice: 'Windows (DURESS-PC)',
+      challengeNonce: bytesToBase64(randomBytes(32)),
+      ttlSec: 60,
+      actionEnvelope: {
+        v: 2,
+        alg: 'X25519-REMOTE-LOGIN-V2',
+        winPubKeyB64: bytesToBase64(randomBytes(32)),
+        hmacSig: bytesToBase64(randomBytes(32)),
+      },
+    });
+    const createResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/approval/create', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/approval/create', createBody, token),
+        body: createBody,
+      }),
+      env,
+      ctx,
+    );
+    expect(createResp.status).toBe(201);
+    const { requestId } = (await createResp.json()) as { requestId: string };
+
+    const preChResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/auth/challenge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email }),
+      }),
+      env,
+      ctx,
+    );
+    expect(preChResp.status).toBe(200);
+    const { challenge } = (await preChResp.json()) as { challenge: string };
+
+    // Trigger duress lockout via /api/security/report
+    const reportBody = JSON.stringify({
+      eventType: 'duress_triggered',
+      deviceName: 'Windows-Duress',
+      detail: 'Duress password entered',
+    });
+    const reportResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/security/report', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/security/report', reportBody, token),
+        body: reportBody,
+      }),
+      env,
+      ctx,
+    );
+    expect(reportResp.status).toBe(200);
+    expect(await reportResp.json()).toEqual({ ok: true });
+
+    // Existing session token must be revoked because session_version was incremented atomically
+    const pullBody = JSON.stringify({ since: 0 });
+    const revokedPullResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/sync/pull', {
+        method: 'POST',
+        headers: signSyncRequest('POST', '/api/sync/pull', pullBody, token),
+        body: pullBody,
+      }),
+      env,
+      ctx,
+    );
+    expect(revokedPullResp.status).toBe(401);
+    expect(await revokedPullResp.json()).toEqual({
+      error: 'Session revoked by remote kill-switch',
+      revoked: true,
+    });
+
+    // Both challenge and verify endpoints must return 423 locked responses
+    const lockedChResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/auth/challenge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email }),
+      }),
+      env,
+      ctx,
+    );
+    expect(lockedChResp.status).toBe(423);
+
+    const lockedVerResp = await worker.fetch(
+      new Request('https://sync.aegis.example/api/auth/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email,
+          signature: signAuthChallenge(mk.authEd25519Seed, email, challenge),
+        }),
+      }),
+      env,
+      ctx,
+    );
+    expect(lockedVerResp.status).toBe(423);
+
+    // Verify D1 state: session_version incremented to 2, challenge deleted, pending approval denied
+    const userRow = await env.DB.prepare(
+      'SELECT session_version, login_locked, auth_locked_at FROM users WHERE email = ?',
+    )
+      .bind(email)
+      .first<{ session_version: number; login_locked: number; auth_locked_at: number | null }>();
+    expect(userRow?.session_version).toBe(2);
+    expect(userRow?.login_locked).toBe(1);
+    expect(typeof userRow?.auth_locked_at).toBe('number');
+
+    const chRow = await env.DB.prepare('SELECT email FROM auth_challenges WHERE email = ?')
+      .bind(email)
+      .first();
+    expect(chRow).toBeNull();
+
+    const approvalRow = await env.DB.prepare('SELECT status FROM approval_requests WHERE id = ?')
+      .bind(requestId)
+      .first<{ status: string }>();
+    expect(approvalRow?.status).toBe('denied');
+
+    mk.wipe();
+  });
 });

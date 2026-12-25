@@ -3,8 +3,7 @@ import { ed25519 } from '@noble/curves/ed25519';
 import { argon2id } from '@noble/hashes/argon2';
 import { blake3 } from '@noble/hashes/blake3';
 import { hkdf } from '@noble/hashes/hkdf';
-import { hmac } from '@noble/hashes/hmac';
-import { sha256, sha512 } from '@noble/hashes/sha2';
+import { sha512 } from '@noble/hashes/sha2';
 import {
   base64ToBytes,
   bytesToBase64,
@@ -234,18 +233,4 @@ export function verifyAuthChallenge(
   } catch {
     return false;
   }
-}
-
-export function signApprovalDecisionV2(
-  approvalMacKey: Uint8Array,
-  requestId: string,
-  challengeNonce: string,
-  decision: string,
-  actionDigest: string,
-  payloadDigest: string,
-): string {
-  const msg = utf8ToBytes(
-    `aegis-approval-v2|${requestId}|${challengeNonce}|${decision}|${actionDigest}|${payloadDigest}`,
-  );
-  return bytesToBase64(hmac(sha256, approvalMacKey, msg));
 }

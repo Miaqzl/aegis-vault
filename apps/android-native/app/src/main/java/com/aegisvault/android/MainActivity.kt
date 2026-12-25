@@ -64,6 +64,7 @@ import com.aegisvault.android.ui.TotpCountdownRing
 import com.aegisvault.android.ui.brandBadge
 import com.aegisvault.android.ui.m3Tokens
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -183,6 +184,109 @@ sealed class AndroidEditorTarget {
     data class EditAccount(val svc: AndroidServiceSummary, val accountId: String) : AndroidEditorTarget()
 }
 
+sealed class AndroidPendingConfirm {
+    data class AuthSwitchAccount(val accountEmail: String, val isLocalOnly: Boolean) : AndroidPendingConfirm()
+    data class SettingsSignOut(val accountEmail: String, val isLocalOnly: Boolean) : AndroidPendingConfirm()
+    data class DeleteSubAccount(
+        val serviceId: String,
+        val serviceTitle: String,
+        val accountId: String,
+        val accountLabel: String,
+        val decryptedObjJson: String,
+        val baseRevision: Long,
+    ) : AndroidPendingConfirm()
+    data class ShredService(
+        val serviceId: String,
+        val serviceTitle: String,
+        val baseRevision: Long,
+    ) : AndroidPendingConfirm()
+}
+
+data class PendingTrashUndo(
+    val serviceId: String,
+    val serviceTitle: String,
+    val decryptedObjJson: String,
+    val fallbackRevision: Long,
+)
+
+@Composable
+private fun DestructiveConfirmDialog(
+    confirm: AndroidPendingConfirm,
+    m3: M3Tokens,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    val (title, body, confirmLabel) = when (confirm) {
+        is AndroidPendingConfirm.AuthSwitchAccount -> {
+            val acct = confirm.accountEmail.ifBlank { "当前账号" }
+            val localWarn = if (confirm.isLocalOnly) {
+                "\n\n警告：当前未配置同步服务器，清除本地数据后将无法从云端恢复。"
+            } else {
+                ""
+            }
+            Triple(
+                "清除本机账号并切换？",
+                "当前绑定账号：$acct\n\n此操作将清除本机保存的账号信息、Android Keystore 硬件托管密钥与离线密文缓存。$localWarn",
+                "清除并切换",
+            )
+        }
+        is AndroidPendingConfirm.SettingsSignOut -> {
+            val acct = confirm.accountEmail.ifBlank { "当前账号" }
+            val localWarn = if (confirm.isLocalOnly) {
+                "\n\n警告：当前未配置同步服务器，退出并清除本地缓存可能导致数据丢失。"
+            } else {
+                ""
+            }
+            Triple(
+                "退出当前账号？",
+                "当前账号：$acct\n\n退出将擦除内存会话并彻底清除本机硬件密钥与离线密文缓存，下次需重新输入主密码与 Secret Key 登录。$localWarn",
+                "退出并清除",
+            )
+        }
+        is AndroidPendingConfirm.DeleteSubAccount -> {
+            Triple(
+                "删除该子账号？",
+                "服务：${confirm.serviceTitle}\n子账号：${confirm.accountLabel}\n\n删除后将同步并永久移除此子账号，无法撤销。",
+                "确认删除",
+            )
+        }
+        is AndroidPendingConfirm.ShredService -> {
+            Triple(
+                "彻底粉碎销毁条目？",
+                "服务：${confirm.serviceTitle}\n\n此操作将写入不可逆的粉碎墓碑并销毁密文，粉碎后无法恢复。",
+                "彻底粉碎",
+            )
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = m3.surfaceLow,
+        icon = {
+            Icon(Icons.Rounded.Warning, contentDescription = null, tint = m3.error)
+        },
+        title = {
+            Text(title, fontWeight = FontWeight.Bold, color = m3.text)
+        },
+        text = {
+            Text(body, fontSize = 13.sp, color = m3.textMuted, lineHeight = 19.sp)
+        },
+        dismissButton = {
+            FilledTonalButton(onClick = onDismiss) {
+                Text("取消", fontWeight = FontWeight.SemiBold)
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = onConfirm,
+                colors = ButtonDefaults.textButtonColors(contentColor = m3.error),
+            ) {
+                Text(confirmLabel, fontWeight = FontWeight.Bold)
+            }
+        },
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AegisAndroidM3App(
@@ -236,6 +340,9 @@ fun AegisAndroidM3App(
     var typeFilter by remember { mutableStateOf("all") } // all | login | card | note | fav | trash
     var detailSheetId by remember { mutableStateOf<String?>(null) }
     var editorTarget by remember { mutableStateOf<AndroidEditorTarget?>(null) }
+    var pendingConfirm by remember { mutableStateOf<AndroidPendingConfirm?>(null) }
+    var undoTrashState by remember { mutableStateOf<PendingTrashUndo?>(null) }
+    var trashSyncJob by remember { mutableStateOf<Job?>(null) }
 
     // Generator Pro state
     var genPassphraseMode by remember { mutableStateOf(false) }
@@ -293,6 +400,8 @@ fun AegisAndroidM3App(
             token = null
             detailSheetId = null
             editorTarget = null
+            pendingConfirm = null
+            undoTrashState = null
             usePasswordFallback = false
             hasSavedKeyRing = AndroidSecurity.hasKeyRingHardware(activity)
         }
@@ -326,6 +435,8 @@ fun AegisAndroidM3App(
         pendingApprovals = emptyList()
         detailSheetId = null
         editorTarget = null
+        pendingConfirm = null
+        undoTrashState = null
         offlineMode = false
         usePasswordFallback = true
         onKeyRingChanged(null)
@@ -379,11 +490,54 @@ fun AegisAndroidM3App(
         }
     }
 
-    // Auto-clear toast after 3s
-    LaunchedEffect(toastMsg) {
+    // Auto-clear toast after 5s when Undo action is available, otherwise 3s
+    LaunchedEffect(toastMsg, undoTrashState) {
         if (toastMsg != null) {
-            delay(3000)
+            delay(if (undoTrashState != null) 5000L else 3000L)
             toastMsg = null
+            undoTrashState = null
+        }
+    }
+
+    fun restoreTrashedService(undo: PendingTrashUndo) {
+        val currentRing = ring ?: return
+        val svcId = undo.serviceId
+        val prevServices = services
+        undoTrashState = null
+        services = services.map { if (it.id == svcId) it.copy(trashedAt = null) else it }
+        toastMsg = "已从回收站还原"
+        scope.launch {
+            try {
+                trashSyncJob?.join()
+                val latestRev = services.firstOrNull { it.id == svcId }?.revision ?: undo.fallbackRevision
+                val payloadStr = JSONObject(undo.decryptedObjJson).apply {
+                    put("trashedAt", JSONObject.NULL)
+                    put("updatedAt", System.currentTimeMillis())
+                }.toString()
+                val currentCursor = lastPullSince
+                val recs = withValidToken(currentRing) { client, t ->
+                    val env = AegisCrypto.encryptEnvelope(payloadStr, svcId, currentRing)
+                    client.pushEnvelope(t, svcId, env, latestRev, false)
+                    client.pullAllRecords(t, currentCursor)
+                }
+                val currentLocal = cachedRecords
+                val currentServices = services
+                val (merged, parsed, nextCursor) = withContext(Dispatchers.Default) {
+                    val mr = mergeAuthenticatedRecords(currentLocal, recs, currentRing)
+                    val nextC = maxOf(currentCursor, mr.maxAcceptedUpdatedAt)
+                    val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, currentRing)
+                    if (mr.hasChanges || nextC > currentCursor) {
+                        AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(currentRing), mr.records, nextC)
+                    }
+                    Triple(mr.records, p, nextC)
+                }
+                lastPullSince = nextCursor
+                cachedRecords = merged
+                services = parsed
+            } catch (e: Exception) {
+                services = prevServices
+                toastMsg = "还原同步失败：${e.message}"
+            }
         }
     }
 
@@ -866,13 +1020,10 @@ fun AegisAndroidM3App(
                     if (!isRegisterMode && (email.isNotBlank() || secretKey.isNotBlank())) {
                         Spacer(Modifier.height(4.dp))
                         TextButton(onClick = {
-                            AndroidSecurity.clearAccountData(activity)
-                            lastPullSince = 0L
-                            hasSavedKeyRing = false
-                            email = ""
-                            secretKey = ""
-                            masterPassword = ""
-                            toastMsg = "已清除本机保存的账号与硬件托管密钥"
+                            pendingConfirm = AndroidPendingConfirm.AuthSwitchAccount(
+                                accountEmail = email,
+                                isLocalOnly = serverUrl.isBlank(),
+                            )
                         }) {
                             Text("清除本机已存账号 / 切换账号", color = m3.error, fontSize = 12.sp)
                         }
@@ -912,6 +1063,24 @@ fun AegisAndroidM3App(
                 }
             }
             }
+        }
+        val authConfirm = pendingConfirm
+        if (authConfirm is AndroidPendingConfirm.AuthSwitchAccount) {
+            DestructiveConfirmDialog(
+                confirm = authConfirm,
+                m3 = m3,
+                onDismiss = { pendingConfirm = null },
+                onConfirm = {
+                    pendingConfirm = null
+                    AndroidSecurity.clearAccountData(activity)
+                    lastPullSince = 0L
+                    hasSavedKeyRing = false
+                    email = ""
+                    secretKey = ""
+                    masterPassword = ""
+                    toastMsg = "已清除本机保存的账号与硬件托管密钥"
+                },
+            )
         }
         return
     }
@@ -2117,20 +2286,10 @@ fun AegisAndroidM3App(
                             }
                             Button(
                                 onClick = {
-                                    ring?.wipe()
-                                    ring = null
-                                    token = null
-                                    services = emptyList()
-                                    pendingApprovals = emptyList()
-                                    email = ""
-                                    secretKey = ""
-                                    masterPassword = ""
-                                    AndroidSecurity.clearAccountData(activity)
-                                    lastPullSince = 0L
-                                    hasSavedKeyRing = false
-                                    usePasswordFallback = true
-                                    onKeyRingChanged(null)
-                                    toastMsg = "已退出当前账号并彻底清除本机密钥与离线缓存"
+                                    pendingConfirm = AndroidPendingConfirm.SettingsSignOut(
+                                        accountEmail = email,
+                                        isLocalOnly = serverUrl.isBlank(),
+                                    )
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = m3.errorContainer, contentColor = m3.onErrorContainer),
                                 shape = RoundedCornerShape(999.dp),
@@ -2156,6 +2315,7 @@ fun AegisAndroidM3App(
 
             // Floating M3 Toast Snackbar
             if (toastMsg != null) {
+                val activeUndo = undoTrashState
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = Color(0xE81C1C1E),
@@ -2163,12 +2323,36 @@ fun AegisAndroidM3App(
                         .align(Alignment.BottomCenter)
                         .padding(bottom = 16.dp, start = 20.dp, end = 20.dp),
                 ) {
-                    Text(
-                        toastMsg!!,
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(
+                            start = 16.dp,
+                            end = if (activeUndo != null) 8.dp else 16.dp,
+                            top = if (activeUndo != null) 4.dp else 9.dp,
+                            bottom = if (activeUndo != null) 4.dp else 9.dp,
+                        ),
+                    ) {
+                        Text(
+                            toastMsg!!,
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (activeUndo != null) {
+                            Spacer(Modifier.width(8.dp))
+                            TextButton(
+                                onClick = { restoreTrashedService(activeUndo) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    "撤销",
+                                    color = Color(0xFF93C5FD),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2306,38 +2490,44 @@ fun AegisAndroidM3App(
                             val now = System.currentTimeMillis()
                             val svcId = activeDetailSvc.id
                             val baseRev = activeDetailSvc.revision
-                            val nextObj = JSONObject(obj.toString())
-                            val arr = nextObj.optJSONArray("accounts")
+                            val arr = obj.optJSONArray("accounts")
                             val delId = accObj?.optString("id", "") ?: ""
                             val deletingSingleSub = arr != null && arr.length() > 1 && delId.isNotEmpty()
-                            if (deletingSingleSub && arr != null) {
-                                val keep = JSONArray()
-                                for (i in 0 until arr.length()) {
-                                    val a = arr.getJSONObject(i)
-                                    if (a.optString("id", "") != delId) keep.put(a)
-                                }
-                                nextObj.put("accounts", keep)
-                            } else {
-                                nextObj.put("trashedAt", now)
+                            if (deletingSingleSub) {
+                                val accLabel = accObj?.optString("label", "")
+                                    ?.ifBlank { accObj.optString("username", "") }
+                                    ?.ifBlank { "#${selAccIdx + 1}" }
+                                    ?: "#${selAccIdx + 1}"
+                                pendingConfirm = AndroidPendingConfirm.DeleteSubAccount(
+                                    serviceId = svcId,
+                                    serviceTitle = activeDetailSvc.title,
+                                    accountId = delId,
+                                    accountLabel = accLabel,
+                                    decryptedObjJson = obj.toString(),
+                                    baseRevision = baseRev,
+                                )
+                                return@IconButton
                             }
-                            nextObj.put("updatedAt", now)
+
+                            val nextObj = JSONObject(obj.toString()).apply {
+                                put("trashedAt", now)
+                                put("updatedAt", now)
+                            }
                             val payloadStr = nextObj.toString()
                             val prevServices = services
 
-                            // 0ms Optimistic UI update — closes sheet & hides deleted item INSTANTLY!
-                            if (deletingSingleSub) {
-                                selAccIdx = 0
-                                services = services.map {
-                                    if (it.id == svcId) it.copy(accounts = it.accounts.filterNot { a -> a.id == delId }) else it
-                                }
-                                toastMsg = "已删除该子账号"
-                            } else {
-                                detailSheetId = null
-                                services = services.map { if (it.id == svcId) it.copy(trashedAt = now) else it }
-                                toastMsg = "已移入回收站"
-                            }
+                            // 0ms Optimistic UI update — closes sheet & shows timed Undo snackbar!
+                            detailSheetId = null
+                            services = services.map { if (it.id == svcId) it.copy(trashedAt = now) else it }
+                            undoTrashState = PendingTrashUndo(
+                                serviceId = svcId,
+                                serviceTitle = activeDetailSvc.title,
+                                decryptedObjJson = obj.toString(),
+                                fallbackRevision = baseRev,
+                            )
+                            toastMsg = "已将「${activeDetailSvc.title}」移入回收站"
 
-                            scope.launch {
+                            trashSyncJob = scope.launch {
                                 try {
                                     val currentCursor = lastPullSince
                                     val recs = withValidToken(currentRing) { client, t ->
@@ -2361,6 +2551,7 @@ fun AegisAndroidM3App(
                                     services = parsed
                                 } catch (e: Exception) {
                                     services = prevServices
+                                    undoTrashState = null
                                     toastMsg = "删除同步失败：${e.message}"
                                 }
                             }
@@ -2434,41 +2625,11 @@ fun AegisAndroidM3App(
                                 }
                                 Button(
                                     onClick = {
-                                        val svcId = activeDetailSvc.id
-                                        val baseRev = activeDetailSvc.revision
-                                        val prevServices = services
-                                        // 0ms Optimistic UI update!
-                                        detailSheetId = null
-                                        services = services.filterNot { it.id == svcId }
-                                        toastMsg = "已彻底粉碎销毁该条目"
-                                        scope.launch {
-                                            try {
-                                                val currentCursor = lastPullSince
-                                                val recs = withValidToken(currentRing) { client, t ->
-                                                    val shredPayload = """{"deleted":true,"shreddedAt":${System.currentTimeMillis()}}"""
-                                                    val shredEnv = AegisCrypto.encryptEnvelope(shredPayload, svcId, currentRing)
-                                                    client.pushEnvelope(t, svcId, shredEnv, baseRev, true)
-                                                    client.pullAllRecords(t, currentCursor)
-                                                }
-                                                val currentLocal = cachedRecords
-                                                val currentServices = services
-                                                val (merged, parsed, nextCursor) = withContext(Dispatchers.Default) {
-                                                    val mr = mergeAuthenticatedRecords(currentLocal, recs, currentRing)
-                                                    val nextC = maxOf(currentCursor, mr.maxAcceptedUpdatedAt)
-                                                    val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, currentRing)
-                                                    if (mr.hasChanges || nextC > currentCursor) {
-                                                        AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(currentRing), mr.records, nextC)
-                                                    }
-                                                    Triple(mr.records, p, nextC)
-                                                }
-                                                lastPullSince = nextCursor
-                                                cachedRecords = merged
-                                                services = parsed
-                                            } catch (e: Exception) {
-                                                services = prevServices
-                                                toastMsg = "粉碎同步失败：${e.message}"
-                                            }
-                                        }
+                                        pendingConfirm = AndroidPendingConfirm.ShredService(
+                                            serviceId = activeDetailSvc.id,
+                                            serviceTitle = activeDetailSvc.title,
+                                            baseRevision = activeDetailSvc.revision,
+                                        )
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = m3.error, contentColor = Color.White),
                                     shape = RoundedCornerShape(999.dp),
@@ -3042,5 +3203,131 @@ fun AegisAndroidM3App(
                 }
             }
         }
+    }
+
+    // ===== WORKSPACE DESTRUCTIVE CONFIRMATION DIALOG =====
+    val activeConfirm = pendingConfirm
+    if (activeConfirm != null) {
+        DestructiveConfirmDialog(
+            confirm = activeConfirm,
+            m3 = m3,
+            onDismiss = { pendingConfirm = null },
+            onConfirm = {
+                pendingConfirm = null
+                when (activeConfirm) {
+                    is AndroidPendingConfirm.SettingsSignOut -> {
+                        ring?.wipe()
+                        ring = null
+                        token = null
+                        services = emptyList()
+                        pendingApprovals = emptyList()
+                        detailSheetId = null
+                        editorTarget = null
+                        undoTrashState = null
+                        email = ""
+                        secretKey = ""
+                        masterPassword = ""
+                        AndroidSecurity.clearAccountData(activity)
+                        lastPullSince = 0L
+                        hasSavedKeyRing = false
+                        usePasswordFallback = true
+                        onKeyRingChanged(null)
+                        toastMsg = "已退出当前账号并彻底清除本机密钥与离线缓存"
+                    }
+                    is AndroidPendingConfirm.DeleteSubAccount -> {
+                        val currentRing = ring ?: return@DestructiveConfirmDialog
+                        val now = System.currentTimeMillis()
+                        val svcId = activeConfirm.serviceId
+                        val delId = activeConfirm.accountId
+                        val baseRev = activeConfirm.baseRevision
+                        val nextObj = JSONObject(activeConfirm.decryptedObjJson)
+                        val arr = nextObj.optJSONArray("accounts")
+                        if (arr != null) {
+                            val keep = JSONArray()
+                            for (i in 0 until arr.length()) {
+                                val a = arr.getJSONObject(i)
+                                if (a.optString("id", "") != delId) keep.put(a)
+                            }
+                            nextObj.put("accounts", keep)
+                        }
+                        nextObj.put("updatedAt", now)
+                        val payloadStr = nextObj.toString()
+                        val prevServices = services
+
+                        services = services.map {
+                            if (it.id == svcId) it.copy(accounts = it.accounts.filterNot { a -> a.id == delId }) else it
+                        }
+                        toastMsg = "已删除该子账号"
+
+                        scope.launch {
+                            try {
+                                val currentCursor = lastPullSince
+                                val recs = withValidToken(currentRing) { client, t ->
+                                    val env = AegisCrypto.encryptEnvelope(payloadStr, svcId, currentRing)
+                                    client.pushEnvelope(t, svcId, env, baseRev, false)
+                                    client.pullAllRecords(t, currentCursor)
+                                }
+                                val currentLocal = cachedRecords
+                                val currentServices = services
+                                val (merged, parsed, nextCursor) = withContext(Dispatchers.Default) {
+                                    val mr = mergeAuthenticatedRecords(currentLocal, recs, currentRing)
+                                    val nextC = maxOf(currentCursor, mr.maxAcceptedUpdatedAt)
+                                    val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, currentRing)
+                                    if (mr.hasChanges || nextC > currentCursor) {
+                                        AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(currentRing), mr.records, nextC)
+                                    }
+                                    Triple(mr.records, p, nextC)
+                                }
+                                lastPullSince = nextCursor
+                                cachedRecords = merged
+                                services = parsed
+                            } catch (e: Exception) {
+                                services = prevServices
+                                toastMsg = "删除同步失败：${e.message}"
+                            }
+                        }
+                    }
+                    is AndroidPendingConfirm.ShredService -> {
+                        val currentRing = ring ?: return@DestructiveConfirmDialog
+                        val svcId = activeConfirm.serviceId
+                        val baseRev = activeConfirm.baseRevision
+                        val prevServices = services
+                        detailSheetId = null
+                        services = services.filterNot { it.id == svcId }
+                        toastMsg = "已彻底粉碎销毁该条目"
+
+                        scope.launch {
+                            try {
+                                val currentCursor = lastPullSince
+                                val recs = withValidToken(currentRing) { client, t ->
+                                    val shredPayload = """{"deleted":true,"shreddedAt":${System.currentTimeMillis()}}"""
+                                    val shredEnv = AegisCrypto.encryptEnvelope(shredPayload, svcId, currentRing)
+                                    client.pushEnvelope(t, svcId, shredEnv, baseRev, true)
+                                    client.pullAllRecords(t, currentCursor)
+                                }
+                                val currentLocal = cachedRecords
+                                val currentServices = services
+                                val (merged, parsed, nextCursor) = withContext(Dispatchers.Default) {
+                                    val mr = mergeAuthenticatedRecords(currentLocal, recs, currentRing)
+                                    val nextC = maxOf(currentCursor, mr.maxAcceptedUpdatedAt)
+                                    val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, currentRing)
+                                    if (mr.hasChanges || nextC > currentCursor) {
+                                        AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(currentRing), mr.records, nextC)
+                                    }
+                                    Triple(mr.records, p, nextC)
+                                }
+                                lastPullSince = nextCursor
+                                cachedRecords = merged
+                                services = parsed
+                            } catch (e: Exception) {
+                                services = prevServices
+                                toastMsg = "粉碎同步失败：${e.message}"
+                            }
+                        }
+                    }
+                    is AndroidPendingConfirm.AuthSwitchAccount -> Unit
+                }
+            },
+        )
     }
 }
