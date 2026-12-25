@@ -560,6 +560,73 @@ fun AegisAndroidM3App(
         }
     }
 
+    /** Merges pulled cloud records, patches summaries when changed, persists offline cache, and updates UI state. */
+    suspend fun applyPulledRecords(
+        remoteRecords: List<CloudVaultRecord>,
+        activeRing: DerivedKeyRing,
+        baseCursor: Long,
+        skipWhenUnchanged: Boolean = false,
+    ): List<AndroidServiceSummary> {
+        if (skipWhenUnchanged && remoteRecords.isEmpty()) return services
+        val currentLocal = cachedRecords
+        val currentServices = services
+        val (merged, parsed, nextCursor) = withContext(Dispatchers.Default) {
+            val mergeResult = mergeAuthenticatedRecords(currentLocal, remoteRecords, activeRing)
+            val nextC = maxOf(baseCursor, mergeResult.maxAcceptedUpdatedAt)
+            val patched = if (mergeResult.hasChanges) {
+                patchSummaries(
+                    currentServices,
+                    mergeResult.records,
+                    mergeResult.changedItemIds,
+                    activeRing,
+                )
+            } else {
+                null
+            }
+            if (mergeResult.hasChanges || nextC > baseCursor) {
+                val canary = AegisCrypto.createCanary(activeRing)
+                AndroidSecurity.saveOfflineCache(
+                    activity,
+                    email,
+                    saltB64,
+                    wrappedVaultKey,
+                    canary,
+                    mergeResult.records,
+                    nextC,
+                )
+            }
+            Triple(mergeResult.records, patched, nextC)
+        }
+        lastPullSince = nextCursor
+        if (parsed != null) {
+            cachedRecords = merged
+            services = parsed
+            return parsed
+        }
+        if (!skipWhenUnchanged) {
+            cachedRecords = merged
+            services = currentServices
+        }
+        return currentServices
+    }
+
+    /** Encrypts and pushes a vault item mutation, pulls the incremental delta, and applies merged state + offline cache. */
+    suspend fun pushAndSyncItem(
+        activeRing: DerivedKeyRing,
+        itemId: String,
+        payloadJson: String,
+        baseRevision: Long,
+        deleted: Boolean = false,
+    ): List<AndroidServiceSummary> {
+        val currentCursor = lastPullSince
+        val recs = withValidToken(activeRing) { client, t ->
+            val env = AegisCrypto.encryptEnvelope(payloadJson, itemId, activeRing)
+            client.pushEnvelope(t, itemId, env, baseRevision, deleted)
+            client.pullAllRecords(t, currentCursor)
+        }
+        return applyPulledRecords(recs, activeRing, currentCursor)
+    }
+
     // Live 1s ticker for clipboard countdown & TOTP refresh
     var tickSec by remember { mutableLongStateOf(0L) }
     LaunchedEffect(Unit) {
@@ -674,34 +741,7 @@ fun AegisAndroidM3App(
                 val remoteRecs = withContext(Dispatchers.IO) { client.pullAllRecords(activeTok, currentCursor) }
                 offlineMode = false
                 lastSyncAtMs = System.currentTimeMillis()
-                if (remoteRecs.isNotEmpty()) {
-                    val currentLocal = cachedRecords
-                    val currentServices = services
-                    val computed = withContext(Dispatchers.Default) {
-                        val mergeResult = mergeAuthenticatedRecords(currentLocal, remoteRecs, r)
-                        val nextCursor = maxOf(currentCursor, mergeResult.maxAcceptedUpdatedAt)
-                        val parsed = if (mergeResult.hasChanges) {
-                            patchSummaries(
-                                currentServices,
-                                mergeResult.records,
-                                mergeResult.changedItemIds,
-                                r,
-                            )
-                        } else {
-                            null
-                        }
-                        if (mergeResult.hasChanges || nextCursor > currentCursor) {
-                            val canary = AegisCrypto.createCanary(r)
-                            AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, canary, mergeResult.records, nextCursor)
-                        }
-                        Triple(mergeResult.records, parsed, nextCursor)
-                    }
-                    lastPullSince = computed.third
-                    if (computed.second != null) {
-                        cachedRecords = computed.first
-                        services = computed.second!!
-                    }
-                }
+                applyPulledRecords(remoteRecs, r, currentCursor, skipWhenUnchanged = true)
             } catch (_: SessionRevokedException) {
                 lockVaultOnRevocation()
                 return@LaunchedEffect
@@ -1533,20 +1573,7 @@ fun AegisAndroidM3App(
                                                 }
                                                 offlineMode = false
                                                 lastSyncAtMs = System.currentTimeMillis()
-                                                val currentLocal = cachedRecords
-                                                val currentServices = services
-                                                val (merged, parsed, nextCursor) = withContext(Dispatchers.Default) {
-                                                    val mr = mergeAuthenticatedRecords(currentLocal, recs, r)
-                                                    val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, r)
-                                                    val cursor = mr.maxAcceptedUpdatedAt
-                                                    if (mr.hasChanges || cursor > 0L) {
-                                                        AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(r), mr.records, cursor)
-                                                    }
-                                                    Triple(mr.records, p, cursor)
-                                                }
-                                                lastPullSince = nextCursor
-                                                cachedRecords = merged
-                                                services = parsed
+                                                val parsed = applyPulledRecords(recs, r, 0L)
                                                 toastMsg = "已从服务器同步 ${parsed.size} 条加密记录"
                                             } catch (e: Exception) {
                                                 offlineMode = true
@@ -3143,26 +3170,7 @@ fun AegisAndroidM3App(
                         toastMsg = if (nextFav) "已加入星标" else "已取消星标"
                         scope.launch {
                             try {
-                                val currentCursor = lastPullSince
-                                val recs = withValidToken(currentRing) { client, t ->
-                                    val env = AegisCrypto.encryptEnvelope(payloadStr, svcId, currentRing)
-                                    client.pushEnvelope(t, svcId, env, baseRev, false)
-                                    client.pullAllRecords(t, currentCursor)
-                                }
-                                val currentLocal = cachedRecords
-                                val currentServices = services
-                                val (merged, parsed, nextCursor) = withContext(Dispatchers.Default) {
-                                    val mr = mergeAuthenticatedRecords(currentLocal, recs, currentRing)
-                                    val nextC = maxOf(currentCursor, mr.maxAcceptedUpdatedAt)
-                                    val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, currentRing)
-                                    if (mr.hasChanges || nextC > currentCursor) {
-                                        AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(currentRing), mr.records, nextC)
-                                    }
-                                    Triple(mr.records, p, nextC)
-                                }
-                                lastPullSince = nextCursor
-                                cachedRecords = merged
-                                services = parsed
+                                pushAndSyncItem(currentRing, svcId, payloadStr, baseRev, deleted = false)
                             } catch (e: Exception) {
                                 services = prevServices
                                 toastMsg = "同步失败：${e.message}"
@@ -3220,26 +3228,7 @@ fun AegisAndroidM3App(
 
                             trashSyncJob = scope.launch {
                                 try {
-                                    val currentCursor = lastPullSince
-                                    val recs = withValidToken(currentRing) { client, t ->
-                                        val env = AegisCrypto.encryptEnvelope(payloadStr, svcId, currentRing)
-                                        client.pushEnvelope(t, svcId, env, baseRev, false)
-                                        client.pullAllRecords(t, currentCursor)
-                                    }
-                                    val currentLocal = cachedRecords
-                                    val currentServices = services
-                                    val (merged, parsed, nextCursor) = withContext(Dispatchers.Default) {
-                                        val mr = mergeAuthenticatedRecords(currentLocal, recs, currentRing)
-                                        val nextC = maxOf(currentCursor, mr.maxAcceptedUpdatedAt)
-                                        val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, currentRing)
-                                        if (mr.hasChanges || nextC > currentCursor) {
-                                            AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(currentRing), mr.records, nextC)
-                                        }
-                                        Triple(mr.records, p, nextC)
-                                    }
-                                    lastPullSince = nextCursor
-                                    cachedRecords = merged
-                                    services = parsed
+                                    pushAndSyncItem(currentRing, svcId, payloadStr, baseRev, deleted = false)
                                 } catch (e: Exception) {
                                     services = prevServices
                                     undoTrashState = null
@@ -3283,26 +3272,7 @@ fun AegisAndroidM3App(
                                         toastMsg = "已从回收站还原"
                                         scope.launch {
                                             try {
-                                                val currentCursor = lastPullSince
-                                                val recs = withValidToken(currentRing) { client, t ->
-                                                    val env = AegisCrypto.encryptEnvelope(payloadStr, svcId, currentRing)
-                                                    client.pushEnvelope(t, svcId, env, baseRev, false)
-                                                    client.pullAllRecords(t, currentCursor)
-                                                }
-                                                val currentLocal = cachedRecords
-                                                val currentServices = services
-                                                val (merged, parsed, nextCursor) = withContext(Dispatchers.Default) {
-                                                    val mr = mergeAuthenticatedRecords(currentLocal, recs, currentRing)
-                                                    val nextC = maxOf(currentCursor, mr.maxAcceptedUpdatedAt)
-                                                    val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, currentRing)
-                                                    if (mr.hasChanges || nextC > currentCursor) {
-                                                        AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(currentRing), mr.records, nextC)
-                                                    }
-                                                    Triple(mr.records, p, nextC)
-                                                }
-                                                lastPullSince = nextCursor
-                                                cachedRecords = merged
-                                                services = parsed
+                                                pushAndSyncItem(currentRing, svcId, payloadStr, baseRev, deleted = false)
                                             } catch (e: Exception) {
                                                 services = prevServices
                                                 toastMsg = "还原同步失败：${e.message}"
@@ -3827,26 +3797,7 @@ fun AegisAndroidM3App(
                                     .put("accounts", nextAccounts)
                                     .put("updatedAt", now)
 
-                                val currentCursor = lastPullSince
-                                val recs = withValidToken(currentRing) { client, t ->
-                                    val encrypted = AegisCrypto.encryptEnvelope(svcJson.toString(), svcId, currentRing)
-                                    client.pushEnvelope(t, svcId, encrypted, baseRev, false)
-                                    client.pullAllRecords(t, currentCursor)
-                                }
-                                val currentLocal = cachedRecords
-                                val currentServices = services
-                                val (merged, parsed, nextCursor) = withContext(Dispatchers.Default) {
-                                    val mr = mergeAuthenticatedRecords(currentLocal, recs, currentRing)
-                                    val nextC = maxOf(currentCursor, mr.maxAcceptedUpdatedAt)
-                                    val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, currentRing)
-                                    if (mr.hasChanges || nextC > currentCursor) {
-                                        AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(currentRing), mr.records, nextC)
-                                    }
-                                    Triple(mr.records, p, nextC)
-                                }
-                                lastPullSince = nextCursor
-                                cachedRecords = merged
-                                services = parsed
+                                pushAndSyncItem(currentRing, svcId, svcJson.toString(), baseRev, deleted = false)
                                 editorTarget = null
                                 toastMsg = "已三层加密保存并同步至双端！"
                             } catch (ce: SyncConflictException) {
@@ -3862,20 +3813,7 @@ fun AegisAndroidM3App(
                                             delta
                                         }
                                     }
-                                    val currentLocal = cachedRecords
-                                    val currentServices = services
-                                    val (merged, parsed, nextCursor) = withContext(Dispatchers.Default) {
-                                        val mr = mergeAuthenticatedRecords(currentLocal, latest, currentRing)
-                                        val nextC = maxOf(currentCursor, mr.maxAcceptedUpdatedAt)
-                                        val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, currentRing)
-                                        if (mr.hasChanges || nextC > currentCursor) {
-                                            AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(currentRing), mr.records, nextC)
-                                        }
-                                        Triple(mr.records, p, nextC)
-                                    }
-                                    lastPullSince = nextCursor
-                                    cachedRecords = merged
-                                    services = parsed
+                                    applyPulledRecords(latest, currentRing, currentCursor)
                                 } catch (_: Exception) {}
                                 editorTarget = null
                                 toastMsg = ce.message ?: "检测到其他设备刚刚修改了该条目，已为您刷新最新版本，请核对后再保存"
