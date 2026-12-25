@@ -1,7 +1,8 @@
 import { xchacha20poly1305 } from '@noble/ciphers/chacha';
-import { gcm } from '@noble/ciphers/aes';
-import { customMixDecrypt, customMixEncrypt } from './custom-layer.js';
-import type { DerivedKeyRing } from './kdf.js';
+import { gcmsiv } from '@noble/ciphers/aes';
+import { hkdf } from '@noble/hashes/hkdf';
+import { sha512 } from '@noble/hashes/sha512';
+import type { VaultKeyRing } from './kdf.js';
 import {
   base64ToBytes,
   bytesToBase64,
@@ -12,102 +13,125 @@ import {
 } from './utils.js';
 
 export interface EncryptedEnvelope {
-  /** Schema & cipher suite version */
-  v: 1;
-  /** Algorithm descriptor */
-  alg: 'XCHACHA20P1305+CUSTOMMIX+AES256GCM';
-  /** Unique vault item ID (bound into AAD to prevent swapping attacks) */
+  /** Schema & cipher suite version (pure v2) */
+  v: 2;
+  /** Standard dual-AEAD cascade algorithm descriptor */
+  alg: 'XCHACHA20P1305+AES256GCMSIV';
+  /** Unique vault item ID (bound into per-item HKDF salt & both AAD layers) */
   itemId: string;
   /** 24-byte nonce for inner XChaCha20-Poly1305 */
   innerNonce: string;
-  /** 24-byte random tweak for middle CustomMix layer */
-  customTweak: string;
-  /** 12-byte nonce for outer AES-256-GCM */
+  /** 12-byte nonce for outer AES-256-GCM-SIV (RFC 8452) */
   outerNonce: string;
-  /** Final base64 ciphertext */
+  /** Final base64 ciphertext (>= 32 bytes: 16B inner Poly1305 tag + 16B outer GCM-SIV tag) */
   ciphertext: string;
 }
 
+function deriveItemKeys(vaultKey: Uint8Array, itemId: string): { innerKey: Uint8Array; outerKey: Uint8Array } {
+  const itemSalt = utf8ToBytes(itemId);
+  const innerKey = hkdf(sha512, vaultKey, itemSalt, utf8ToBytes('aegis-vault:v2:item-xchacha'), 32);
+  const outerKey = hkdf(sha512, vaultKey, itemSalt, utf8ToBytes('aegis-vault:v2:item-aes-gcm-siv'), 32);
+  return { innerKey, outerKey };
+}
+
 function buildAAD(itemId: string, layer: 'inner' | 'outer', extra: string): Uint8Array {
-  return utf8ToBytes(`aegis-envelope:v1:${layer}:${itemId}:${extra}`);
+  return utf8ToBytes(`aegis-envelope:v2:${layer}:${itemId}:${extra}`);
 }
 
 /**
- * Encrypts a UTF-8 JSON payload using 3-layer cascaded encryption:
- * Layer 1 (Inner): XChaCha20-Poly1305
- * Layer 2 (Middle): CustomMix (Dynamic S-Box + 4-round Feistel + BLAKE3 whitening)
- * Layer 3 (Outer): AES-256-GCM
+ * Encrypts a UTF-8 JSON payload using AegisVault v2 pure-standard dual-AEAD cascade:
+ * Layer 1 (Inner): XChaCha20-Poly1305 (24-byte nonce)
+ * Layer 2 (Outer): AES-256-GCM-SIV (RFC 8452, 12-byte nonce, nonce-misuse resistant)
  */
 export function encryptEnvelope<T>(
   payload: T,
   itemId: string,
-  keys: Pick<DerivedKeyRing, 'innerKey' | 'customKey' | 'outerKey'>
+  keys: Pick<VaultKeyRing, 'vaultKey'>
 ): EncryptedEnvelope {
+  if (!itemId) throw new Error('itemId is required');
+  const { innerKey, outerKey } = deriveItemKeys(keys.vaultKey, itemId);
   const plaintext = utf8ToBytes(JSON.stringify(payload));
   const innerNonce = randomBytes(24);
-  const customTweak = randomBytes(24);
   const outerNonce = randomBytes(12);
+  const innerNonceB64 = bytesToBase64(innerNonce);
+  const outerNonceB64 = bytesToBase64(outerNonce);
 
-  const innerAAD = buildAAD(itemId, 'inner', bytesToBase64(innerNonce));
-  const layer1 = xchacha20poly1305(keys.innerKey, innerNonce, innerAAD).encrypt(plaintext);
+  const innerAAD = buildAAD(itemId, 'inner', innerNonceB64);
+  const layer1 = xchacha20poly1305(innerKey, innerNonce, innerAAD).encrypt(plaintext);
 
-  const layer2 = customMixEncrypt(layer1, keys.customKey, customTweak);
+  const outerAAD = buildAAD(itemId, 'outer', `${innerNonceB64}.${outerNonceB64}`);
+  const layer2 = gcmsiv(outerKey, outerNonce, outerAAD).encrypt(layer1);
 
-  const outerAAD = buildAAD(
-    itemId,
-    'outer',
-    `${bytesToBase64(innerNonce)}.${bytesToBase64(customTweak)}.${bytesToBase64(outerNonce)}`
-  );
-  const layer3 = gcm(keys.outerKey, outerNonce, outerAAD).encrypt(layer2);
-
-  zeroize(plaintext, layer1, layer2);
+  zeroize(innerKey, outerKey, plaintext, layer1);
 
   return {
-    v: 1,
-    alg: 'XCHACHA20P1305+CUSTOMMIX+AES256GCM',
+    v: 2,
+    alg: 'XCHACHA20P1305+AES256GCMSIV',
     itemId,
-    innerNonce: bytesToBase64(innerNonce),
-    customTweak: bytesToBase64(customTweak),
-    outerNonce: bytesToBase64(outerNonce),
-    ciphertext: bytesToBase64(layer3),
+    innerNonce: innerNonceB64,
+    outerNonce: outerNonceB64,
+    ciphertext: bytesToBase64(layer2),
   };
 }
 
 /**
- * Decrypts and authenticates a 3-layer cascaded envelope locally in memory.
- * Throws if any bit of the ciphertext, nonces, or itemId AAD was tampered with.
+ * Decrypts and authenticates a v2 dual-AEAD envelope locally in memory.
+ * Strictly validates canonical Base64, exact byte lengths, and expectedItemId binding,
+ * returning a unified error to prevent layer-distinguishing oracles.
  */
 export function decryptEnvelope<T>(
   envelope: EncryptedEnvelope,
-  keys: Pick<DerivedKeyRing, 'innerKey' | 'customKey' | 'outerKey'>,
+  keys: Pick<VaultKeyRing, 'vaultKey'>,
   expectedItemId?: string
 ): T {
-  if (envelope.v !== 1 || envelope.alg !== 'XCHACHA20P1305+CUSTOMMIX+AES256GCM') {
-    throw new Error(`Unsupported envelope version or algorithm: ${envelope.v}/${envelope.alg}`);
-  }
-  if (expectedItemId !== undefined && (!expectedItemId || envelope.itemId !== expectedItemId)) {
-    throw new Error('Envelope itemId mismatch');
-  }
+  const UNIFIED_ERR = 'Decryption authentication failed';
   const boundItemId = expectedItemId ?? envelope.itemId;
+  if (
+    envelope.v !== 2 ||
+    envelope.alg !== 'XCHACHA20P1305+AES256GCMSIV' ||
+    !boundItemId ||
+    envelope.itemId !== boundItemId
+  ) {
+    throw new Error(UNIFIED_ERR);
+  }
 
-  const innerNonce = base64ToBytes(envelope.innerNonce);
-  const customTweak = base64ToBytes(envelope.customTweak);
-  const outerNonce = base64ToBytes(envelope.outerNonce);
-  const layer3 = base64ToBytes(envelope.ciphertext);
+  let innerNonce: Uint8Array;
+  let outerNonce: Uint8Array;
+  let layer2: Uint8Array;
+  try {
+    innerNonce = base64ToBytes(envelope.innerNonce);
+    outerNonce = base64ToBytes(envelope.outerNonce);
+    layer2 = base64ToBytes(envelope.ciphertext);
+  } catch {
+    throw new Error(UNIFIED_ERR);
+  }
 
-  const outerAAD = buildAAD(
-    boundItemId,
-    'outer',
-    `${envelope.innerNonce}.${envelope.customTweak}.${envelope.outerNonce}`
-  );
-  const layer2 = gcm(keys.outerKey, outerNonce, outerAAD).decrypt(layer3);
+  if (
+    innerNonce.length !== 24 ||
+    outerNonce.length !== 12 ||
+    layer2.length < 32 ||
+    bytesToBase64(innerNonce) !== envelope.innerNonce ||
+    bytesToBase64(outerNonce) !== envelope.outerNonce ||
+    bytesToBase64(layer2) !== envelope.ciphertext
+  ) {
+    throw new Error(UNIFIED_ERR);
+  }
 
-  const layer1 = customMixDecrypt(layer2, keys.customKey, customTweak);
+  const { innerKey, outerKey } = deriveItemKeys(keys.vaultKey, boundItemId);
+  let layer1: Uint8Array | null = null;
+  let plaintext: Uint8Array | null = null;
+  try {
+    const outerAAD = buildAAD(boundItemId, 'outer', `${envelope.innerNonce}.${envelope.outerNonce}`);
+    layer1 = gcmsiv(outerKey, outerNonce, outerAAD).decrypt(layer2);
 
-  const innerAAD = buildAAD(boundItemId, 'inner', envelope.innerNonce);
-  const plaintext = xchacha20poly1305(keys.innerKey, innerNonce, innerAAD).decrypt(layer1);
+    const innerAAD = buildAAD(boundItemId, 'inner', envelope.innerNonce);
+    plaintext = xchacha20poly1305(innerKey, innerNonce, innerAAD).decrypt(layer1);
 
-  const json = bytesToUtf8(plaintext);
-  zeroize(layer2, layer1, plaintext);
-  return JSON.parse(json) as T;
+    const json = bytesToUtf8(plaintext);
+    return JSON.parse(json) as T;
+  } catch {
+    throw new Error(UNIFIED_ERR);
+  } finally {
+    zeroize(innerKey, outerKey, layer1, plaintext);
+  }
 }

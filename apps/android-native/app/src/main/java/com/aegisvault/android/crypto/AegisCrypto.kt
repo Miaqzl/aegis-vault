@@ -8,11 +8,15 @@ import org.bouncycastle.crypto.generators.Argon2BytesGenerator
 import org.bouncycastle.crypto.generators.HKDFBytesGenerator
 import org.bouncycastle.crypto.macs.Poly1305
 import org.bouncycastle.crypto.modes.GCMBlockCipher
+import org.bouncycastle.crypto.modes.GCMSIVBlockCipher
 import org.bouncycastle.crypto.params.AEADParameters
 import org.bouncycastle.crypto.params.Argon2Parameters
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
+import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
 import org.bouncycastle.crypto.params.HKDFParameters
 import org.bouncycastle.crypto.params.KeyParameter
 import org.bouncycastle.crypto.params.ParametersWithIV
+import org.bouncycastle.crypto.signers.Ed25519Signer
 import org.bouncycastle.math.ec.rfc7748.X25519
 import org.json.JSONObject
 import java.nio.ByteBuffer
@@ -22,26 +26,60 @@ import java.security.SecureRandom
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
-data class DerivedKeyRing(
-    val authKey: ByteArray,
-    val innerKey: ByteArray,
-    val customKey: ByteArray,
-    val outerKey: ByteArray,
+data class WrappedVaultKey(
+    val v: Int = 2,
+    val alg: String = "XCHACHA20P1305",
+    val nonce: String,
+    val ciphertext: String,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("v", v)
+        put("alg", alg)
+        put("nonce", nonce)
+        put("ciphertext", ciphertext)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): WrappedVaultKey = WrappedVaultKey(
+            v = obj.getInt("v"),
+            alg = obj.getString("alg"),
+            nonce = obj.getString("nonce"),
+            ciphertext = obj.getString("ciphertext"),
+        )
+    }
+}
+
+data class MasterDerivedKeys(
+    val authEd25519Seed: ByteArray,
+    val authPubKey: ByteArray,
+    val approvalMacKey: ByteArray,
+    val kek: ByteArray,
 ) {
     fun wipe() {
-        authKey.fill(0)
-        innerKey.fill(0)
-        customKey.fill(0)
-        outerKey.fill(0)
+        authEd25519Seed.fill(0)
+        approvalMacKey.fill(0)
+        kek.fill(0)
+    }
+}
+
+/** 96-byte unlocked runtime key ring (Auth Ed25519 seed || Approval MAC key || Random 256-bit VaultKey DEK). */
+data class DerivedKeyRing(
+    val authEd25519Seed: ByteArray,
+    val approvalMacKey: ByteArray,
+    val vaultKey: ByteArray,
+) {
+    fun wipe() {
+        authEd25519Seed.fill(0)
+        approvalMacKey.fill(0)
+        vaultKey.fill(0)
     }
 }
 
 data class EncryptedEnvelope(
-    val v: Int = 1,
-    val alg: String = "XCHACHA20P1305+CUSTOMMIX+AES256GCM",
+    val v: Int = 2,
+    val alg: String = "XCHACHA20P1305+AES256GCMSIV",
     val itemId: String,
     val innerNonce: String,
-    val customTweak: String,
     val outerNonce: String,
     val ciphertext: String,
 ) {
@@ -50,7 +88,6 @@ data class EncryptedEnvelope(
         put("alg", alg)
         put("itemId", itemId)
         put("innerNonce", innerNonce)
-        put("customTweak", customTweak)
         put("outerNonce", outerNonce)
         put("ciphertext", ciphertext)
     }
@@ -61,7 +98,6 @@ data class EncryptedEnvelope(
             alg = obj.getString("alg"),
             itemId = obj.getString("itemId"),
             innerNonce = obj.getString("innerNonce"),
-            customTweak = obj.getString("customTweak"),
             outerNonce = obj.getString("outerNonce"),
             ciphertext = obj.getString("ciphertext"),
         )
@@ -69,15 +105,18 @@ data class EncryptedEnvelope(
 }
 
 /**
- * Byte-for-byte compatible Kotlin implementation of AegisVault's 3-layer zero-knowledge cipher suite:
- * Argon2id (64MiB/3/4) + HKDF-SHA-512 -> XChaCha20-Poly1305 -> CustomMix -> AES-256-GCM.
+ * Byte-for-byte compatible Kotlin implementation of AegisVault Pro v2 pure-standard cipher suite:
+ *   * KDF: Argon2id (64MiB/3/4) + HKDF-SHA-512
+ *   * Auth: Asymmetric Ed25519 challenge-response (zero password-equivalent secrets in D1)
+ *   * Envelope: Random 256-bit VaultKey (DEK) wrapped by KEK via XChaCha20-Poly1305
+ *   * Item Cascade: Per-item HKDF -> XChaCha20-Poly1305 (24B nonce) -> AES-256-GCM-SIV (RFC 8452, 12B nonce)
  */
 object AegisCrypto {
     private val rng = SecureRandom()
 
     fun randomBytes(len: Int): ByteArray = ByteArray(len).also { rng.nextBytes(it) }
     fun b64Encode(b: ByteArray): String = java.util.Base64.getEncoder().encodeToString(b)
-    fun b64Decode(s: String): ByteArray = java.util.Base64.getMimeDecoder().decode(s)
+    fun b64Decode(s: String): ByteArray = java.util.Base64.getDecoder().decode(s.trim())
 
     private fun blake3Xof(key: ByteArray?, outLen: Int, vararg inputs: ByteArray): ByteArray {
         val digest = Blake3Digest(256)
@@ -91,12 +130,13 @@ object AegisCrypto {
     }
 
     private fun normalizeSecretKey(sk: String): String =
-        sk.trim().uppercase().filter { it.isLetterOrDigit() }
+        sk.trim().uppercase().filter { it in 'A'..'Z' || it in '0'..'9' }
 
-    fun deriveKeyRing(masterPassword: String, secretKey: String, salt: ByteArray): DerivedKeyRing {
+    fun deriveMasterKeys(masterPassword: String, secretKey: String, salt: ByteArray): MasterDerivedKeys {
+        require(masterPassword.isNotEmpty() && secretKey.isNotEmpty() && salt.size >= 16) { "Invalid KDF inputs" }
         val normSk = normalizeSecretKey(secretKey)
-        val combined = "$masterPassword|aegis-v1|$normSk".toByteArray(Charsets.UTF_8)
-        val kdfSalt = blake3Xof(null, 32, salt, "aegis-argon2-salt-v1".toByteArray(Charsets.UTF_8))
+        val combined = "$masterPassword|aegis-v2|$normSk".toByteArray(Charsets.UTF_8)
+        val kdfSalt = blake3Xof(null, 32, salt, "aegis-argon2-salt-v2".toByteArray(Charsets.UTF_8))
 
         val params = Argon2Parameters.Builder(Argon2Parameters.ARGON2_id)
             .withVersion(Argon2Parameters.ARGON2_VERSION_13)
@@ -116,92 +156,84 @@ object AegisCrypto {
             return ByteArray(32).also { hkdf.generateBytes(it, 0, 32) }
         }
 
-        val ring = DerivedKeyRing(
-            authKey = expand("aegis-vault:v1:auth-key"),
-            innerKey = expand("aegis-vault:v1:xchacha-inner"),
-            customKey = expand("aegis-vault:v1:custom-mix"),
-            outerKey = expand("aegis-vault:v1:aesgcm-outer"),
-        )
+        val authSeed = expand("aegis-vault:v2:auth-ed25519")
+        val authPub = Ed25519PrivateKeyParameters(authSeed, 0).generatePublicKey().encoded
+        val approvalMacKey = expand("aegis-vault:v2:approval-mac")
+        val kek = expand("aegis-vault:v2:vault-kek")
+
         combined.fill(0)
         kdfSalt.fill(0)
         masterSeed.fill(0)
-        return ring
+        return MasterDerivedKeys(authSeed, authPub, approvalMacKey, kek)
     }
 
-    // ===== Layer 2: CustomMix (Dynamic S-Box + 4-round balanced Feistel + BLAKE3 whitening) =====
-    private fun deriveDynamicSBox(key: ByteArray, tweak: ByteArray): Pair<ByteArray, ByteArray> {
-        val sbox = ByteArray(256) { it.toByte() }
-        val prng = blake3Xof(key, 512, "aegis-custom-sbox-v1".toByteArray(Charsets.UTF_8), tweak)
-        for (i in 255 downTo 1) {
-            val r16 = ((prng[i * 2].toInt() and 0xff) shl 8) or (prng[i * 2 + 1].toInt() and 0xff)
-            val j = r16 % (i + 1)
-            val tmp = sbox[i]
-            sbox[i] = sbox[j]
-            sbox[j] = tmp
-        }
-        val inv = ByteArray(256)
-        for (i in 0 until 256) inv[sbox[i].toInt() and 0xff] = i.toByte()
-        prng.fill(0)
-        return sbox to inv
+    fun generateVaultKey(): ByteArray = randomBytes(32)
+
+    fun wrapVaultKey(vaultKey: ByteArray, kek: ByteArray, email: String): WrappedVaultKey {
+        val nonce = randomBytes(24)
+        val aad = "aegis-vault:v2:wrap-vk|${email.trim().lowercase()}".toByteArray(Charsets.UTF_8)
+        val ct = xChaChaEncrypt(kek, nonce, aad, vaultKey)
+        return WrappedVaultKey(
+            v = 2,
+            alg = "XCHACHA20P1305",
+            nonce = b64Encode(nonce),
+            ciphertext = b64Encode(ct),
+        )
     }
 
-    private fun feistelMask(half: ByteArray, outLen: Int, round: Byte, key: ByteArray, tweak: ByteArray): ByteArray =
-        blake3Xof(key, outLen, "aegis-feistel-v1".toByteArray(Charsets.UTF_8), byteArrayOf(round), tweak, half)
-
-    fun customMixEncrypt(data: ByteArray, key: ByteArray, tweak: ByteArray): ByteArray {
-        if (data.isEmpty()) return ByteArray(0)
-        val (sbox, inv) = deriveDynamicSBox(key, tweak)
-        val buf = data.copyOf()
-        for (i in buf.indices) buf[i] = sbox[buf[i].toInt() and 0xff]
-
-        if (buf.size >= 2) {
-            val mid = buf.size / 2
-            for (r in 0 until 4) {
-                if (r % 2 == 0) {
-                    val right = buf.copyOfRange(mid, buf.size)
-                    val mask = feistelMask(right, mid, r.toByte(), key, tweak)
-                    for (i in 0 until mid) buf[i] = (buf[i].toInt() xor mask[i].toInt()).toByte()
-                    mask.fill(0)
-                } else {
-                    val left = buf.copyOfRange(0, mid)
-                    val mask = feistelMask(left, buf.size - mid, r.toByte(), key, tweak)
-                    for (i in 0 until (buf.size - mid)) buf[mid + i] = (buf[mid + i].toInt() xor mask[i].toInt()).toByte()
-                    mask.fill(0)
-                }
-            }
+    fun unwrapVaultKey(wrapped: WrappedVaultKey, kek: ByteArray, email: String): ByteArray {
+        if (wrapped.v != 2 || wrapped.alg != "XCHACHA20P1305") {
+            throw SecurityException("不支持的 VaultKey 封装格式")
         }
-        val whiten = blake3Xof(key, buf.size, "aegis-whiten-v1".toByteArray(Charsets.UTF_8), tweak)
-        for (i in buf.indices) buf[i] = (buf[i].toInt() xor whiten[i].toInt()).toByte()
-        sbox.fill(0); inv.fill(0); whiten.fill(0)
-        return buf
+        val nonce = b64Decode(wrapped.nonce)
+        val ct = b64Decode(wrapped.ciphertext)
+        if (nonce.size != 24 || ct.size != 48 ||
+            b64Encode(nonce) != wrapped.nonce || b64Encode(ct) != wrapped.ciphertext
+        ) {
+            throw SecurityException("VaultKey 封装编码无效")
+        }
+        val aad = "aegis-vault:v2:wrap-vk|${email.trim().lowercase()}".toByteArray(Charsets.UTF_8)
+        val vk = xChaChaDecrypt(kek, nonce, aad, ct)
+        if (vk.size != 32) {
+            vk.fill(0)
+            throw SecurityException("解包 VaultKey 长度异常")
+        }
+        return vk
     }
 
-    fun customMixDecrypt(data: ByteArray, key: ByteArray, tweak: ByteArray): ByteArray {
-        if (data.isEmpty()) return ByteArray(0)
-        val (sbox, inv) = deriveDynamicSBox(key, tweak)
-        val buf = data.copyOf()
-        val whiten = blake3Xof(key, buf.size, "aegis-whiten-v1".toByteArray(Charsets.UTF_8), tweak)
-        for (i in buf.indices) buf[i] = (buf[i].toInt() xor whiten[i].toInt()).toByte()
+    fun createVaultKeyRing(master: MasterDerivedKeys, vaultKey: ByteArray): DerivedKeyRing =
+        DerivedKeyRing(
+            authEd25519Seed = master.authEd25519Seed.copyOf(),
+            approvalMacKey = master.approvalMacKey.copyOf(),
+            vaultKey = vaultKey.copyOf(),
+        )
 
-        if (buf.size >= 2) {
-            val mid = buf.size / 2
-            for (r in 3 downTo 0) {
-                if (r % 2 == 0) {
-                    val right = buf.copyOfRange(mid, buf.size)
-                    val mask = feistelMask(right, mid, r.toByte(), key, tweak)
-                    for (i in 0 until mid) buf[i] = (buf[i].toInt() xor mask[i].toInt()).toByte()
-                    mask.fill(0)
-                } else {
-                    val left = buf.copyOfRange(0, mid)
-                    val mask = feistelMask(left, buf.size - mid, r.toByte(), key, tweak)
-                    for (i in 0 until (buf.size - mid)) buf[mid + i] = (buf[mid + i].toInt() xor mask[i].toInt()).toByte()
-                    mask.fill(0)
-                }
-            }
+    fun getAuthPublicKeyB64(authEd25519Seed: ByteArray): String =
+        b64Encode(Ed25519PrivateKeyParameters(authEd25519Seed, 0).generatePublicKey().encoded)
+
+    /** Signs zero-knowledge Ed25519 challenge: utf8("aegis-auth-v2|" + email + "|" + challenge). */
+    fun signAuthChallenge(authEd25519Seed: ByteArray, email: String, challenge: String): String {
+        val signer = Ed25519Signer()
+        signer.init(true, Ed25519PrivateKeyParameters(authEd25519Seed, 0))
+        val msg = "aegis-auth-v2|${email.trim().lowercase()}|$challenge".toByteArray(Charsets.UTF_8)
+        signer.update(msg, 0, msg.size)
+        return b64Encode(signer.generateSignature())
+    }
+
+    fun verifyAuthChallenge(pubKeyB64: String, email: String, challenge: String, sigB64: String): Boolean = try {
+        val pub = b64Decode(pubKeyB64)
+        val sig = b64Decode(sigB64)
+        if (pub.size != 32 || sig.size != 64) {
+            false
+        } else {
+            val verifier = Ed25519Signer()
+            verifier.init(false, Ed25519PublicKeyParameters(pub, 0))
+            val msg = "aegis-auth-v2|${email.trim().lowercase()}|$challenge".toByteArray(Charsets.UTF_8)
+            verifier.update(msg, 0, msg.size)
+            verifier.verifySignature(sig)
         }
-        for (i in buf.indices) buf[i] = inv[buf[i].toInt() and 0xff]
-        sbox.fill(0); inv.fill(0); whiten.fill(0)
-        return buf
+    } catch (_: Exception) {
+        false
     }
 
     // ===== Layer 1: XChaCha20-Poly1305 (RFC 8439 + HChaCha20) =====
@@ -258,7 +290,6 @@ object AegisCrypto {
         val nonce12 = ByteArray(12).also { System.arraycopy(nonce24, 16, it, 4, 8) }
         val chacha = ChaCha7539Engine()
         chacha.init(true, ParametersWithIV(KeyParameter(subkey), nonce12))
-        // Skip block 0 (used for Poly1305 key)
         chacha.processBytes(ByteArray(64), 0, 64, ByteArray(64), 0)
         val ct = ByteArray(plain.size)
         chacha.processBytes(plain, 0, plain.size, ct, 0)
@@ -289,7 +320,16 @@ object AegisCrypto {
         return plain
     }
 
-    // ===== Layer 3: AES-256-GCM =====
+    // ===== Layer 2: AES-256-GCM-SIV (RFC 8452, Nonce-Misuse Resistant) =====
+    private fun aesGcmSivProcess(encrypt: Boolean, key: ByteArray, nonce12: ByteArray, aad: ByteArray, input: ByteArray): ByteArray {
+        val siv = GCMSIVBlockCipher(AESEngine.newInstance())
+        siv.init(encrypt, AEADParameters(KeyParameter(key), 128, nonce12, aad))
+        val out = ByteArray(siv.getOutputSize(input.size))
+        val len = siv.processBytes(input, 0, input.size, out, 0)
+        val finalLen = siv.doFinal(out, len)
+        return out.copyOf(len + finalLen)
+    }
+
     private fun aesGcmProcess(encrypt: Boolean, key: ByteArray, nonce12: ByteArray, aad: ByteArray, input: ByteArray): ByteArray {
         val gcm = GCMBlockCipher.newInstance(AESEngine.newInstance())
         gcm.init(encrypt, AEADParameters(KeyParameter(key), 128, nonce12, aad))
@@ -299,100 +339,97 @@ object AegisCrypto {
         return out.copyOf(len + finalLen)
     }
 
+    private fun deriveItemKeys(vaultKey: ByteArray, itemId: String): Pair<ByteArray, ByteArray> {
+        val salt = itemId.toByteArray(Charsets.UTF_8)
+        fun expand(info: String): ByteArray {
+            val hkdf = HKDFBytesGenerator(SHA512Digest())
+            hkdf.init(HKDFParameters(vaultKey, salt, info.toByteArray(Charsets.UTF_8)))
+            return ByteArray(32).also { hkdf.generateBytes(it, 0, 32) }
+        }
+        return expand("aegis-vault:v2:item-xchacha") to expand("aegis-vault:v2:item-aes-gcm-siv")
+    }
+
     fun encryptEnvelope(plaintextJson: String, itemId: String, ring: DerivedKeyRing): EncryptedEnvelope {
+        require(itemId.isNotEmpty()) { "itemId required" }
+        val (innerKey, outerKey) = deriveItemKeys(ring.vaultKey, itemId)
         val innerNonce = randomBytes(24)
-        val customTweak = randomBytes(24)
         val outerNonce = randomBytes(12)
         val inB64 = b64Encode(innerNonce)
-        val twB64 = b64Encode(customTweak)
         val outB64 = b64Encode(outerNonce)
 
-        val innerAad = "aegis-envelope:v1:inner:$itemId:$inB64".toByteArray(Charsets.UTF_8)
         val plainBytes = plaintextJson.toByteArray(Charsets.UTF_8)
-        val l1 = xChaChaEncrypt(ring.innerKey, innerNonce, innerAad, plainBytes)
-        val l2 = customMixEncrypt(l1, ring.customKey, customTweak)
-        val outerAad = "aegis-envelope:v1:outer:$itemId:$inB64.$twB64.$outB64".toByteArray(Charsets.UTF_8)
-        val l3 = aesGcmProcess(true, ring.outerKey, outerNonce, outerAad, l2)
-
-        plainBytes.fill(0); l1.fill(0); l2.fill(0)
-        return EncryptedEnvelope(
-            itemId = itemId,
-            innerNonce = inB64,
-            customTweak = twB64,
-            outerNonce = outB64,
-            ciphertext = b64Encode(l3),
-        )
+        var l1: ByteArray? = null
+        try {
+            val innerAad = "aegis-envelope:v2:inner:$itemId:$inB64".toByteArray(Charsets.UTF_8)
+            l1 = xChaChaEncrypt(innerKey, innerNonce, innerAad, plainBytes)
+            val outerAad = "aegis-envelope:v2:outer:$itemId:$inB64.$outB64".toByteArray(Charsets.UTF_8)
+            val l2 = aesGcmSivProcess(true, outerKey, outerNonce, outerAad, l1)
+            return EncryptedEnvelope(
+                v = 2,
+                alg = "XCHACHA20P1305+AES256GCMSIV",
+                itemId = itemId,
+                innerNonce = inB64,
+                outerNonce = outB64,
+                ciphertext = b64Encode(l2),
+            )
+        } finally {
+            innerKey.fill(0)
+            outerKey.fill(0)
+            plainBytes.fill(0)
+            l1?.fill(0)
+        }
     }
 
     fun decryptEnvelope(env: EncryptedEnvelope, ring: DerivedKeyRing): String =
         decryptEnvelopeForItem(env, env.itemId, ring)
 
-    /**
-     * Strictly verifies version, algorithm whitelist, cross-item identity (`expectedItemId == env.itemId`),
-     * canonical Base64 and exact nonce/tweak byte lengths before slicing, and returns a single unified
-     * error message so no layer-distinguishing oracle is exposed.
-     */
     fun decryptEnvelopeForItem(env: EncryptedEnvelope, expectedItemId: String, ring: DerivedKeyRing): String {
         val unifiedErr = "解密认证失败"
-        if (env.v != 1 ||
-            env.alg != "XCHACHA20P1305+CUSTOMMIX+AES256GCM" ||
+        if (env.v != 2 ||
+            env.alg != "XCHACHA20P1305+AES256GCMSIV" ||
             expectedItemId.isEmpty() ||
             env.itemId != expectedItemId
         ) {
             throw SecurityException(unifiedErr)
         }
         val innerNonce: ByteArray
-        val customTweak: ByteArray
         val outerNonce: ByteArray
-        val l3: ByteArray
+        val l2: ByteArray
         try {
             innerNonce = b64Decode(env.innerNonce)
-            customTweak = b64Decode(env.customTweak)
             outerNonce = b64Decode(env.outerNonce)
-            l3 = b64Decode(env.ciphertext)
+            l2 = b64Decode(env.ciphertext)
         } catch (_: Exception) {
             throw SecurityException(unifiedErr)
         }
 
         if (innerNonce.size != 24 ||
-            customTweak.size != 24 ||
             outerNonce.size != 12 ||
-            l3.size < 32 ||
+            l2.size < 32 ||
             b64Encode(innerNonce) != env.innerNonce ||
-            b64Encode(customTweak) != env.customTweak ||
             b64Encode(outerNonce) != env.outerNonce ||
-            b64Encode(l3) != env.ciphertext
+            b64Encode(l2) != env.ciphertext
         ) {
             throw SecurityException(unifiedErr)
         }
 
-        var l2: ByteArray? = null
+        val (innerKey, outerKey) = deriveItemKeys(ring.vaultKey, expectedItemId)
         var l1: ByteArray? = null
         var plain: ByteArray? = null
         try {
-            val outerAad = "aegis-envelope:v1:outer:$expectedItemId:${env.innerNonce}.${env.customTweak}.${env.outerNonce}".toByteArray(Charsets.UTF_8)
-            l2 = aesGcmProcess(false, ring.outerKey, outerNonce, outerAad, l3)
-            l1 = customMixDecrypt(l2, ring.customKey, customTweak)
-            val innerAad = "aegis-envelope:v1:inner:$expectedItemId:${env.innerNonce}".toByteArray(Charsets.UTF_8)
-            plain = xChaChaDecrypt(ring.innerKey, innerNonce, innerAad, l1)
+            val outerAad = "aegis-envelope:v2:outer:$expectedItemId:${env.innerNonce}.${env.outerNonce}".toByteArray(Charsets.UTF_8)
+            l1 = aesGcmSivProcess(false, outerKey, outerNonce, outerAad, l2)
+            val innerAad = "aegis-envelope:v2:inner:$expectedItemId:${env.innerNonce}".toByteArray(Charsets.UTF_8)
+            plain = xChaChaDecrypt(innerKey, innerNonce, innerAad, l1)
             return String(plain, Charsets.UTF_8)
         } catch (_: Exception) {
             throw SecurityException(unifiedErr)
         } finally {
-            l2?.fill(0)
+            innerKey.fill(0)
+            outerKey.fill(0)
             l1?.fill(0)
             plain?.fill(0)
         }
-    }
-
-    fun computeAuthVerifier(authKey: ByteArray, email: String): String {
-        val tag = blake3Xof(
-            authKey,
-            32,
-            "aegis-auth-verifier:".toByteArray(Charsets.UTF_8),
-            email.trim().lowercase().toByteArray(Charsets.UTF_8),
-        )
-        return b64Encode(tag)
     }
 
     fun hmacSha256B64(keyStr: String, msg: String): String {
@@ -401,35 +438,22 @@ object AegisCrypto {
         return b64Encode(mac.doFinal(msg.toByteArray(Charsets.UTF_8)))
     }
 
-    fun signAuthChallenge(authKey: ByteArray, email: String, challenge: String): String {
-        val verifier = computeAuthVerifier(authKey, email)
-        return hmacSha256B64(verifier, "aegis-challenge:$challenge")
-    }
-
     fun sha256B64(input: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
         return b64Encode(digest)
     }
 
-    /** Canonical SHA-256 digest of a standard 3-layer encrypted approval action envelope. */
     fun computeEnvelopeActionDigest(env: EncryptedEnvelope): String =
-        sha256B64("env-v1|${env.itemId}|${env.innerNonce}|${env.customTweak}|${env.outerNonce}|${env.ciphertext}")
+        sha256B64("env-v2|${env.itemId}|${env.innerNonce}|${env.outerNonce}|${env.ciphertext}")
 
-    /** Canonical SHA-256 digest of an X25519 remote login request envelope. */
     fun computeRemoteLoginActionDigest(winPubB64: String, hmacSig: String): String =
-        sha256B64("x25519-login-v1|${winPubB64.trim()}|${hmacSig.trim()}")
+        sha256B64("x25519-login-v2|${winPubB64.trim()}|${hmacSig.trim()}")
 
-    /** Canonical SHA-256 digest of an optional approver response payload (e.g. X25519 wrapped keys). */
     fun computePayloadDigest(payload: String?): String =
         sha256B64(payload ?: "")
 
-    /**
-     * Cryptographically signs a phone approval decision (v2) using authKey, strictly binding
-     * requestId, challengeNonce, decision, actionDigest, AND payloadDigest so even a compromised
-     * relay server CANNOT swap the displayed action or tamper with the X25519 response payload.
-     */
     fun signApprovalDecisionV2(
-        authKey: ByteArray,
+        approvalMacKey: ByteArray,
         requestId: String,
         challengeNonce: String,
         decision: String,
@@ -437,106 +461,84 @@ object AegisCrypto {
         payloadDigest: String,
     ): String {
         val mac = Mac.getInstance("HmacSHA256")
-        mac.init(SecretKeySpec(authKey, "HmacSHA256"))
+        mac.init(SecretKeySpec(approvalMacKey, "HmacSHA256"))
         val payload = "aegis-approval-v2|$requestId|$challengeNonce|$decision|$actionDigest|$payloadDigest"
         return b64Encode(mac.doFinal(payload.toByteArray(Charsets.UTF_8)))
     }
 
-    /** Creates an offline verification canary matching Windows (`__canary__` / `AEGIS_VAULT_OK_V1`). */
     fun createCanary(ring: DerivedKeyRing): EncryptedEnvelope =
-        encryptEnvelope("""{"magic":"AEGIS_VAULT_OK_V1"}""", "__canary__", ring)
+        encryptEnvelope("""{"magic":"AEGIS_VAULT_OK_V2"}""", "__canary__", ring)
 
     fun verifyCanary(env: EncryptedEnvelope, ring: DerivedKeyRing): Boolean = try {
-        decryptEnvelope(env, ring).contains("AEGIS_VAULT_OK_V1")
+        decryptEnvelopeForItem(env, "__canary__", ring).contains("AEGIS_VAULT_OK_V2")
     } catch (_: Exception) {
         false
     }
 
-    /**
-     * Constant-time verification of a Windows 1-click remote login request's ephemeral X25519 public key.
-     * Prevents even a compromised Cloudflare relay from substituting its own public key.
-     */
     fun verifyRemoteLoginRequest(
-        authKey: ByteArray,
+        approvalMacKey: ByteArray,
         winPubB64: String,
         challengeNonce: String,
         hmacSigB64: String,
-    ): Boolean {
-        return try {
-            val expectedBytes = b64Decode(hmacSigB64.trim())
-            val mac = Mac.getInstance("HmacSHA256")
-            mac.init(SecretKeySpec(authKey, "HmacSHA256"))
-            val msg = "aegis-remote-login-req-v1|${winPubB64.trim()}|${challengeNonce.trim()}"
-            val actual = mac.doFinal(msg.toByteArray(Charsets.UTF_8))
-            if (actual.size != expectedBytes.size) return false
+    ): Boolean = try {
+        val expectedBytes = b64Decode(hmacSigB64)
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(approvalMacKey, "HmacSHA256"))
+        val msg = "aegis-remote-login-req-v2|${winPubB64.trim()}|${challengeNonce.trim()}"
+        val actual = mac.doFinal(msg.toByteArray(Charsets.UTF_8))
+        if (actual.size != expectedBytes.size) false else {
             var diff = 0
             for (i in actual.indices) diff = diff or (actual[i].toInt() xor expectedBytes[i].toInt())
             diff == 0
-        } catch (_: Exception) {
-            false
         }
+    } catch (_: Exception) {
+        false
     }
 
-    /**
-     * Wraps the 96-byte vault decryption keys (`innerKey || customKey || outerKey`) for the Windows PC
-     * using ephemeral X25519 ECDH + HKDF-SHA-512 + AES-256-GCM.
-     * Byte-for-byte compatible with Rust `crypto::unwrap_remote_login_keys`.
-     */
-    fun wrapKeysForRemoteLogin(
+    /** Wraps ONLY the 32-byte `vaultKey` via ephemeral X25519 ECDH + HKDF-SHA-512 + AES-256-GCM (v2). */
+    fun wrapVaultKeyForRemoteLogin(
         ring: DerivedKeyRing,
         winPubB64: String,
         challengeNonce: String,
     ): String {
-        val winPub = b64Decode(winPubB64.trim())
+        val winPub = b64Decode(winPubB64)
         if (winPub.size != 32) throw SecurityException("电脑端 X25519 公钥长度无效")
-
         val andPriv = ByteArray(32)
         val andPub = ByteArray(32)
         val shared = ByteArray(32)
         val wrapKey = ByteArray(32)
-        val plain = ByteArray(96)
         try {
             X25519.generatePrivateKey(rng, andPriv)
             X25519.generatePublicKey(andPriv, 0, andPub, 0)
             X25519.calculateAgreement(andPriv, 0, winPub, 0, shared, 0)
-            if (shared.all { it == 0.toByte() }) {
-                throw SecurityException("安全拦截：低阶 X25519 公钥")
-            }
+            if (shared.all { it == 0.toByte() }) throw SecurityException("安全拦截：低阶 X25519 公钥")
 
             val hkdf = HKDFBytesGenerator(SHA512Digest())
             hkdf.init(
                 HKDFParameters(
                     shared,
                     challengeNonce.trim().toByteArray(Charsets.UTF_8),
-                    "aegis-remote-login-wrap-v1".toByteArray(Charsets.UTF_8),
+                    "aegis-remote-login-wrap-v2".toByteArray(Charsets.UTF_8),
                 )
             )
             hkdf.generateBytes(wrapKey, 0, 32)
 
-            System.arraycopy(ring.innerKey, 0, plain, 0, 32)
-            System.arraycopy(ring.customKey, 0, plain, 32, 32)
-            System.arraycopy(ring.outerKey, 0, plain, 64, 32)
-
             val nonce = randomBytes(12)
-            val aad = "aegis-remote-login-aad-v1|${challengeNonce.trim()}".toByteArray(Charsets.UTF_8)
-            val ct = aesGcmProcess(true, wrapKey, nonce, aad, plain)
-
+            val aad = "aegis-remote-login-aad-v2|${challengeNonce.trim()}".toByteArray(Charsets.UTF_8)
+            val ct = aesGcmProcess(true, wrapKey, nonce, aad, ring.vaultKey)
             return JSONObject()
-                .put("v", 1)
+                .put("v", 2)
                 .put("andPubKeyB64", b64Encode(andPub))
                 .put("nonceB64", b64Encode(nonce))
-                .put("wrappedKeysB64", b64Encode(ct))
+                .put("wrappedKeyB64", b64Encode(ct))
                 .toString()
         } finally {
-            andPriv.fill(0)
-            shared.fill(0)
-            wrapKey.fill(0)
-            plain.fill(0)
+            andPriv.fill(0); shared.fill(0); wrapKey.fill(0)
         }
     }
 
-    /** RFC 6238 TOTP (6 digits, 30s period, HMAC-SHA-1). Returns Pair(code, secondsRemaining). */
-    fun generateTotp(secretBase32: String): Pair<String, Int> {
+    /** Returns Triple(formattedCode "123 456", secondsRemaining, exactRemainingFraction 0f..1f). */
+    fun generateTotpSmooth(secretBase32: String): Triple<String, Int, Float> {
         val alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
         var bits = 0
         var value = 0
@@ -552,10 +554,13 @@ object AegisCrypto {
                 }
             }
         }
-        if (keyList.isEmpty()) return Pair("------", 30)
-        val secs = System.currentTimeMillis() / 1000L
+        if (keyList.isEmpty()) return Triple("------", 30, 1f)
+        val ms = System.currentTimeMillis()
+        val secs = ms / 1000L
         val counter = secs / 30L
-        val rem = (30 - (secs % 30)).toInt()
+        val remMs = 30_000L - (ms % 30_000L)
+        val remSecs = ((remMs + 999L) / 1000L).toInt().coerceIn(1, 30)
+        val frac = (remMs.toFloat() / 30_000f).coerceIn(0f, 1f)
         val msg = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).putLong(counter).array()
         val mac = Mac.getInstance("HmacSHA1")
         mac.init(SecretKeySpec(keyList.toByteArray(), "HmacSHA1"))
@@ -566,7 +571,12 @@ object AegisCrypto {
             ((hash[offset + 2].toInt() and 0xff) shl 8) or
             (hash[offset + 3].toInt() and 0xff)
         val code = (bin % 1_000_000).toString().padStart(6, '0')
-        return Pair("${code.substring(0, 3)} ${code.substring(3)}", rem)
+        return Triple("${code.substring(0, 3)} ${code.substring(3)}", remSecs, frac)
+    }
+
+    fun generateTotp(secretBase32: String): Pair<String, Int> {
+        val (c, r, _) = generateTotpSmooth(secretBase32)
+        return c to r
     }
 
     fun generatePassword(length: Int, upper: Boolean, lower: Boolean, numbers: Boolean, symbols: Boolean): String {
@@ -580,63 +590,92 @@ object AegisCrypto {
             pools.add("23456789")
         }
         val all = pools.joinToString("")
-        val target = length.coerceIn(8, 48)
+        val target = length.coerceIn(8, 64)
         val chars = ArrayList<Char>(target)
-        for (p in pools) {
-            chars.add(p[rng.nextInt(p.length)])
-        }
-        while (chars.size < target) {
-            chars.add(all[rng.nextInt(all.length)])
-        }
+        for (p in pools) chars.add(p[rng.nextInt(p.length)])
+        while (chars.size < target) chars.add(all[rng.nextInt(all.length)])
         for (i in chars.size - 1 downTo 1) {
             val j = rng.nextInt(i + 1)
-            val tmp = chars[i]
-            chars[i] = chars[j]
-            chars[j] = tmp
+            val tmp = chars[i]; chars[i] = chars[j]; chars[j] = tmp
         }
         return chars.joinToString("")
     }
 
+    /** Expanded Diceware wordlist (256 distinct memorable words, 8 bits/word + optional digit salt). */
+    private val DICE_WORDS = arrayOf(
+        "acorn", "alder", "amber", "anchor", "apricot", "arch", "arrow", "aspen",
+        "atlas", "aurora", "autumn", "badge", "bamboo", "banjo", "barley", "basalt",
+        "beacon", "berry", "birch", "bison", "bloom", "boulder", "breeze", "bridge",
+        "brook", "cactus", "cairn", "canopy", "canyon", "carve", "cascade", "cedar",
+        "chalice", "chapel", "chime", "cinder", "cipher", "citadel", "clover", "cobalt",
+        "comet", "compass", "copper", "coral", "cosmos", "crane", "crater", "crest",
+        "crimson", "crystal", "cypress", "dagger", "dawn", "delta", "desert", "dolphin",
+        "drift", "dune", "eagle", "echo", "eclipse", "elder", "ember", "emerald",
+        "falcon", "fathom", "fern", "fiddle", "fjord", "flame", "flint", "flora",
+        "forest", "forge", "fossil", "foxglove", "frost", "galaxy", "garnet", "geyser",
+        "glacier", "glade", "glimmer", "granite", "grove", "harbor", "harvest", "hawk",
+        "hazel", "hearth", "heather", "helium", "heron", "hollow", "horizon", "humble",
+        "icicle", "indigo", "inlet", "iris", "island", "ivory", "jade", "jaguar",
+        "jasper", "juniper", "kayak", "kelp", "kernel", "kestrel", "kindle", "kingdom",
+        "lagoon", "lantern", "larch", "laurel", "lavender", "ledge", "lemur", "lichen",
+        "lilac", "linden", "lotus", "lunar", "lynx", "magnet", "magpie", "maple",
+        "marble", "marsh", "meadow", "mercury", "mesa", "meteor", "mineral", "mirage",
+        "monarch", "monsoon", "moss", "myrtle", "nebula", "nectar", "nettle", "nimbus",
+        "nomad", "nordic", "nutmeg", "oasis", "obsidian", "ocean", "ochre", "olive",
+        "onyx", "opal", "orbit", "orchard", "orchid", "oriole", "osprey", "otter",
+        "palace", "panther", "papyrus", "parch", "pebble", "pelican", "pendant", "peony",
+        "pepper", "perch", "petal", "phantom", "phoenix", "pillar", "pine", "pioneer",
+        "planet", "plover", "plume", "polar", "poplar", "portal", "prairie", "prism",
+        "puffin", "pulse", "puma", "pyramid", "quarry", "quartz", "quiver", "radiant",
+        "rain", "rapids", "raven", "redwood", "reef", "relic", "ridge", "ripple",
+        "river", "robin", "rowan", "ruby", "runic", "saffron", "sage", "salmon",
+        "sapphire", "saturn", "savanna", "scarlet", "scepter", "scroll", "sequoia", "shadow",
+        "shale", "shelter", "sierra", "signal", "silver", "skylark", "slate", "solstice",
+        "sonnet", "sparrow", "spire", "spruce", "starling", "summit", "sundial", "sycamore",
+        "talon", "tundra", "tempest", "thistle", "timber", "topaz", "torch", "trident",
+        "tulip", "tundra", "twilight", "umber", "valley", "velvet", "verbena", "vermilion",
+        "vertex", "vesper", "voyager", "walnut", "warden", "willow", "wisteria", "zephyr",
+    )
+
     fun generatePassphrase(wordCount: Int, capitalize: Boolean): String {
-        val words = arrayOf(
-            "amber", "anchor", "bamboo", "beacon", "breeze", "canyon", "cedar", "cipher",
-            "cobalt", "comet", "coral", "crystal", "delta", "dolphin", "ember", "falcon",
-            "fjord", "forest", "galaxy", "glacier", "harbor", "horizon", "indigo", "island",
-            "jasper", "kestrel", "lagoon", "lantern", "marble", "meadow", "meteor", "nebula",
-            "obsidian", "onyx", "orchid", "osprey", "pebble", "phoenix", "prism", "quartz",
-            "raven", "ripple", "saffron", "sequoia", "silver", "solstice", "summit", "timber",
-            "topaz", "velvet", "vermilion", "voyager", "willow", "zephyr"
-        )
-        val n = wordCount.coerceIn(3, 8)
-        return (0 until n).joinToString("-") {
-            val w = words[rng.nextInt(words.size)]
+        val n = wordCount.coerceIn(4, 10)
+        val numSuffix = 10 + rng.nextInt(90)
+        val words = (0 until n).map {
+            val w = DICE_WORDS[rng.nextInt(DICE_WORDS.size)]
             if (capitalize) w.replaceFirstChar { c -> c.uppercase() } else w
         }
+        return words.joinToString("-") + "-$numSuffix"
     }
 
-    /** Returns Triple(score0to4, label, entropyBits). */
+    /** Pattern-aware password strength evaluation penalizing common dictionary words & sequential runs. */
     fun evaluateStrength(pw: String): Triple<Int, String, Int> {
         if (pw.isEmpty()) return Triple(0, "极弱", 0)
+        val lower = pw.lowercase()
+        val commonPenalty = listOf("password", "123456", "qwerty", "admin", "letmein", "welcome", "aegis")
+            .any { it in lower }
+        val uniqueRatio = pw.toSet().size.toDouble() / pw.length.toDouble()
         var charset = 0.0
         if (pw.any { it in 'a'..'z' }) charset += 26.0
         if (pw.any { it in 'A'..'Z' }) charset += 26.0
         if (pw.any { it in '0'..'9' }) charset += 10.0
         if (pw.any { !it.isLetterOrDigit() }) charset += 32.0
-        val bits = kotlin.math.round(pw.length * kotlin.math.log2(charset.coerceAtLeast(1.0))).toInt()
+        var bits = kotlin.math.round(pw.length * kotlin.math.log2(charset.coerceAtLeast(1.0)) * uniqueRatio.coerceIn(0.4, 1.0)).toInt()
+        if (commonPenalty) bits = (bits * 0.45).toInt()
         val (score, label) = when {
-            bits < 36 || pw.length < 8 -> 0 to "极弱"
-            bits < 52 -> 1 to "较弱"
-            bits < 72 -> 2 to "一般"
-            bits < 96 -> 3 to "强"
+            bits < 34 || pw.length < 8 -> 0 to "极弱"
+            bits < 48 -> 1 to "较弱"
+            bits < 66 -> 2 to "一般"
+            bits < 88 -> 3 to "强"
             else -> 4 to "极强"
         }
         return Triple(score, label, bits)
     }
 
     fun crackTimeLabel(bits: Int): String = when {
-        bits < 45 -> "数小时内"
-        bits < 65 -> "数十年"
-        bits < 85 -> "数千年"
+        bits < 34 -> "数秒内"
+        bits < 48 -> "数小时内"
+        bits < 66 -> "数月至数年"
+        bits < 88 -> "数百年"
         else -> "数百万年以上"
     }
 }

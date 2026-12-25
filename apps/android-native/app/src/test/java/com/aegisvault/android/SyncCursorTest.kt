@@ -19,15 +19,11 @@ import java.io.File
 
 class SyncCursorTest {
 
-    private fun testRing(): DerivedKeyRing {
-        val k = ByteArray(32) { (it + 1).toByte() }
-        return DerivedKeyRing(
-            authKey = k.copyOf(),
-            innerKey = ByteArray(32) { (it + 33).toByte() },
-            customKey = ByteArray(32) { (it + 65).toByte() },
-            outerKey = ByteArray(32) { (it + 97).toByte() },
-        )
-    }
+    private fun testRing(): DerivedKeyRing = DerivedKeyRing(
+        authEd25519Seed = ByteArray(32) { (it + 1).toByte() },
+        approvalMacKey = ByteArray(32) { (it + 33).toByte() },
+        vaultKey = ByteArray(32) { (it + 65).toByte() },
+    )
 
     private fun makeRecord(
         ring: DerivedKeyRing,
@@ -82,7 +78,6 @@ class SyncCursorTest {
 
             val client = CloudflareSyncClient(server.url("/").toString())
 
-            // 1. First pull sends since: 0
             val pulled1 = client.pullAllRecords("tok-1", 0L)
             assertEquals(2, pulled1.size)
             val req1Body = JSONObject(server.takeRequest().body.readUtf8())
@@ -92,7 +87,6 @@ class SyncCursorTest {
             assertTrue(merge1.changed)
             assertEquals(2500L, merge1.maxAcceptedUpdatedAt)
 
-            // 2. Idle steady-state pull sends since: 2500 and receives 0 items
             val pulled2 = client.pullAllRecords("tok-1", merge1.maxAcceptedUpdatedAt)
             assertTrue(pulled2.isEmpty())
             val req2Body = JSONObject(server.takeRequest().body.readUtf8())
@@ -112,7 +106,6 @@ class SyncCursorTest {
         val ring = testRing()
         try {
             val currentLocal = listOf(makeRecord(ring, "svc-1", 2000L, 2L, innerUpdatedAt = 2000L))
-
             val rollbackRec = makeRecord(ring, "svc-1", 999999L, 99L, innerUpdatedAt = 1000L)
             val fakeDeleteRec = makeRecord(ring, "svc-1", 888888L, 100L, innerUpdatedAt = 2000L, deleted = false)
                 .copy(deleted = true)
@@ -130,7 +123,6 @@ class SyncCursorTest {
             assertEquals(1, malRes.records.size)
             assertEquals(2L, malRes.records[0].revision)
 
-            // Legitimate newer record advances cursor
             val validUpdate = makeRecord(ring, "svc-1", 4500L, 3L, innerUpdatedAt = 4000L)
             val okRes = SyncMergeEngine.mergeAuthenticatedRecordsWithCursor(
                 currentLocal,
@@ -151,14 +143,15 @@ class SyncCursorTest {
         try {
             val rec = makeRecord(ring, "svc-cache-1", 3210L, 1L)
             val canary = AegisCrypto.createCanary(ring)
+            val wvk = AegisCrypto.wrapVaultKey(ring.vaultKey, ring.approvalMacKey, "user@aegis.local")
 
-            AndroidSecurity.saveOfflineCacheToFile(tempFile, "user@aegis.local", "SALT", canary, listOf(rec), 3210L)
+            AndroidSecurity.saveOfflineCacheToFile(tempFile, "user@aegis.local", "SALT", wvk, canary, listOf(rec), 3210L)
             val loaded = AndroidSecurity.loadOfflineCacheFromFile(tempFile)
             assertNotNull(loaded)
             assertEquals(3210L, loaded!!.lastPullSince)
+            assertNotNull(loaded.wrappedVaultKey)
             assertEquals(1, loaded.records.size)
 
-            // Resetting cursor (e.g. on server URL change) zeroes lastPullSince while preserving cache records
             AndroidSecurity.resetOfflineCacheCursorInFile(tempFile)
             val afterReset = AndroidSecurity.loadOfflineCacheFromFile(tempFile)
             assertNotNull(afterReset)
@@ -166,6 +159,7 @@ class SyncCursorTest {
             assertEquals(1, afterReset.records.size)
         } finally {
             tempFile.delete()
+            File(tempFile.parentFile, "${tempFile.name}.bak").delete()
             ring.wipe()
         }
     }

@@ -4,6 +4,15 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -34,6 +43,7 @@ import androidx.fragment.app.FragmentActivity
 import com.aegisvault.android.crypto.AegisCrypto
 import com.aegisvault.android.crypto.DerivedKeyRing
 import com.aegisvault.android.crypto.EncryptedEnvelope
+import com.aegisvault.android.crypto.WrappedVaultKey
 import com.aegisvault.android.net.AccountLoginLockedException
 import com.aegisvault.android.net.CloudVaultRecord
 import com.aegisvault.android.net.CloudflareSyncClient
@@ -44,8 +54,13 @@ import com.aegisvault.android.net.SyncConflictException
 import com.aegisvault.android.net.UnauthorizedException
 import com.aegisvault.android.security.AndroidSecurity
 import com.aegisvault.android.sync.SyncMergeEngine
+import com.aegisvault.android.ui.ClipboardProgressBanner
+import com.aegisvault.android.ui.ColorCodedPasswordText
+import com.aegisvault.android.ui.LargeTypePasswordDialog
 import com.aegisvault.android.ui.M3Seed
 import com.aegisvault.android.ui.M3Tokens
+import com.aegisvault.android.ui.ShakeErrorContainer
+import com.aegisvault.android.ui.TotpCountdownRing
 import com.aegisvault.android.ui.brandBadge
 import com.aegisvault.android.ui.m3Tokens
 import kotlinx.coroutines.Dispatchers
@@ -62,6 +77,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         // Enforce FLAG_SECURE at OS window layer (blocks screenshots, recording & recents thumbnail)
         AndroidSecurity.enableFlagSecure(this)
 
@@ -69,11 +85,11 @@ class MainActivity : FragmentActivity() {
             val savedPrefs = remember { AndroidSecurity.loadThemePrefs(this) }
             var seed by remember {
                 mutableStateOf(
-                    M3Seed.entries.firstOrNull { it.name == savedPrefs.first } ?: M3Seed.INDIGO
+                    M3Seed.entries.firstOrNull { it.name == savedPrefs.first } ?: M3Seed.PURE_WHITE
                 )
             }
             var darkMode by remember { mutableStateOf(savedPrefs.second) }
-            val tokens = remember(seed, darkMode) { m3Tokens(seed, darkMode) }
+            val tokens = remember(seed, darkMode) { m3Tokens(seed, darkMode, this) }
 
             MaterialTheme(colorScheme = tokens.toColorScheme(darkMode)) {
                 AegisAndroidM3App(
@@ -199,6 +215,9 @@ fun AegisAndroidM3App(
     val initialOfflineCache = remember { AndroidSecurity.loadOfflineCache(activity) }
     var lastPullSince by remember { mutableLongStateOf(initialOfflineCache?.lastPullSince ?: 0L) }
     var saltB64 by remember { mutableStateOf(initialOfflineCache?.saltB64 ?: "") }
+    var wrappedVaultKey by remember { mutableStateOf<WrappedVaultKey?>(initialOfflineCache?.wrappedVaultKey) }
+    var authShakeCounter by remember { mutableIntStateOf(0) }
+    var largeTypePassword by remember { mutableStateOf<String?>(null) }
 
     var ring by remember { mutableStateOf<DerivedKeyRing?>(null) }
     var token by remember { mutableStateOf<String?>(null) }
@@ -252,7 +271,7 @@ fun AegisAndroidM3App(
         if (initialRecords != null) {
             lastSyncAtMs = System.currentTimeMillis()
             val canary = AegisCrypto.createCanary(unlockedRing)
-            AndroidSecurity.saveOfflineCache(activity, email, saltB64, canary, recs, nextCursor)
+            AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, canary, recs, nextCursor)
         }
     }
 
@@ -439,7 +458,7 @@ fun AegisAndroidM3App(
                         }
                         if (mergeResult.hasChanges || nextCursor > currentCursor) {
                             val canary = AegisCrypto.createCanary(r)
-                            AndroidSecurity.saveOfflineCache(activity, email, saltB64, canary, mergeResult.records, nextCursor)
+                            AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, canary, mergeResult.records, nextCursor)
                         }
                         Triple(mergeResult.records, parsed, nextCursor)
                     }
@@ -567,6 +586,10 @@ fun AegisAndroidM3App(
                 .padding(20.dp),
             contentAlignment = Alignment.Center,
         ) {
+            ShakeErrorContainer(
+                shakeTrigger = authShakeCounter,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
             Surface(
                 shape = RoundedCornerShape(28.dp),
                 color = m3.surfaceLow,
@@ -696,7 +719,7 @@ fun AegisAndroidM3App(
                                 serverUrl = it
                                 AndroidSecurity.saveServerUrl(activity, it)
                             },
-                            label = { Text("自定义 Cloudflare / 同步数据库地址") },
+                            label = { Text("自定义同步服务器地址（支持自托管 / CF）") },
                             singleLine = true,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth(),
@@ -737,6 +760,7 @@ fun AegisAndroidM3App(
                                             client.registerAndAuthenticate(email, masterPassword, secretKey)
                                         }
                                         saltB64 = res.saltB64
+                                        wrappedVaultKey = res.wrappedVaultKey
                                         AndroidSecurity.saveEmail(activity, email)
                                         AndroidSecurity.saveSecretKeyHardware(activity, secretKey)
                                         if (persistentLogin) {
@@ -746,13 +770,14 @@ fun AegisAndroidM3App(
                                         masterPassword = ""
                                         usePasswordFallback = false
                                         unlockWithKeyRing(res.ring, res.token, res.records)
-                                        toastMsg = "云端零知识账号注册成功！"
+                                        toastMsg = "云端 v2 Ed25519 零知识账号注册成功！"
                                     } else {
                                         try {
                                             val res = withContext(Dispatchers.IO) {
                                                 client.authenticateAndPull(email, masterPassword, secretKey)
                                             }
                                             saltB64 = res.saltB64
+                                            wrappedVaultKey = res.wrappedVaultKey
                                             AndroidSecurity.saveEmail(activity, email)
                                             AndroidSecurity.saveSecretKeyHardware(activity, secretKey)
                                             if (persistentLogin) {
@@ -767,25 +792,37 @@ fun AegisAndroidM3App(
                                         } catch (revokedErr: SessionRevokedException) {
                                             throw revokedErr
                                         } catch (cloudErr: Exception) {
-                                            // Offline Encrypted Cache Fallback!
+                                            // Offline Encrypted Cache Fallback (v2 VaultKey DEK)!
                                             val cache = AndroidSecurity.loadOfflineCache(activity)
                                             val cleanEmail = email.trim().lowercase()
                                             if (cache != null &&
                                                 cache.email == cleanEmail &&
                                                 cache.saltB64.isNotBlank() &&
+                                                cache.wrappedVaultKey != null &&
                                                 cache.canaryEnvelope != null &&
                                                 cloudErr.message?.contains("Invalid", ignoreCase = true) != true &&
                                                 cloudErr.message?.contains("未找到") != true
                                             ) {
                                                 val localRing = withContext(Dispatchers.IO) {
-                                                    AegisCrypto.deriveKeyRing(
+                                                    val mk = AegisCrypto.deriveMasterKeys(
                                                         masterPassword,
                                                         secretKey,
                                                         AegisCrypto.b64Decode(cache.saltB64)
                                                     )
+                                                    try {
+                                                        val vk = AegisCrypto.unwrapVaultKey(cache.wrappedVaultKey, mk.kek, cleanEmail)
+                                                        try {
+                                                            AegisCrypto.createVaultKeyRing(mk, vk)
+                                                        } finally {
+                                                            vk.fill(0)
+                                                        }
+                                                    } finally {
+                                                        mk.wipe()
+                                                    }
                                                 }
                                                 if (AegisCrypto.verifyCanary(cache.canaryEnvelope, localRing)) {
                                                     saltB64 = cache.saltB64
+                                                    wrappedVaultKey = cache.wrappedVaultKey
                                                     AndroidSecurity.saveEmail(activity, email)
                                                     AndroidSecurity.saveSecretKeyHardware(activity, secretKey)
                                                     if (persistentLogin) {
@@ -795,7 +832,7 @@ fun AegisAndroidM3App(
                                                     masterPassword = ""
                                                     usePasswordFallback = false
                                                     unlockWithKeyRing(localRing, null, null)
-                                                    toastMsg = "当前离线，已验证并解密本地加密缓存（联网自动同步）"
+                                                    toastMsg = "当前离线，已验证并解密本地 v2 加密缓存（联网自动同步）"
                                                 } else {
                                                     localRing.wipe()
                                                     throw IllegalStateException("主密码或 Secret Key 不正确（离线校验失败）")
@@ -806,6 +843,7 @@ fun AegisAndroidM3App(
                                         }
                                     }
                                 } catch (e: Exception) {
+                                    authShakeCounter++
                                     toastMsg = e.message ?: "网络连接失败（请检查代理或网络）"
                                 } finally {
                                     busy = false
@@ -855,8 +893,8 @@ fun AegisAndroidM3App(
                                         .clip(CircleShape)
                                         .background(s.swatch)
                                         .border(
-                                            width = if (seed == s) 2.5.dp else 0.dp,
-                                            color = if (seed == s) m3.text else Color.Transparent,
+                                            width = if (seed == s) 2.5.dp else 1.dp,
+                                            color = if (seed == s) m3.text else m3.outlineVariant,
                                             shape = CircleShape,
                                         )
                                         .clickable { onThemeChange(s, darkMode) }
@@ -872,6 +910,7 @@ fun AegisAndroidM3App(
                         }
                     }
                 }
+            }
             }
         }
         return
@@ -1038,24 +1077,29 @@ fun AegisAndroidM3App(
                     }
                 }
 
-                // Live Clipboard Countdown Banner
-                if (clipboardSeconds > 0) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = m3.tertiaryContainer,
-                        modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 8.dp),
-                    ) {
-                        Text(
-                            "剪贴板敏感数据将在 ${clipboardSeconds}s 后自动清空",
-                            color = m3.onTertiaryContainer,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
-                        )
-                    }
+                // Animated Clipboard Progress Countdown Banner
+                AnimatedVisibility(
+                    visible = clipboardSeconds > 0,
+                    enter = fadeIn(tween(180)) + slideInVertically { -it / 2 },
+                    exit = fadeOut(tween(180)) + slideOutVertically { -it / 2 },
+                ) {
+                    ClipboardProgressBanner(
+                        secondsRemaining = clipboardSeconds,
+                        m3 = m3,
+                        onClearNow = {
+                            AndroidSecurity.clearClipboardNow(activity)
+                            clipboardSeconds = 0
+                            toastMsg = "已立即清空剪贴板"
+                        },
+                    )
                 }
 
-                when (selectedTab) {
+                AnimatedContent(
+                    targetState = selectedTab,
+                    transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+                    label = "tabTransition",
+                ) { activeTab ->
+                when (activeTab) {
                     // ===== TAB 0: M3 VAULT LIST =====
                     0 -> {
                         // Pill Search Bar + Sync Icon
@@ -1101,14 +1145,14 @@ fun AegisAndroidM3App(
                                                     val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, r)
                                                     val cursor = mr.maxAcceptedUpdatedAt
                                                     if (mr.hasChanges || cursor > 0L) {
-                                                        AndroidSecurity.saveOfflineCache(activity, email, saltB64, AegisCrypto.createCanary(r), mr.records, cursor)
+                                                        AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(r), mr.records, cursor)
                                                     }
                                                     Triple(mr.records, p, cursor)
                                                 }
                                                 lastPullSince = nextCursor
                                                 cachedRecords = merged
                                                 services = parsed
-                                                toastMsg = "已从 Cloudflare 同步 ${parsed.size} 条加密记录"
+                                                toastMsg = "已从服务器同步 ${parsed.size} 条加密记录"
                                             } catch (e: Exception) {
                                                 offlineMode = true
                                                 toastMsg = "同步失败（当前显示离线加密缓存）：${e.message}"
@@ -1280,7 +1324,7 @@ fun AegisAndroidM3App(
                                     Spacer(Modifier.height(12.dp))
                                     Text("暂无待审批的电脑端请求", fontWeight = FontWeight.SemiBold, color = m3.text)
                                     Spacer(Modifier.height(4.dp))
-                                    Text("每 3 秒静默监听 Cloudflare 零知识中继队列", fontSize = 12.sp, color = m3.textMuted)
+                                    Text("每 3 秒静默监听零知识同步中继队列", fontSize = 12.sp, color = m3.textMuted)
                                 }
                             }
                         } else {
@@ -1576,7 +1620,7 @@ fun AegisAndroidM3App(
                             item {
                                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
                                     Text("实时安全事件雷达", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = m3.text, modifier = Modifier.weight(1f))
-                                    Text("Cloudflare 边缘实时审计", fontSize = 11.sp, color = m3.textMuted)
+                                    Text("服务器实时审计", fontSize = 11.sp, color = m3.textMuted)
                                 }
                             }
                             if (securityEvents.isEmpty()) {
@@ -1751,7 +1795,11 @@ fun AegisAndroidM3App(
                             // Output Card
                             Surface(shape = RoundedCornerShape(24.dp), color = m3.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
                                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    Text(genPreview, fontFamily = FontFamily.Monospace, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = m3.text)
+                                    ColorCodedPasswordText(
+                                        password = genPreview,
+                                        m3 = m3,
+                                        fontSize = 17.sp,
+                                    )
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         OutlinedButton(
                                             onClick = { regen() },
@@ -1882,7 +1930,7 @@ fun AegisAndroidM3App(
                                                         .size(34.dp)
                                                         .clip(CircleShape)
                                                         .background(s.swatch)
-                                                        .border(if (active) 3.dp else 0.dp, if (active) m3.text else Color.Transparent, CircleShape),
+                                                        .border(if (active) 3.dp else 1.dp, if (active) m3.text else m3.outlineVariant, CircleShape),
                                                 )
                                                 Spacer(Modifier.height(4.dp))
                                                 Text(s.displayName, fontSize = 11.sp, color = if (active) m3.primary else m3.textMuted)
@@ -1974,8 +2022,8 @@ fun AegisAndroidM3App(
                             // Custom Cloud Database / Sync Node URL Card
                             Surface(shape = RoundedCornerShape(22.dp), color = m3.surfaceLow, modifier = Modifier.fillMaxWidth()) {
                                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Text("自定义云同步数据库地址", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = m3.text)
-                                    Text("支持自建 Cloudflare Workers + D1 或自定义同步节点（自动 3 秒无感同步）", fontSize = 11.5.sp, color = m3.textMuted)
+                                    Text("自定义同步服务器地址", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = m3.text)
+                                    Text("支持任意兼容 v2 协议的自托管服务器（VPS / Docker / Cloudflare Workers，3 秒无感同步）", fontSize = 11.5.sp, color = m3.textMuted)
                                     OutlinedTextField(
                                         value = serverUrl,
                                         onValueChange = { serverUrl = it },
@@ -1989,7 +2037,7 @@ fun AegisAndroidM3App(
                                                 serverUrl = AndroidSecurity.DEFAULT_SERVER_URL
                                                 lastPullSince = 0L
                                                 AndroidSecurity.saveServerUrl(activity, serverUrl)
-                                                toastMsg = "已恢复默认 Cloudflare 同步节点"
+                                                toastMsg = "已恢复默认同步节点"
                                             },
                                             shape = RoundedCornerShape(999.dp),
                                             modifier = Modifier.weight(1f),
@@ -2012,7 +2060,7 @@ fun AegisAndroidM3App(
                                                             lastPullSince = mergeRes.maxAcceptedUpdatedAt
                                                             cachedRecords = mergeRes.records
                                                             services = parseSummaries(mergeRes.records, r)
-                                                            AndroidSecurity.saveOfflineCache(activity, email, saltB64, AegisCrypto.createCanary(r), mergeRes.records, lastPullSince)
+                                                            AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(r), mergeRes.records, lastPullSince)
                                                             toastMsg = "自定义同步地址已保存并同步 ${services.size} 条记录"
                                                         } catch (e: Exception) {
                                                             toastMsg = "地址已保存，同步提示：${e.message}"
@@ -2093,6 +2141,17 @@ fun AegisAndroidM3App(
                         }
                     }
                 }
+                }
+            }
+
+            // Large Type Password Dialog
+            val ltPw = largeTypePassword
+            if (ltPw != null) {
+                LargeTypePasswordDialog(
+                    password = ltPw,
+                    m3 = m3,
+                    onDismiss = { largeTypePassword = null },
+                )
             }
 
             // Floating M3 Toast Snackbar
@@ -2222,7 +2281,7 @@ fun AegisAndroidM3App(
                                     val nextC = maxOf(currentCursor, mr.maxAcceptedUpdatedAt)
                                     val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, currentRing)
                                     if (mr.hasChanges || nextC > currentCursor) {
-                                        AndroidSecurity.saveOfflineCache(activity, email, saltB64, AegisCrypto.createCanary(currentRing), mr.records, nextC)
+                                        AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(currentRing), mr.records, nextC)
                                     }
                                     Triple(mr.records, p, nextC)
                                 }
@@ -2293,7 +2352,7 @@ fun AegisAndroidM3App(
                                         val nextC = maxOf(currentCursor, mr.maxAcceptedUpdatedAt)
                                         val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, currentRing)
                                         if (mr.hasChanges || nextC > currentCursor) {
-                                            AndroidSecurity.saveOfflineCache(activity, email, saltB64, AegisCrypto.createCanary(currentRing), mr.records, nextC)
+                                            AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(currentRing), mr.records, nextC)
                                         }
                                         Triple(mr.records, p, nextC)
                                     }
@@ -2355,7 +2414,7 @@ fun AegisAndroidM3App(
                                                     val nextC = maxOf(currentCursor, mr.maxAcceptedUpdatedAt)
                                                     val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, currentRing)
                                                     if (mr.hasChanges || nextC > currentCursor) {
-                                                        AndroidSecurity.saveOfflineCache(activity, email, saltB64, AegisCrypto.createCanary(currentRing), mr.records, nextC)
+                                                        AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(currentRing), mr.records, nextC)
                                                     }
                                                     Triple(mr.records, p, nextC)
                                                 }
@@ -2398,7 +2457,7 @@ fun AegisAndroidM3App(
                                                     val nextC = maxOf(currentCursor, mr.maxAcceptedUpdatedAt)
                                                     val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, currentRing)
                                                     if (mr.hasChanges || nextC > currentCursor) {
-                                                        AndroidSecurity.saveOfflineCache(activity, email, saltB64, AegisCrypto.createCanary(currentRing), mr.records, nextC)
+                                                        AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(currentRing), mr.records, nextC)
                                                     }
                                                     Triple(mr.records, p, nextC)
                                                 }
@@ -2430,7 +2489,10 @@ fun AegisAndroidM3App(
                 ) {
                     if (accsArr != null) {
                         for (i in 0 until accsArr.length()) {
-                            val lbl = accsArr.getJSONObject(i).optString("label", "主力号")
+                            val accItem = accsArr.getJSONObject(i)
+                            val lbl = accItem.optString("label", "")
+                                .ifBlank { accItem.optString("username", "") }
+                                .ifBlank { "#${i + 1}" }
                             val sel = selAccIdx == i
                             Surface(
                                 shape = RoundedCornerShape(999.dp),
@@ -2519,15 +2581,22 @@ fun AegisAndroidM3App(
                                             fontSize = 11.sp,
                                             color = m3.textMuted,
                                         )
-                                        Text(
-                                            if (showSecret) pw else "••••••••••••••",
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 14.sp,
-                                            color = m3.text,
-                                        )
+                                        if (showSecret) {
+                                            ColorCodedPasswordText(password = pw, m3 = m3, fontSize = 14.5.sp)
+                                        } else {
+                                            Text(
+                                                "••••••••••••••",
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 14.5.sp,
+                                                color = m3.text,
+                                            )
+                                        }
                                     }
                                     IconButton(onClick = { showSecret = !showSecret }) {
                                         Icon(if (showSecret) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, null, tint = m3.textMuted)
+                                    }
+                                    IconButton(onClick = { largeTypePassword = pw }) {
+                                        Icon(Icons.Rounded.ZoomIn, "大字模式", tint = m3.primary)
                                     }
                                     Button(
                                         onClick = { copyTracked("密码", pw) },
@@ -2540,16 +2609,19 @@ fun AegisAndroidM3App(
                             }
                             if (totpSec.isNotBlank()) {
                                 HorizontalDivider(color = m3.outlineVariant.copy(alpha = 0.5f))
-                                val (totpCode, rem) = remember(tickSec, totpSec) { AegisCrypto.generateTotp(totpSec) }
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Column(Modifier.weight(1f)) {
-                                        Text("TOTP 动态口令 · ${rem}s", fontSize = 11.sp, color = m3.textMuted)
-                                        Text(totpCode, fontFamily = FontFamily.Monospace, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = m3.primary)
-                                    }
+                                    TotpCountdownRing(
+                                        secretBase32 = totpSec,
+                                        m3 = m3,
+                                        modifier = Modifier.weight(1f),
+                                    )
                                     Surface(
                                         shape = RoundedCornerShape(999.dp),
                                         color = m3.surfaceLowest,
-                                        modifier = Modifier.clickable { copyTracked("验证码", totpCode.replace(" ", "")) },
+                                        modifier = Modifier.clickable {
+                                            val (curCode, _) = AegisCrypto.generateTotp(totpSec)
+                                            copyTracked("验证码", curCode.replace(" ", ""))
+                                        },
                                     ) {
                                         Text("复制", fontSize = 12.sp, color = m3.text, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
                                     }
@@ -2647,9 +2719,9 @@ fun AegisAndroidM3App(
         var newLabel by remember(curEditor) {
             mutableStateOf(
                 when (curEditor) {
-                    is AndroidEditorTarget.NewService -> "主力号"
-                    is AndroidEditorTarget.AppendAccount -> "账户 ${(existingSvc?.accounts?.size ?: 1) + 1}"
-                    is AndroidEditorTarget.EditAccount -> existingAccObj?.optString("label", "主力号") ?: "主力号"
+                    is AndroidEditorTarget.NewService -> ""
+                    is AndroidEditorTarget.AppendAccount -> ""
+                    is AndroidEditorTarget.EditAccount -> existingAccObj?.optString("label", "") ?: ""
                 }
             )
         }
@@ -2865,7 +2937,7 @@ fun AegisAndroidM3App(
                                 }
                                 val accJson = JSONObject()
                                     .put("id", accId)
-                                    .put("label", newLabel.trim().ifBlank { "主力号" })
+                                    .put("label", newLabel.trim())
                                     .put("username", newUsername.trim())
                                     .put("password", newPassword)
                                     .put("totpSecret", newTotp.trim())
@@ -2916,7 +2988,7 @@ fun AegisAndroidM3App(
                                     val nextC = maxOf(currentCursor, mr.maxAcceptedUpdatedAt)
                                     val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, currentRing)
                                     if (mr.hasChanges || nextC > currentCursor) {
-                                        AndroidSecurity.saveOfflineCache(activity, email, saltB64, AegisCrypto.createCanary(currentRing), mr.records, nextC)
+                                        AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(currentRing), mr.records, nextC)
                                     }
                                     Triple(mr.records, p, nextC)
                                 }
@@ -2945,7 +3017,7 @@ fun AegisAndroidM3App(
                                         val nextC = maxOf(currentCursor, mr.maxAcceptedUpdatedAt)
                                         val p = patchSummaries(currentServices, mr.records, mr.changedItemIds, currentRing)
                                         if (mr.hasChanges || nextC > currentCursor) {
-                                            AndroidSecurity.saveOfflineCache(activity, email, saltB64, AegisCrypto.createCanary(currentRing), mr.records, nextC)
+                                            AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(currentRing), mr.records, nextC)
                                         }
                                         Triple(mr.records, p, nextC)
                                     }

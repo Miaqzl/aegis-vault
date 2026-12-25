@@ -3,6 +3,7 @@ package com.aegisvault.android.net
 import com.aegisvault.android.crypto.AegisCrypto
 import com.aegisvault.android.crypto.DerivedKeyRing
 import com.aegisvault.android.crypto.EncryptedEnvelope
+import com.aegisvault.android.crypto.WrappedVaultKey
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -36,6 +37,7 @@ data class AuthLoginResult(
     val ring: DerivedKeyRing,
     val token: String,
     val saltB64: String,
+    val wrappedVaultKey: WrappedVaultKey,
     val records: List<CloudVaultRecord>,
 )
 
@@ -61,8 +63,8 @@ class AccountLoginLockedException(message: String, val lockedAt: Long? = null) :
 class SyncConflictException(val serverRevision: Long, message: String) : IllegalStateException(message)
 
 /**
- * Hardened OkHttp client with strict HTTPS/TLS 1.2+ and HMAC-SHA-256 anti-replay headers
- * matching our Cloudflare Worker (respects OS VPN/proxy while keeping strict cert verification).
+ * Hardened OkHttp client for AegisVault Pro v2:
+ * Ed25519 asymmetric zero-knowledge auth + VaultKey DEK + HMAC-SHA-256 anti-replay headers.
  */
 class CloudflareSyncClient(private val baseUrl: String) {
     private val jsonType = "application/json; charset=utf-8".toMediaType()
@@ -77,7 +79,7 @@ class CloudflareSyncClient(private val baseUrl: String) {
         val reqBuilder = Request.Builder()
             .url(fullUrl)
             .post(rawBody.toRequestBody(jsonType))
-            .header("User-Agent", "AegisVault-Android/2.0 (PureKotlin-ZeroWebView)")
+            .header("User-Agent", "AegisVault-Android/2.5 (PureKotlin-V2)")
 
         if (token != null) {
             val ts = System.currentTimeMillis().toString()
@@ -102,9 +104,7 @@ class CloudflareSyncClient(private val baseUrl: String) {
             val json = try { JSONObject(text) } catch (_: Exception) { JSONObject() }
             if (resp.code == 401) {
                 val baseMsg = json.optString("error", "HTTP 401 Unauthorized")
-                if (json.optBoolean("revoked", false)) {
-                    throw SessionRevokedException(baseMsg)
-                }
+                if (json.optBoolean("revoked", false)) throw SessionRevokedException(baseMsg)
                 throw UnauthorizedException(baseMsg)
             }
             if (resp.code == 423 && json.optBoolean("locked", false)) {
@@ -119,11 +119,11 @@ class CloudflareSyncClient(private val baseUrl: String) {
         }
     }
 
-    /** Silently authenticates using an existing DerivedKeyRing (for persistent login & 12h auto-renewal). */
+    /** Silently authenticates using Ed25519 private seed in an existing DerivedKeyRing. */
     fun authenticateWithRing(email: String, ring: DerivedKeyRing): String {
         val cleanEmail = email.trim().lowercase()
         val ch = postJson("/api/auth/challenge", JSONObject().put("email", cleanEmail))
-        val sig = AegisCrypto.signAuthChallenge(ring.authKey, cleanEmail, ch.getString("challenge"))
+        val sig = AegisCrypto.signAuthChallenge(ring.authEd25519Seed, cleanEmail, ch.getString("challenge"))
         val ver = postJson("/api/auth/verify", JSONObject().put("email", cleanEmail).put("signature", sig))
         return ver.getString("token")
     }
@@ -132,16 +132,22 @@ class CloudflareSyncClient(private val baseUrl: String) {
         val cleanEmail = email.trim().lowercase()
         val salt = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
         val saltB64 = AegisCrypto.b64Encode(salt)
-        val ring = AegisCrypto.deriveKeyRing(masterPassword, secretKey, salt)
+        val master = AegisCrypto.deriveMasterKeys(masterPassword, secretKey, salt)
+        val vk = AegisCrypto.generateVaultKey()
+        val wrappedVk = AegisCrypto.wrapVaultKey(vk, master.kek, cleanEmail)
+        val ring = AegisCrypto.createVaultKeyRing(master, vk)
+        val authPubKey = AegisCrypto.b64Encode(master.authPubKey)
+        master.wipe()
+        vk.fill(0)
         try {
-            val verifier = AegisCrypto.computeAuthVerifier(ring.authKey, cleanEmail)
             try {
                 postJson(
                     "/api/auth/register",
                     JSONObject()
                         .put("email", cleanEmail)
                         .put("saltB64", saltB64)
-                        .put("authVerifier", verifier)
+                        .put("authPubKey", authPubKey)
+                        .put("wrappedVaultKey", wrappedVk.toJson())
                 )
             } catch (e: Exception) {
                 if (e.message?.contains("already", ignoreCase = true) == true || e.message?.contains("409") == true) {
@@ -150,7 +156,7 @@ class CloudflareSyncClient(private val baseUrl: String) {
                 throw e
             }
             val token = authenticateWithRing(cleanEmail, ring)
-            return AuthLoginResult(ring, token, saltB64, emptyList())
+            return AuthLoginResult(ring, token, saltB64, wrappedVk, emptyList())
         } catch (e: Exception) {
             ring.wipe()
             throw e
@@ -168,19 +174,29 @@ class CloudflareSyncClient(private val baseUrl: String) {
             )
         } catch (e: Exception) {
             if (e.message?.contains("not found", ignoreCase = true) == true || e.message?.contains("404") == true) {
-                throw IllegalStateException("云端未找到该账号：请先在电脑端点击「云同步」，或在此切换到「注册新账号」")
+                throw IllegalStateException("云端未找到该账号：请先在电脑端同步，或在此切换到「注册新账号」")
             }
             throw e
         }
         val saltB64 = ch.getString("saltB64")
         val salt = AegisCrypto.b64Decode(saltB64)
-        val ring = AegisCrypto.deriveKeyRing(masterPassword, secretKey, salt)
+        val wrappedVk = WrappedVaultKey.fromJson(ch.getJSONObject("wrappedVaultKey"))
+        val master = AegisCrypto.deriveMasterKeys(masterPassword, secretKey, salt)
+        val vk = try {
+            AegisCrypto.unwrapVaultKey(wrappedVk, master.kek, cleanEmail)
+        } catch (e: Exception) {
+            master.wipe()
+            throw IllegalStateException("主密码或 Secret Key 验证失败", e)
+        }
+        val ring = AegisCrypto.createVaultKeyRing(master, vk)
+        master.wipe()
+        vk.fill(0)
         try {
-            val sig = AegisCrypto.signAuthChallenge(ring.authKey, cleanEmail, ch.getString("challenge"))
+            val sig = AegisCrypto.signAuthChallenge(ring.authEd25519Seed, cleanEmail, ch.getString("challenge"))
             val ver = postJson("/api/auth/verify", JSONObject().put("email", cleanEmail).put("signature", sig))
             val token = ver.getString("token")
             val records = pullAllRecords(token, 0L)
-            return AuthLoginResult(ring, token, saltB64, records)
+            return AuthLoginResult(ring, token, saltB64, wrappedVk, records)
         } catch (e: Exception) {
             ring.wipe()
             throw e
@@ -195,7 +211,6 @@ class CloudflareSyncClient(private val baseUrl: String) {
             val item = arr.getJSONObject(i)
             val itemId = item.getString("itemId")
             val env = EncryptedEnvelope.fromJson(item.getJSONObject("envelope"))
-            // Reject cross-item envelope transplant if outer record itemId mismatches envelope.itemId
             if (itemId != env.itemId) continue
             records.add(
                 CloudVaultRecord(
@@ -210,11 +225,6 @@ class CloudflareSyncClient(private val baseUrl: String) {
         return records
     }
 
-    /**
-     * Pushes an encrypted envelope with optimistic concurrency (`baseRevision`).
-     * Never silently overwrites newer edits from another device: throws [SyncConflictException]
-     * so the UI refreshes the latest cloud version and prevents accidental data loss.
-     */
     fun pushEnvelope(
         token: String,
         itemId: String,
@@ -232,10 +242,7 @@ class CloudflareSyncClient(private val baseUrl: String) {
         val conflicts = res.optJSONArray("conflicts")
         if (conflicts != null && conflicts.length() > 0) {
             val serverRev = conflicts.getJSONObject(0).optLong("serverRevision", baseRevision + 1)
-            throw SyncConflictException(
-                serverRev,
-                "检测到另一台设备刚刚更新了该条目，已自动同步最新版本，请核对后再保存"
-            )
+            throw SyncConflictException(serverRev, "检测到另一台设备刚刚更新了该条目，已自动同步最新版本")
         }
         val accepted = res.optJSONArray("accepted")
         if (accepted != null && accepted.length() > 0) {
@@ -253,18 +260,18 @@ class CloudflareSyncClient(private val baseUrl: String) {
             try {
                 val envObj = r.getJSONObject("actionEnvelope")
                 val challengeNonce = r.getString("challengeNonce")
-                if (envObj.optString("alg") == "X25519-REMOTE-LOGIN-V1") {
+                if (envObj.optString("alg") == "X25519-REMOTE-LOGIN-V2") {
                     val winPubB64 = envObj.optString("winPubKeyB64", "")
                     val hmacSig = envObj.optString("hmacSig", "")
                     if (winPubB64.isNotBlank() &&
-                        AegisCrypto.verifyRemoteLoginRequest(ring.authKey, winPubB64, challengeNonce, hmacSig)
+                        AegisCrypto.verifyRemoteLoginRequest(ring.approvalMacKey, winPubB64, challengeNonce, hmacSig)
                     ) {
                         out.add(
                             PendingApprovalItem(
                                 requestId = r.getString("requestId"),
                                 deviceName = r.optString("deviceName", "Windows PC"),
-                                actionTitle = "Windows 电脑请求一键免密登录",
-                                actionDetail = "验证扫脸或锁屏密码后，将通过 X25519 端到端加密通道安全放行电脑端解锁（Cloudflare 无法窥探）",
+                                actionTitle = "Windows 电脑请求一键免密登录 (v2)",
+                                actionDetail = "验证扫脸或锁屏密码后，通过 X25519 v2 端到端通道安全传回 32B VaultKey",
                                 challengeNonce = challengeNonce,
                                 actionDigest = AegisCrypto.computeRemoteLoginActionDigest(winPubB64, hmacSig),
                                 expiresAt = r.getLong("expiresAt"),
@@ -288,9 +295,7 @@ class CloudflareSyncClient(private val baseUrl: String) {
                         expiresAt = r.getLong("expiresAt"),
                     )
                 )
-            } catch (_: Exception) {
-                // Skip undecryptable or unauthenticated foreign request
-            }
+            } catch (_: Exception) {}
         }
         return out
     }
@@ -298,14 +303,14 @@ class CloudflareSyncClient(private val baseUrl: String) {
     fun respondApproval(token: String, ring: DerivedKeyRing, item: PendingApprovalItem, approve: Boolean) {
         val decision = if (approve) "approved" else "denied"
         val wrappedPayload: String? = if (approve && item.isRemoteLogin && !item.remoteWinPubKeyB64.isNullOrBlank()) {
-            AegisCrypto.wrapKeysForRemoteLogin(ring, item.remoteWinPubKeyB64, item.challengeNonce)
+            AegisCrypto.wrapVaultKeyForRemoteLogin(ring, item.remoteWinPubKeyB64, item.challengeNonce)
         } else {
             null
         }
         val payloadDigest = AegisCrypto.computePayloadDigest(wrappedPayload)
         val sig = if (approve) {
             AegisCrypto.signApprovalDecisionV2(
-                ring.authKey,
+                ring.approvalMacKey,
                 item.requestId,
                 item.challengeNonce,
                 decision,
@@ -325,26 +330,15 @@ class CloudflareSyncClient(private val baseUrl: String) {
         postJson("/api/approval/respond", body, token)
     }
 
-    /** Active Defense: Remote Kill-Switch — revokes all other sessions (Windows PCs) within seconds. */
     fun revokeAllOtherSessions(token: String, deviceName: String): Pair<Int, String> {
-        val res = postJson(
-            "/api/security/revoke-all",
-            JSONObject().put("deviceName", deviceName),
-            token,
-        )
+        val res = postJson("/api/security/revoke-all", JSONObject().put("deviceName", deviceName), token)
         return Pair(res.optInt("sessionVersion", 1), res.getString("token"))
     }
 
-    /** Active Defense: Explicit recovery unlock on a surviving trusted session after remote revoke. */
     fun unlockAccountLogin(token: String, deviceName: String) {
-        postJson(
-            "/api/security/unlock-login",
-            JSONObject().put("deviceName", deviceName),
-            token,
-        )
+        postJson("/api/security/unlock-login", JSONObject().put("deviceName", deviceName), token)
     }
 
-    /** Active Defense: Fetch recent Cloudflare edge security audit events & current session version. */
     fun fetchSecurityEvents(token: String): SecurityEventsResponse {
         val res = postJson("/api/security/events", JSONObject(), token)
         val sv = res.optInt("sessionVersion", 1)

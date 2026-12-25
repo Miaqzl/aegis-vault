@@ -17,12 +17,15 @@ import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import com.aegisvault.android.crypto.AegisCrypto
 import com.aegisvault.android.crypto.DerivedKeyRing
 import com.aegisvault.android.crypto.EncryptedEnvelope
+import com.aegisvault.android.crypto.WrappedVaultKey
 import com.aegisvault.android.net.CloudVaultRecord
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -32,24 +35,24 @@ import javax.crypto.spec.GCMParameterSpec
 data class OfflineVaultCache(
     val email: String,
     val saltB64: String,
+    val wrappedVaultKey: WrappedVaultKey?,
     val canaryEnvelope: EncryptedEnvelope?,
     val records: List<CloudVaultRecord>,
     val lastPullSince: Long = 0L,
 )
 
 object AndroidSecurity {
-    private const val KEYSTORE_ALIAS = "aegis_vault_hw_secret_key_v1"
+    private const val KEYSTORE_ALIAS = "aegis_vault_hw_secret_key_v2"
     private const val KEYSTORE_AUTH_ALIAS = "aegis_vault_hw_auth_key_v2"
-    private const val PREF_NAME = "aegis_hw_vault"
+    private const val PREF_NAME = "aegis_hw_vault_v2"
     private const val KEY_BLOB = "sk_hw_blob"
-    private const val RING_BLOB = "ring_hw_blob"
-    private const val RING_AUTH_BLOB = "ring_hw_auth_blob"
-    private const val OFFLINE_CACHE_FILE = "vault_cache.json"
+    private const val RING_BLOB = "ring_hw_blob_v2"
+    private const val RING_AUTH_BLOB = "ring_hw_auth_blob_v2"
+    private const val OFFLINE_CACHE_FILE = "vault_cache_v2.json"
 
-    private const val UI_PREF_NAME = "aegis_ui_prefs"
+    private const val UI_PREF_NAME = "aegis_ui_prefs_v2"
     val DEFAULT_SERVER_URL: String = com.aegisvault.android.BuildConfig.DEFAULT_SERVER_URL
 
-    /** Blocks screenshots, screen recording, and hides recent-apps thumbnail preview. */
     fun enableFlagSecure(activity: Activity) {
         activity.window.setFlags(
             WindowManager.LayoutParams.FLAG_SECURE,
@@ -57,9 +60,13 @@ object AndroidSecurity {
         )
     }
 
-    /** Copies secret with Android 13+ EXTRA_IS_SENSITIVE flag and auto-clears after 20s. */
+    /**
+     * Copies secret with Android 13+ EXTRA_IS_SENSITIVE flag and hash-checked 20s auto-clear:
+     * NEVER clobbers newer text copied by the user from another app!
+     */
     fun copySensitiveClipboard(context: Context, label: String, secret: String, clearAfterSec: Long = 20) {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val expectedHash = AegisCrypto.sha256B64(secret)
         val clip = ClipData.newPlainText(label, secret)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             clip.description.extras = PersistableBundle().apply {
@@ -69,21 +76,25 @@ object AndroidSecurity {
         cm.setPrimaryClip(clip)
         Handler(Looper.getMainLooper()).postDelayed({
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    cm.clearPrimaryClip()
-                } else {
-                    cm.setPrimaryClip(ClipData.newPlainText("", ""))
+                val curText = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
+                if (curText != null && AegisCrypto.sha256B64(curText) == expectedHash) {
+                    clearClipboardNow(context)
                 }
             } catch (_: Exception) {}
         }, clearAfterSec * 1000)
     }
 
-    /**
-     * Triggers BiometricPrompt.
-     * - When `requireHardwareStrong` is true (unlocking a Keystore TEE user-auth-gated key),
-     *   uses BIOMETRIC_STRONG | DEVICE_CREDENTIAL so the OS Keystore TEE strictly authorizes decryption.
-     * - Otherwise uses BIOMETRIC_WEAK | DEVICE_CREDENTIAL to prioritize 2D Face Unlock + Screen PIN.
-     */
+    fun clearClipboardNow(context: Context) {
+        try {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                cm.clearPrimaryClip()
+            } else {
+                cm.setPrimaryClip(ClipData.newPlainText("", ""))
+            }
+        } catch (_: Exception) {}
+    }
+
     fun authenticateBiometric(
         activity: FragmentActivity,
         title: String,
@@ -98,8 +109,7 @@ object AndroidSecurity {
             BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL
         }
         val bm = BiometricManager.from(activity)
-        val canAuth = bm.canAuthenticate(authenticators)
-        if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
+        if (bm.canAuthenticate(authenticators) != BiometricManager.BIOMETRIC_SUCCESS) {
             onError("当前设备未设置生物识别或锁屏密码，请先在系统安全设置中开启")
             return
         }
@@ -186,19 +196,13 @@ object AndroidSecurity {
         }
     }
 
-    /**
-     * Seals 128-byte DerivedKeyRing into Android Keystore hardware AES-256-GCM.
-     * When `requireHardwareAuth` is true, seals under `KEYSTORE_AUTH_ALIAS` (TEE-enforced
-     * `setUserAuthenticationRequired(true)`) and deletes the non-auth blob so decryption is
-     * mathematically blocked by the Android OS Keystore until the user authenticates.
-     */
+    /** Seals 96-byte v2 VaultKeyRing (`authEd25519Seed || approvalMacKey || vaultKey`) in Android Keystore. */
     fun saveKeyRingHardware(context: Context, ring: DerivedKeyRing, requireHardwareAuth: Boolean = false) {
-        val raw = ByteArray(128)
+        val raw = ByteArray(96)
         try {
-            System.arraycopy(ring.authKey, 0, raw, 0, 32)
-            System.arraycopy(ring.innerKey, 0, raw, 32, 32)
-            System.arraycopy(ring.customKey, 0, raw, 64, 32)
-            System.arraycopy(ring.outerKey, 0, raw, 96, 32)
+            System.arraycopy(ring.authEd25519Seed, 0, raw, 0, 32)
+            System.arraycopy(ring.approvalMacKey, 0, raw, 32, 32)
+            System.arraycopy(ring.vaultKey, 0, raw, 64, 32)
             val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit()
             if (requireHardwareAuth) {
                 val packed = encryptWithKeystore(raw, KEYSTORE_AUTH_ALIAS, requireUserAuth = true)
@@ -226,15 +230,14 @@ object AndroidSecurity {
         }
         return try {
             val raw = decryptWithKeystore(packed, alias, reqAuth) ?: return null
-            if (raw.size != 128) {
+            if (raw.size != 96) {
                 raw.fill(0)
                 return null
             }
             val ring = DerivedKeyRing(
-                authKey = raw.copyOfRange(0, 32),
-                innerKey = raw.copyOfRange(32, 64),
-                customKey = raw.copyOfRange(64, 96),
-                outerKey = raw.copyOfRange(96, 128),
+                authEd25519Seed = raw.copyOfRange(0, 32),
+                approvalMacKey = raw.copyOfRange(32, 64),
+                vaultKey = raw.copyOfRange(64, 96),
             )
             raw.fill(0)
             ring
@@ -258,78 +261,74 @@ object AndroidSecurity {
 
     fun saveEmail(context: Context, email: String) {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString("saved_email", email.trim().lowercase())
-            .commit()
+            .edit().putString("saved_email", email.trim().lowercase()).commit()
     }
 
-    fun loadEmail(context: Context): String {
-        return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .getString("saved_email", "") ?: ""
-    }
+    fun loadEmail(context: Context): String =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getString("saved_email", "") ?: ""
 
     fun saveThemePrefs(context: Context, seedName: String, darkMode: Boolean) {
         context.getSharedPreferences(UI_PREF_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString("m3_seed", seedName)
-            .putBoolean("m3_dark", darkMode)
-            .commit()
+            .edit().putString("m3_seed", seedName).putBoolean("m3_dark", darkMode).commit()
     }
 
     fun loadThemePrefs(context: Context): Pair<String, Boolean> {
         val sp = context.getSharedPreferences(UI_PREF_NAME, Context.MODE_PRIVATE)
-        return Pair(sp.getString("m3_seed", "INDIGO") ?: "INDIGO", sp.getBoolean("m3_dark", false))
+        return Pair(sp.getString("m3_seed", "PURE_WHITE") ?: "PURE_WHITE", sp.getBoolean("m3_dark", false))
     }
 
     fun saveServerUrl(context: Context, url: String) {
         val clean = url.trim().ifBlank { DEFAULT_SERVER_URL }
         val prev = loadServerUrl(context)
         context.getSharedPreferences(UI_PREF_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString("server_url", clean)
-            .commit()
+            .edit().putString("server_url", clean).commit()
         if (prev.trimEnd('/') != clean.trimEnd('/')) {
             resetOfflineCacheCursor(context)
         }
     }
 
-    fun loadServerUrl(context: Context): String {
-        return context.getSharedPreferences(UI_PREF_NAME, Context.MODE_PRIVATE)
-            .getString("server_url", DEFAULT_SERVER_URL)
-            ?.takeIf { it.isNotBlank() } ?: DEFAULT_SERVER_URL
-    }
+    fun loadServerUrl(context: Context): String =
+        context.getSharedPreferences(UI_PREF_NAME, Context.MODE_PRIVATE)
+            .getString("server_url", DEFAULT_SERVER_URL)?.takeIf { it.isNotBlank() } ?: DEFAULT_SERVER_URL
 
-    /** Persistent Login defaults to TRUE on personal mobile devices as requested. */
     fun savePersistentLogin(context: Context, enabled: Boolean) {
         context.getSharedPreferences(UI_PREF_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean("persistent_login", enabled)
-            .commit()
+            .edit().putBoolean("persistent_login", enabled).commit()
     }
 
     fun loadPersistentLogin(context: Context): Boolean =
-        context.getSharedPreferences(UI_PREF_NAME, Context.MODE_PRIVATE)
-            .getBoolean("persistent_login", true)
+        context.getSharedPreferences(UI_PREF_NAME, Context.MODE_PRIVATE).getBoolean("persistent_login", true)
 
     fun saveRequireBiometricOnOpen(context: Context, enabled: Boolean) {
         context.getSharedPreferences(UI_PREF_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean("require_biometric_on_open", enabled)
-            .commit()
+            .edit().putBoolean("require_biometric_on_open", enabled).commit()
     }
 
     fun loadRequireBiometricOnOpen(context: Context): Boolean =
-        context.getSharedPreferences(UI_PREF_NAME, Context.MODE_PRIVATE)
-            .getBoolean("require_biometric_on_open", false)
+        context.getSharedPreferences(UI_PREF_NAME, Context.MODE_PRIVATE).getBoolean("require_biometric_on_open", false)
 
-    /**
-     * Saves 100% encrypted 3-layer ciphertexts locally (zero plaintext) so Android works offline
-     * and opens instantly on startup before cloud sync completes.
-     */
+    /** Crash-safe atomic write with fsync + backup rotation. */
+    private fun atomicWriteFile(file: File, text: String) {
+        val tmp = File(file.parentFile, "${file.name}.tmp")
+        val bak = File(file.parentFile, "${file.name}.bak")
+        if (file.exists()) {
+            try { file.copyTo(bak, overwrite = true) } catch (_: Exception) {}
+        }
+        FileOutputStream(tmp).use { fos ->
+            fos.write(text.toByteArray(Charsets.UTF_8))
+            fos.fd.sync()
+        }
+        if (!tmp.renameTo(file)) {
+            file.writeText(text, Charsets.UTF_8)
+            tmp.delete()
+        }
+    }
+
     fun saveOfflineCache(
         context: Context,
         email: String,
         saltB64: String,
+        wrappedVaultKey: WrappedVaultKey?,
         canaryEnvelope: EncryptedEnvelope?,
         records: List<CloudVaultRecord>,
         lastPullSince: Long = 0L,
@@ -338,6 +337,7 @@ object AndroidSecurity {
             File(context.filesDir, OFFLINE_CACHE_FILE),
             email,
             saltB64,
+            wrappedVaultKey,
             canaryEnvelope,
             records,
             lastPullSince,
@@ -348,6 +348,7 @@ object AndroidSecurity {
         file: File,
         email: String,
         saltB64: String,
+        wrappedVaultKey: WrappedVaultKey?,
         canaryEnvelope: EncryptedEnvelope?,
         records: List<CloudVaultRecord>,
         lastPullSince: Long = 0L,
@@ -370,10 +371,9 @@ object AndroidSecurity {
                 .put("updatedAt", System.currentTimeMillis())
                 .put("lastPullSince", lastPullSince.coerceAtLeast(0L))
                 .put("records", arr)
-            if (canaryEnvelope != null) {
-                root.put("canaryEnvelope", canaryEnvelope.toJson())
-            }
-            file.writeText(root.toString(), Charsets.UTF_8)
+            if (wrappedVaultKey != null) root.put("wrappedVaultKey", wrappedVaultKey.toJson())
+            if (canaryEnvelope != null) root.put("canaryEnvelope", canaryEnvelope.toJson())
+            atomicWriteFile(file, root.toString())
         } catch (_: Exception) {}
     }
 
@@ -386,7 +386,7 @@ object AndroidSecurity {
             if (!file.exists()) return
             val root = JSONObject(file.readText(Charsets.UTF_8))
             root.put("lastPullSince", 0L)
-            file.writeText(root.toString(), Charsets.UTF_8)
+            atomicWriteFile(file, root.toString())
         } catch (_: Exception) {}
     }
 
@@ -394,38 +394,42 @@ object AndroidSecurity {
         loadOfflineCacheFromFile(File(context.filesDir, OFFLINE_CACHE_FILE))
 
     internal fun loadOfflineCacheFromFile(file: File): OfflineVaultCache? {
-        return try {
-            if (!file.exists()) return null
-            val root = JSONObject(file.readText(Charsets.UTF_8))
-            val email = root.optString("email", "")
-            val saltB64 = root.optString("saltB64", "")
-            val lastPullSince = root.optLong("lastPullSince", 0L).coerceAtLeast(0L)
-            val canaryObj = root.optJSONObject("canaryEnvelope")
-            val canary = canaryObj?.let { EncryptedEnvelope.fromJson(it) }
-            val arr = root.optJSONArray("records") ?: JSONArray()
-            val recs = ArrayList<CloudVaultRecord>(arr.length())
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                recs.add(
-                    CloudVaultRecord(
-                        itemId = o.getString("itemId"),
-                        envelope = EncryptedEnvelope.fromJson(o.getJSONObject("envelope")),
-                        revision = o.optLong("revision", 1L),
-                        deleted = o.optBoolean("deleted", false),
-                        updatedAt = o.optLong("updatedAt", 0L),
+        val candidates = listOf(file, File(file.parentFile, "${file.name}.bak"))
+        for (cand in candidates) {
+            if (!cand.exists()) continue
+            try {
+                val root = JSONObject(cand.readText(Charsets.UTF_8))
+                val email = root.optString("email", "")
+                val saltB64 = root.optString("saltB64", "")
+                val lastPullSince = root.optLong("lastPullSince", 0L).coerceAtLeast(0L)
+                val wvk = root.optJSONObject("wrappedVaultKey")?.let { WrappedVaultKey.fromJson(it) }
+                val canary = root.optJSONObject("canaryEnvelope")?.let { EncryptedEnvelope.fromJson(it) }
+                val arr = root.optJSONArray("records") ?: JSONArray()
+                val recs = ArrayList<CloudVaultRecord>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    recs.add(
+                        CloudVaultRecord(
+                            itemId = o.getString("itemId"),
+                            envelope = EncryptedEnvelope.fromJson(o.getJSONObject("envelope")),
+                            revision = o.optLong("revision", 1L),
+                            deleted = o.optBoolean("deleted", false),
+                            updatedAt = o.optLong("updatedAt", 0L),
+                        )
                     )
-                )
+                }
+                return OfflineVaultCache(email, saltB64, wvk, canary, recs, lastPullSince)
+            } catch (_: Exception) {
+                continue
             }
-            OfflineVaultCache(email, saltB64, canary, recs, lastPullSince)
-        } catch (_: Exception) {
-            null
         }
+        return null
     }
 
     fun clearOfflineCache(context: Context) {
         try {
-            val f = File(context.filesDir, OFFLINE_CACHE_FILE)
-            if (f.exists()) f.delete()
+            File(context.filesDir, OFFLINE_CACHE_FILE).delete()
+            File(context.filesDir, "$OFFLINE_CACHE_FILE.bak").delete()
         } catch (_: Exception) {}
     }
 
@@ -434,16 +438,9 @@ object AndroidSecurity {
         clearOfflineCache(context)
         try {
             val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-            if (ks.containsAlias(KEYSTORE_ALIAS)) {
-                ks.deleteEntry(KEYSTORE_ALIAS)
-            }
-            if (ks.containsAlias(KEYSTORE_AUTH_ALIAS)) {
-                ks.deleteEntry(KEYSTORE_AUTH_ALIAS)
-            }
+            if (ks.containsAlias(KEYSTORE_ALIAS)) ks.deleteEntry(KEYSTORE_ALIAS)
+            if (ks.containsAlias(KEYSTORE_AUTH_ALIAS)) ks.deleteEntry(KEYSTORE_AUTH_ALIAS)
         } catch (_: Exception) {}
-        try {
-            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("", ""))
-        } catch (_: Exception) {}
+        clearClipboardNow(context)
     }
 }

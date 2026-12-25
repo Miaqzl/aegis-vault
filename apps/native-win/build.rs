@@ -1,11 +1,11 @@
 fn main() {
-    println!("cargo:rerun-if-changed=../tauri-app/src-tauri/icons/icon.ico");
+    println!("cargo:rerun-if-changed=assets/icon.ico");
     #[cfg(windows)]
     {
         let mut res = winres::WindowsResource::new();
-        res.set_icon("../tauri-app/src-tauri/icons/icon.ico");
-        res.set("ProductName", "AegisVault");
-        res.set("FileDescription", "AegisVault Zero-Knowledge Hardened Password Manager");
+        res.set_icon("assets/icon.ico");
+        res.set("ProductName", "AegisVault Pro");
+        res.set("FileDescription", "AegisVault Pro v2 - Pure-Rust Zero-WebView Zero-Knowledge Password Manager");
         res.compile().expect("Failed to compile Windows icon resource");
     }
 }

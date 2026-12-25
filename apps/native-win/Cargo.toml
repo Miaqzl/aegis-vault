@@ -1,17 +1,24 @@
 [package]
 name = "aegis-vault-native"
-version = "2.0.0"
+version = "2.5.0"
 edition = "2021"
-description = "AegisVault - 100% Pure Rust Zero-WebView Hardened Apple-HIG Password Manager"
+description = "AegisVault Pro v2 - 100% Pure Rust Zero-WebView Hardened Password Manager (Iced GPU UI)"
 
 [build-dependencies]
 winres = "0.1"
 
 [dependencies]
-eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow"] }
-egui = "0.29"
+iced = { version = "0.13.1", default-features = false, features = [
+  "wgpu",
+  "tiny-skia",
+  "canvas",
+  "multi-window",
+  "svg",
+  "tokio",
+  "advanced",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
 raw-window-handle = "0.6"
-image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
@@ -26,17 +33,24 @@ sha2 = "0.10"
 blake3 = "1.5"
 chacha20poly1305 = "0.10"
 aes-gcm = "0.10"
+aes-gcm-siv = "0.11.1"
+ed25519-dalek = { version = "2.1.1", features = ["zeroize"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
+zxcvbn = "3.1.2"
+eff-wordlist = "1.0.3"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rfd = "0.15"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
+  "Foundation",
+  "Security_Credentials_UI",
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Security_Cryptography",
+  "Win32_System_Com",
   "Win32_System_Threading",
   "Win32_System_ProcessStatus",
   "Win32_System_Diagnostics_Debug",
@@ -44,12 +58,17 @@ windows = { version = "0.58", features = [
   "Win32_System_Memory",
   "Win32_System_DataExchange",
   "Win32_System_Ole",
+  "Win32_System_Registry",
+  "Win32_System_StationsAndDesktops",
+  "Win32_System_WinRT",
+  "Win32_Storage_FileSystem",
+  "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",
 ] }
 
 [profile.release]
 panic = "abort"
 codegen-units = 1
-lto = true
-opt-level = "z"
+lto = "thin"
+opt-level = 3
 strip = true

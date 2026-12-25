@@ -1,15 +1,20 @@
--- AegisVault Zero-Knowledge D1 Schema
--- Strictly stores ONLY opaque 3-layer encrypted envelopes, public KDF salts,
--- and ephemeral zero-knowledge approval/X25519 relay requests.
--- Master passwords, Secret Keys, and plaintext credentials NEVER touch Cloudflare.
+-- AegisVault Pro v2 Zero-Knowledge D1 Schema
+-- Strictly stores ONLY:
+--   * Public Ed25519 authentication key (NOT password-equivalent; D1 leak cannot forge login)
+--   * AEAD-wrapped VaultKey envelope (encrypted client-side with KEK derived from Master Password + Secret Key)
+--   * Opaque dual-AEAD encrypted envelopes (XChaCha20-Poly1305 -> AES-256-GCM-SIV)
+--   * Ephemeral X25519 v2 approval/login relay envelopes
 
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   email TEXT NOT NULL UNIQUE,
   salt_b64 TEXT NOT NULL,
   kdf_params_json TEXT NOT NULL,
-  auth_verifier TEXT NOT NULL,
+  auth_pubkey TEXT NOT NULL,
+  wrapped_vault_key_json TEXT NOT NULL,
   session_version INTEGER NOT NULL DEFAULT 1,
+  login_locked INTEGER NOT NULL DEFAULT 0,
+  auth_locked_at INTEGER,
   created_at INTEGER NOT NULL
 );
 
