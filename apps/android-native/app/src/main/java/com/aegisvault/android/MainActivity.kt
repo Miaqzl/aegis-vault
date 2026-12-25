@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -2422,7 +2423,7 @@ fun AegisAndroidM3App(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Spacer(Modifier.width(4.dp))
-                                Icon(Icons.Rounded.OpenInNew, "打开网址", tint = m3.primary, modifier = Modifier.size(13.dp))
+                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, "打开网址", tint = m3.primary, modifier = Modifier.size(13.dp))
                             }
                         } else {
                             Text(activeDetailSvc.url.ifBlank { "零知识三层加密条目" }, fontSize = 12.sp, color = m3.textMuted)
