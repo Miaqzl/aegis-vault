@@ -1,7 +1,7 @@
 use crate::crypto;
 use crate::i18n::{t, tf};
 use crate::models::{
-    now_ms, AccountSecret, AccountSummary, ColdBackupBundle, PasswordHistoryEntry,
+    now_ms, AccountSecret, AccountSummary, ColdBackupBundle, CustomField, PasswordHistoryEntry,
     StoredEncryptedRecord, VaultMeta, VaultServiceSecret, VaultServiceSummary,
 };
 use crate::password_tools;
@@ -15,7 +15,7 @@ use crate::ui::{
 use crate::vault::{self, RemoteLoginPollResult, VaultSession};
 use crate::win_security::platform;
 use iced::keyboard;
-use iced::widget::{scrollable, text_input};
+use iced::widget::{scrollable, text_editor, text_input};
 use iced::{window, Size, Task};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -101,6 +101,7 @@ impl AegisApp {
         self.jit_reveal = None;
         self.large_type_pw = None;
         self.editor = None;
+        self.confirm_delete_subaccount = None;
         self.pending_confirm = None;
         self.decoy_mode = false;
         self.master_pw_input.zeroize();
@@ -371,6 +372,10 @@ impl AegisApp {
                     }
                     if self.large_type_pw.is_some() {
                         return self.update(Message::CloseLargeType);
+                    }
+                    if self.confirm_delete_subaccount.is_some() {
+                        self.confirm_delete_subaccount = None;
+                        return Task::none();
                     }
                     if !self.search_query.is_empty() {
                         self.search_query.clear();
@@ -1147,6 +1152,7 @@ impl AegisApp {
                 self.selected_account_idx = 0;
                 self.jit_reveal = None;
                 self.large_type_pw = None;
+                self.confirm_delete_subaccount = None;
                 self.last_activity = Instant::now();
                 touch_activity();
                 Task::none()
@@ -1155,6 +1161,7 @@ impl AegisApp {
                 self.selected_account_idx = idx;
                 self.jit_reveal = None;
                 self.large_type_pw = None;
+                self.confirm_delete_subaccount = None;
                 Task::none()
             }
             Message::JumpToService(id) => {
@@ -1216,6 +1223,7 @@ impl AegisApp {
                         password: acc.password.clone(),
                         totp_secret: acc.totp_secret.clone(),
                         notes: acc.notes.clone(),
+                        custom_fields: acc.custom_fields.clone(),
                         password_history: acc.password_history.clone(),
                         expires_at: Instant::now() + Duration::from_secs(45),
                     });
@@ -1252,9 +1260,13 @@ impl AegisApp {
                             self.copy_tracked(t(self.lang, "vault.field_password"), &acc.password)
                         }
                         "totp" => {
-                            let (code, _, _) =
-                                password_tools::generate_totp_smooth(&acc.totp_secret);
-                            self.copy_tracked("TOTP", &code);
+                            if let Some((code, _, _)) =
+                                password_tools::try_generate_totp_smooth(&acc.totp_secret)
+                            {
+                                self.copy_tracked("TOTP", &code);
+                            } else {
+                                self.set_toast(t(self.lang, "vault.totp_invalid"));
+                            }
                         }
                         _ => {}
                     }
@@ -1312,6 +1324,51 @@ impl AegisApp {
                 }
                 Task::none()
             }
+            Message::RequestDeleteSubAccount(sid, aid) => {
+                self.confirm_delete_subaccount = Some((sid, aid));
+                Task::none()
+            }
+            Message::CancelDeleteSubAccount => {
+                self.confirm_delete_subaccount = None;
+                Task::none()
+            }
+            Message::ConfirmDeleteSubAccount(sid, aid) => {
+                self.confirm_delete_subaccount = None;
+                if self.decoy_mode {
+                    return Task::none();
+                }
+                if let Some(rec) = self.records.iter().find(|r| r.item_id == sid).cloned() {
+                    if let Some(sess) = self.session.as_mut() {
+                        if let Ok(mut svc) = sess.decrypt_record_jit(&rec.item_id, &rec.envelope) {
+                            if svc.accounts.len() > 1 {
+                                let before = svc.accounts.len();
+                                svc.accounts.retain(|a| a.id != aid);
+                                if svc.accounts.len() < before && !svc.accounts.is_empty() {
+                                    svc.updated_at = now_ms();
+                                    if let Ok(env) = sess.encrypt_service(&svc) {
+                                        if let Some(slot) =
+                                            self.records.iter_mut().find(|r| r.item_id == sid)
+                                        {
+                                            slot.envelope = env;
+                                            slot.updated_at = svc.updated_at;
+                                            slot.dirty = true;
+                                        }
+                                        let _ = vault::save_records(&self.records);
+                                        self.summaries = sess.build_summaries(&self.records);
+                                        self.selected_account_idx = self
+                                            .selected_account_idx
+                                            .min(svc.accounts.len().saturating_sub(1));
+                                        self.jit_reveal = None;
+                                        self.large_type_pw = None;
+                                        self.set_toast(t(self.lang, "toast.subaccount_deleted"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
 
             // ===== Editor (strictly empty label & password on new item!) =====
             Message::OpenNewServiceModal => {
@@ -1326,7 +1383,7 @@ impl AegisApp {
                     password: String::new(),
                     original_password: String::new(),
                     totp_secret: String::new(),
-                    notes: String::new(),
+                    notes_content: text_editor::Content::new(),
                     is_honeypot: false,
                     favorite: false,
                     password_history: Vec::new(),
@@ -1347,7 +1404,7 @@ impl AegisApp {
                         password: String::new(),
                         original_password: String::new(),
                         totp_secret: String::new(),
-                        notes: String::new(),
+                        notes_content: text_editor::Content::new(),
                         is_honeypot: svc.is_honeypot,
                         favorite: svc.favorite,
                         password_history: Vec::new(),
@@ -1374,7 +1431,7 @@ impl AegisApp {
                                     password: acc.password.clone(),
                                     original_password: acc.password.clone(),
                                     totp_secret: acc.totp_secret.clone(),
-                                    notes: acc.notes.clone(),
+                                    notes_content: text_editor::Content::with_text(&acc.notes),
                                     is_honeypot: svc.is_honeypot,
                                     favorite: svc.favorite,
                                     password_history: acc.password_history.clone(),
@@ -1434,13 +1491,54 @@ impl AegisApp {
             }
             Message::EditTotpChanged(v) => {
                 if let Some(f) = &mut self.editor {
-                    f.totp_secret = v;
+                    if v.trim().to_ascii_lowercase().starts_with("otpauth://") {
+                        if let Ok(secret) = password_tools::parse_totp_input(&v) {
+                            f.totp_secret = secret;
+                        } else {
+                            f.totp_secret = v;
+                        }
+                    } else {
+                        f.totp_secret = v;
+                    }
                 }
                 Task::none()
             }
-            Message::EditNotesChanged(v) => {
+            Message::EditNotesAction(action) => {
                 if let Some(f) = &mut self.editor {
-                    f.notes = v;
+                    f.notes_content.perform(action);
+                }
+                Task::none()
+            }
+            Message::EditAddCustomField => {
+                if let Some(f) = &mut self.editor {
+                    f.custom_fields.push(CustomField {
+                        key: String::new(),
+                        value: String::new(),
+                    });
+                }
+                Task::none()
+            }
+            Message::EditCustomFieldKeyChanged(idx, v) => {
+                if let Some(f) = &mut self.editor {
+                    if let Some(cf) = f.custom_fields.get_mut(idx) {
+                        cf.key = v;
+                    }
+                }
+                Task::none()
+            }
+            Message::EditCustomFieldValueChanged(idx, v) => {
+                if let Some(f) = &mut self.editor {
+                    if let Some(cf) = f.custom_fields.get_mut(idx) {
+                        cf.value = v;
+                    }
+                }
+                Task::none()
+            }
+            Message::EditRemoveCustomField(idx) => {
+                if let Some(f) = &mut self.editor {
+                    if idx < f.custom_fields.len() {
+                        f.custom_fields.remove(idx);
+                    }
                 }
                 Task::none()
             }
@@ -2585,6 +2683,7 @@ impl AegisApp {
                                         strength_score: 3,
                                         has_totp: false,
                                         has_notes: !a.notes.is_empty(),
+                                        has_custom_fields: !a.custom_fields.is_empty(),
                                         history_count: 0,
                                     })
                                     .collect(),
@@ -2678,6 +2777,18 @@ impl AegisApp {
             self.editor = Some(form);
             return Task::none();
         }
+        let normalized_totp = if form.totp_secret.trim().is_empty() {
+            String::new()
+        } else {
+            match password_tools::parse_totp_input(&form.totp_secret) {
+                Ok(sec) => sec,
+                Err(_) => {
+                    self.set_toast(t(self.lang, "toast.totp_invalid"));
+                    self.editor = Some(form);
+                    return Task::none();
+                }
+            }
+        };
         let now = now_ms();
         let mut history = form.password_history.clone();
         if !form.original_password.is_empty() && form.original_password != form.password {
@@ -2686,14 +2797,24 @@ impl AegisApp {
                 changed_at: now,
             });
         }
+        let custom_fields: Vec<CustomField> = form
+            .custom_fields
+            .iter()
+            .filter(|c| !c.key.trim().is_empty() || !c.value.is_empty())
+            .map(|c| CustomField {
+                key: c.key.trim().to_string(),
+                value: c.value.clone(),
+            })
+            .collect();
+        let notes_text = form.notes_content.text();
         let new_acc = AccountSecret {
             id: form.account_id.clone(),
             label: form.label.trim().to_string(),
             username: form.username.trim().to_string(),
             password: form.password.clone(),
-            totp_secret: form.totp_secret.trim().to_string(),
-            notes: form.notes.clone(),
-            custom_fields: form.custom_fields.clone(),
+            totp_secret: normalized_totp,
+            notes: notes_text,
+            custom_fields,
             password_history: history,
             updated_at: now,
         };
@@ -3400,6 +3521,7 @@ mod interaction_tests {
                     strength_score: 3,
                     has_totp: false,
                     has_notes: false,
+                    has_custom_fields: false,
                     history_count: 0,
                 })
                 .collect(),

@@ -537,24 +537,94 @@ object AegisCrypto {
         }
     }
 
-    /** Returns Triple(formattedCode "123 456", secondsRemaining, exactRemainingFraction 0f..1f). */
-    fun generateTotpSmooth(secretBase32: String): Triple<String, Int, Float> {
-        val alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    private const val BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+    private fun decodeBase32Strict(secretBase32: String): ByteArray? {
+        val cleaned = secretBase32
+            .filter { !it.isWhitespace() && it != '-' }
+            .trimEnd('=')
+            .uppercase()
+        if (cleaned.isEmpty()) return null
         var bits = 0
         var value = 0
         val keyList = ArrayList<Byte>()
-        for (ch in secretBase32.uppercase()) {
-            val pos = alpha.indexOf(ch)
-            if (pos >= 0) {
-                value = (value shl 5) or pos
-                bits += 5
-                if (bits >= 8) {
-                    keyList.add(((value ushr (bits - 8)) and 0xff).toByte())
-                    bits -= 8
-                }
+        for (ch in cleaned) {
+            val pos = BASE32_ALPHABET.indexOf(ch)
+            if (pos < 0) return null
+            value = (value shl 5) or pos
+            bits += 5
+            if (bits >= 8) {
+                keyList.add(((value ushr (bits - 8)) and 0xff).toByte())
+                bits -= 8
             }
         }
-        if (keyList.isEmpty()) return Triple("------", 30, 1f)
+        return if (keyList.isEmpty()) null else keyList.toByteArray()
+    }
+
+    /**
+     * Parses either a raw Base32 secret or an `otpauth://totp/...` URI into a normalized uppercase
+     * Base32 secret. Blank input succeeds with "".
+     */
+    fun parseTotpSecret(raw: String): Result<String> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return Result.success("")
+
+        val candidate = if (trimmed.startsWith("otpauth://", ignoreCase = true)) {
+            if (!trimmed.startsWith("otpauth://totp/", ignoreCase = true)) {
+                return Result.failure(IllegalArgumentException("仅支持 otpauth://totp/ 格式的 2FA 链接"))
+            }
+            val qIdx = trimmed.indexOf('?')
+            if (qIdx < 0 || qIdx + 1 >= trimmed.length) {
+                return Result.failure(IllegalArgumentException("otpauth:// 链接中缺少 secret 参数"))
+            }
+            val query = trimmed.substring(qIdx + 1).substringBefore('#')
+            var extracted: String? = null
+            for (pair in query.split('&')) {
+                val eq = pair.indexOf('=')
+                if (eq > 0) {
+                    val k = pair.substring(0, eq)
+                    if (k.equals("secret", ignoreCase = true)) {
+                        val v = pair.substring(eq + 1)
+                        extracted = try {
+                            java.net.URLDecoder.decode(v, "UTF-8")
+                        } catch (_: Exception) {
+                            v
+                        }
+                        break
+                    }
+                }
+            }
+            extracted ?: return Result.failure(IllegalArgumentException("otpauth:// 链接中缺少 secret 参数"))
+        } else {
+            trimmed
+        }
+
+        val decoded = decodeBase32Strict(candidate)
+            ?: return Result.failure(IllegalArgumentException("无效的 Base32 密钥（仅允许 A-Z、2-7）"))
+        decoded.fill(0)
+
+        val normalized = candidate
+            .filter { !it.isWhitespace() && it != '-' }
+            .trimEnd('=')
+            .uppercase()
+        return Result.success(normalized)
+    }
+
+    fun isValidTotpSecret(raw: String): Boolean {
+        val parsed = parseTotpSecret(raw).getOrNull() ?: return false
+        return parsed.isNotEmpty()
+    }
+
+    fun validateTotpError(raw: String): String? {
+        if (raw.isBlank()) return null
+        return parseTotpSecret(raw).exceptionOrNull()?.message
+    }
+
+    /** Returns Triple(formattedCode "123 456", secondsRemaining, exactRemainingFraction 0f..1f). */
+    fun generateTotpSmooth(secretBase32: String): Triple<String, Int, Float> {
+        val normalized = parseTotpSecret(secretBase32).getOrNull()
+        if (normalized.isNullOrEmpty()) return Triple("------", 30, 1f)
+        val keyBytes = decodeBase32Strict(normalized) ?: return Triple("------", 30, 1f)
         val ms = System.currentTimeMillis()
         val secs = ms / 1000L
         val counter = secs / 30L
@@ -563,8 +633,9 @@ object AegisCrypto {
         val frac = (remMs.toFloat() / 30_000f).coerceIn(0f, 1f)
         val msg = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).putLong(counter).array()
         val mac = Mac.getInstance("HmacSHA1")
-        mac.init(SecretKeySpec(keyList.toByteArray(), "HmacSHA1"))
+        mac.init(SecretKeySpec(keyBytes, "HmacSHA1"))
         val hash = mac.doFinal(msg)
+        keyBytes.fill(0)
         val offset = hash[hash.size - 1].toInt() and 0x0f
         val bin = ((hash[offset].toInt() and 0x7f) shl 24) or
             ((hash[offset + 1].toInt() and 0xff) shl 16) or

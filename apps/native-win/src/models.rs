@@ -114,6 +114,7 @@ pub struct AccountSummary {
     pub strength_score: u8,
     pub has_totp: bool,
     pub has_notes: bool,
+    pub has_custom_fields: bool,
     pub history_count: usize,
 }
 

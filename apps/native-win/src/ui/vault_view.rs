@@ -7,11 +7,12 @@ use crate::ui::components::{
 use crate::ui::theme::{
     badge_box_style, brand_badge, card_style, elevated_card_style, field_row_btn, input_style,
     list_tile_btn, panel_bg, pill_danger_btn, pill_ghost_btn, pill_primary_btn, pill_tonal_btn,
-    sidebar_border_style, sidebar_item_btn, Palette,
+    sidebar_border_style, sidebar_item_btn, text_editor_style, Palette,
 };
 use crate::ui::{view_storage_error_banner, AegisApp, Message, RailTab, TypeFilter};
 use iced::widget::{
-    button, checkbox, column, container, row, scrollable, text, text_input, Column, Row, Space,
+    button, checkbox, column, container, row, scrollable, text, text_editor, text_input, Column,
+    Row, Space,
 };
 use iced::{Alignment, Color, Element, Font, Length};
 
@@ -407,149 +408,264 @@ fn view_detail_inspector<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
             .style(pill_ghost_btn(p, false))
             .on_press(Message::OpenAppendAccountModal(svc.id.clone())),
         );
+        if svc.accounts.len() > 1 {
+            if let Some(a) = acc {
+                chip_row = chip_row.push(
+                    button(
+                        row![
+                            icon_svg(Icon::Trash, 13.0, p.danger),
+                            text(t(lang, "vault.delete_subaccount")).size(12)
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 12])
+                    .style(pill_danger_btn(p))
+                    .on_press(Message::RequestDeleteSubAccount(
+                        svc.id.clone(),
+                        a.id.clone(),
+                    )),
+                );
+            }
+        }
         content = content.push(chip_row);
+
+        if svc.accounts.len() > 1 {
+            if let Some(a) = acc {
+                if app
+                    .confirm_delete_subaccount
+                    .as_ref()
+                    .map(|(sid, aid)| sid == &svc.id && aid == &a.id)
+                    .unwrap_or(false)
+                {
+                    content = content.push(
+                        container(
+                            row![
+                                icon_svg(Icon::AlertTriangle, 15.0, p.danger),
+                                text(tf(lang, "vault.delete_subaccount_confirm", &[&a.label]))
+                                    .size(12)
+                                    .color(p.danger),
+                                Space::with_width(Length::Fill),
+                                button(text(t(lang, "editor.cancel")).size(12))
+                                    .padding([5, 10])
+                                    .style(pill_ghost_btn(p, false))
+                                    .on_press(Message::CancelDeleteSubAccount),
+                                button(
+                                    text(t(lang, "vault.delete_subaccount_confirm_btn")).size(12)
+                                )
+                                .padding([5, 12])
+                                .style(pill_danger_btn(p))
+                                .on_press(
+                                    Message::ConfirmDeleteSubAccount(svc.id.clone(), a.id.clone(),)
+                                ),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([10, 14])
+                        .style(badge_box_style(p.danger_bg, 10.0)),
+                    );
+                }
+            }
+        }
     }
 
     if let Some(a) = acc {
         let revealed = app.jit_reveal.as_ref().filter(|j| j.account_id == a.id);
+        let is_card = svc.category == "card";
+        let is_note = svc.category == "note";
 
-        let user_card = button(
-            row![
-                column![
-                    text(t(lang, "vault.field_username"))
-                        .size(12)
-                        .color(p.text_muted),
-                    text(if a.username.is_empty() {
-                        t(lang, "vault.field_unset")
-                    } else {
-                        &a.username
-                    })
-                    .size(14)
-                    .color(p.text),
-                ]
-                .spacing(3)
-                .width(Length::Fill),
-                icon_svg(Icon::Copy, 15.0, p.text_muted),
-            ]
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding([12, 16])
-        .style(field_row_btn(p))
-        .on_press(Message::CopyField {
-            service_id: svc.id.clone(),
-            account_id: a.id.clone(),
-            field: "username".into(),
-        });
-
-        let pw_display: Element<'a, Message> = if let Some(jit) = revealed {
-            color_coded_password(&jit.password, p, 15.0)
-        } else {
-            text("••••••••••••••••")
-                .font(Font::MONOSPACE)
-                .size(15)
-                .color(p.text)
-                .into()
-        };
-
-        let (score_col, score_key) = match a.strength_score {
-            0..=1 => (p.danger, "vault.strength_weak"),
-            2 => (p.warning, "vault.strength_fair"),
-            3 => (p.success, "vault.strength_strong"),
-            _ => (p.success, "vault.strength_very_strong"),
-        };
-
-        let pw_card = container(
-            column![
+        if !is_note || !a.username.is_empty() {
+            let user_label = if is_card {
+                t(lang, "vault.field_card_number")
+            } else {
+                t(lang, "vault.field_username")
+            };
+            let user_card = button(
                 row![
-                    text(t(lang, "vault.field_password"))
-                        .size(12)
-                        .color(p.text_muted),
-                    Space::with_width(Length::Fill),
-                    status_pill(t(lang, score_key), score_col, p.surface_rail),
-                ]
-                .align_y(Alignment::Center),
-                row![
-                    container(pw_display).width(Length::Fill),
-                    button(icon_svg(
-                        if revealed.is_some() {
-                            Icon::EyeOff
+                    column![
+                        text(user_label).size(12).color(p.text_muted),
+                        text(if a.username.is_empty() {
+                            t(lang, "vault.field_unset")
                         } else {
-                            Icon::Eye
-                        },
-                        15.0,
-                        p.text
-                    ))
-                    .padding([7, 9])
-                    .style(pill_ghost_btn(p, revealed.is_some()))
-                    .on_press(Message::ToggleRevealAccount(svc.id.clone(), a.id.clone())),
-                    button(icon_svg(Icon::Maximize, 14.0, p.text))
-                        .padding([7, 9])
-                        .style(pill_ghost_btn(p, app.large_type_pw.is_some()))
-                        .on_press(Message::ShowLargeType(svc.id.clone(), a.id.clone())),
-                    button(
-                        row![
-                            icon_svg(Icon::Copy, 14.0, p.on_primary),
-                            text(t(lang, "vault.copy")).size(12)
-                        ]
-                        .spacing(5)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([7, 13])
-                    .style(pill_primary_btn(p))
-                    .on_press(Message::CopyField {
-                        service_id: svc.id.clone(),
-                        account_id: a.id.clone(),
-                        field: "password".into(),
-                    }),
+                            &a.username
+                        })
+                        .size(14)
+                        .color(p.text),
+                    ]
+                    .spacing(3)
+                    .width(Length::Fill),
+                    icon_svg(Icon::Copy, 15.0, p.text_muted),
                 ]
-                .spacing(8)
                 .align_y(Alignment::Center),
-            ]
-            .spacing(8),
-        )
-        .width(Length::Fill)
-        .padding([12, 16])
-        .style(card_style(p, 12.0));
+            )
+            .width(Length::Fill)
+            .padding([12, 16])
+            .style(field_row_btn(p))
+            .on_press(Message::CopyField {
+                service_id: svc.id.clone(),
+                account_id: a.id.clone(),
+                field: "username".into(),
+            });
+            content = content.push(user_card);
+        }
 
-        content = content.push(user_card).push(pw_card);
+        if !is_note || a.has_password {
+            let pw_display: Element<'a, Message> = if let Some(jit) = revealed {
+                color_coded_password(&jit.password, p, 15.0)
+            } else {
+                text("••••••••••••••••")
+                    .font(Font::MONOSPACE)
+                    .size(15)
+                    .color(p.text)
+                    .into()
+            };
+
+            let (score_col, score_key) = match a.strength_score {
+                0..=1 => (p.danger, "vault.strength_weak"),
+                2 => (p.warning, "vault.strength_fair"),
+                3 => (p.success, "vault.strength_strong"),
+                _ => (p.success, "vault.strength_very_strong"),
+            };
+
+            let pw_label = if is_card {
+                t(lang, "vault.field_card_pin")
+            } else {
+                t(lang, "vault.field_password")
+            };
+
+            let pw_card = container(
+                column![
+                    row![
+                        text(pw_label).size(12).color(p.text_muted),
+                        Space::with_width(Length::Fill),
+                        status_pill(t(lang, score_key), score_col, p.surface_rail),
+                    ]
+                    .align_y(Alignment::Center),
+                    row![
+                        container(pw_display).width(Length::Fill),
+                        button(icon_svg(
+                            if revealed.is_some() {
+                                Icon::EyeOff
+                            } else {
+                                Icon::Eye
+                            },
+                            15.0,
+                            p.text
+                        ))
+                        .padding([7, 9])
+                        .style(pill_ghost_btn(p, revealed.is_some()))
+                        .on_press(Message::ToggleRevealAccount(svc.id.clone(), a.id.clone())),
+                        button(icon_svg(Icon::Maximize, 14.0, p.text))
+                            .padding([7, 9])
+                            .style(pill_ghost_btn(p, app.large_type_pw.is_some()))
+                            .on_press(Message::ShowLargeType(svc.id.clone(), a.id.clone())),
+                        button(
+                            row![
+                                icon_svg(Icon::Copy, 14.0, p.on_primary),
+                                text(t(lang, "vault.copy")).size(12)
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([7, 13])
+                        .style(pill_primary_btn(p))
+                        .on_press(Message::CopyField {
+                            service_id: svc.id.clone(),
+                            account_id: a.id.clone(),
+                            field: "password".into(),
+                        }),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(8),
+            )
+            .width(Length::Fill)
+            .padding([12, 16])
+            .style(card_style(p, 12.0));
+
+            content = content.push(pw_card);
+        } else if revealed.is_none() && (a.has_notes || a.has_custom_fields) {
+            content = content.push(
+                container(
+                    row![
+                        icon_svg(Icon::Lock, 16.0, p.primary),
+                        text(t(lang, "vault.notes_hidden_hint"))
+                            .size(12)
+                            .color(p.text_muted)
+                            .width(Length::Fill),
+                        button(
+                            row![
+                                icon_svg(Icon::Eye, 14.0, p.on_primary_container),
+                                text(t(lang, "vault.reveal")).size(12)
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([7, 13])
+                        .style(pill_tonal_btn(p))
+                        .on_press(Message::ToggleRevealAccount(svc.id.clone(), a.id.clone())),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([12, 16])
+                .style(card_style(p, 12.0)),
+            );
+        }
 
         if a.has_totp {
             let totp_elem: Element<'a, Message> = if let Some(jit) = revealed {
-                let (code, rem_secs, frac) = password_tools::generate_totp_smooth(&jit.totp_secret);
-                let spaced = if code.len() == 6 {
-                    format!("{} {}", &code[0..3], &code[3..6])
-                } else {
-                    code
-                };
-                row![
-                    totp_ring_widget(frac, rem_secs, p),
-                    column![
-                        text(t(lang, "vault.totp_title"))
-                            .size(12)
-                            .color(p.text_muted),
-                        text(spaced).font(Font::MONOSPACE).size(22).color(p.primary),
-                    ]
-                    .spacing(2)
-                    .width(Length::Fill),
-                    button(
-                        row![
-                            icon_svg(Icon::Copy, 14.0, p.on_primary_container),
-                            text(t(lang, "vault.copy")).size(12)
+                if let Some((code, rem_secs, frac)) =
+                    password_tools::try_generate_totp_smooth(&jit.totp_secret)
+                {
+                    let spaced = if code.len() == 6 {
+                        format!("{} {}", &code[0..3], &code[3..6])
+                    } else {
+                        code
+                    };
+                    row![
+                        totp_ring_widget(frac, rem_secs, p),
+                        column![
+                            text(t(lang, "vault.totp_title"))
+                                .size(12)
+                                .color(p.text_muted),
+                            text(spaced).font(Font::MONOSPACE).size(22).color(p.primary),
                         ]
-                        .spacing(5)
-                    )
-                    .padding([8, 14])
-                    .style(pill_tonal_btn(p))
-                    .on_press(Message::CopyField {
-                        service_id: svc.id.clone(),
-                        account_id: a.id.clone(),
-                        field: "totp".into(),
-                    }),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center)
-                .into()
+                        .spacing(2)
+                        .width(Length::Fill),
+                        button(
+                            row![
+                                icon_svg(Icon::Copy, 14.0, p.on_primary_container),
+                                text(t(lang, "vault.copy")).size(12)
+                            ]
+                            .spacing(5)
+                        )
+                        .padding([8, 14])
+                        .style(pill_tonal_btn(p))
+                        .on_press(Message::CopyField {
+                            service_id: svc.id.clone(),
+                            account_id: a.id.clone(),
+                            field: "totp".into(),
+                        }),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center)
+                    .into()
+                } else {
+                    row![
+                        icon_svg(Icon::AlertTriangle, 18.0, p.danger),
+                        text(t(lang, "vault.totp_invalid"))
+                            .size(12)
+                            .color(p.danger)
+                            .width(Length::Fill),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center)
+                    .into()
+                }
             } else {
                 row![
                     icon_svg(Icon::Shield, 18.0, p.primary),
@@ -579,24 +695,106 @@ fn view_detail_inspector<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
         }
 
         if let Some(jit) = revealed {
+            if !jit.custom_fields.is_empty() {
+                let mut cf_col = Column::new().spacing(8);
+                cf_col = cf_col.push(
+                    text(t(lang, "vault.custom_fields_title"))
+                        .size(12)
+                        .color(p.text_muted),
+                );
+                for cf in &jit.custom_fields {
+                    let field_label = if cf.key.trim().is_empty() {
+                        t(lang, "vault.custom_field_default")
+                    } else {
+                        cf.key.as_str()
+                    };
+                    cf_col = cf_col.push(
+                        row![
+                            column![
+                                text(field_label).size(11).color(p.text_muted),
+                                text(&cf.value).font(Font::MONOSPACE).size(13).color(p.text),
+                            ]
+                            .spacing(2)
+                            .width(Length::Fill),
+                            button(
+                                row![
+                                    icon_svg(Icon::Copy, 13.0, p.on_primary_container),
+                                    text(t(lang, "vault.copy")).size(12)
+                                ]
+                                .spacing(4)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([6, 11])
+                            .style(pill_tonal_btn(p))
+                            .on_press(Message::CopyRawSecret(
+                                field_label.to_string(),
+                                cf.value.clone(),
+                            )),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    );
+                }
+                content = content.push(
+                    container(cf_col)
+                        .width(Length::Fill)
+                        .padding([12, 16])
+                        .style(card_style(p, 12.0)),
+                );
+            }
+
             if !jit.notes.trim().is_empty() {
+                let mut notes_header = row![
+                    text(t(lang, "vault.notes_title"))
+                        .size(12)
+                        .color(p.text_muted),
+                    Space::with_width(Length::Fill),
+                    button(
+                        row![
+                            icon_svg(Icon::Copy, 13.0, p.on_primary_container),
+                            text(t(lang, "vault.copy")).size(12)
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([5, 10])
+                    .style(pill_tonal_btn(p))
+                    .on_press(Message::CopyRawSecret(
+                        t(lang, "vault.notes_title").to_string(),
+                        jit.notes.clone(),
+                    )),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                if is_note && !a.has_password {
+                    notes_header = notes_header.push(
+                        button(
+                            row![
+                                icon_svg(Icon::EyeOff, 13.0, p.text_muted),
+                                text(t(lang, "vault.hide")).size(12)
+                            ]
+                            .spacing(4)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([5, 10])
+                        .style(pill_ghost_btn(p, false))
+                        .on_press(Message::ToggleRevealAccount(svc.id.clone(), a.id.clone())),
+                    );
+                }
                 content = content.push(
                     container(
-                        column![
-                            text(t(lang, "vault.notes_title"))
-                                .size(12)
-                                .color(p.text_muted),
-                            text(&jit.notes).size(13).color(p.text),
-                        ]
-                        .spacing(6),
+                        column![notes_header, text(&jit.notes).size(13).color(p.text)].spacing(6),
                     )
                     .width(Length::Fill)
                     .padding([12, 16])
                     .style(card_style(p, 12.0)),
                 );
             }
+
             if !jit.password_history.is_empty() {
-                let mut hist = Column::new().spacing(6);
+                let mut sorted_hist: Vec<_> = jit.password_history.iter().collect();
+                sorted_hist.sort_by_key(|a| std::cmp::Reverse(a.changed_at));
+                let mut hist = Column::new().spacing(8);
                 hist = hist.push(
                     text(tf(
                         lang,
@@ -606,8 +804,34 @@ fn view_detail_inspector<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
                     .size(12)
                     .color(p.text_muted),
                 );
-                for h in jit.password_history.iter().rev().take(5) {
-                    hist = hist.push(color_coded_password(&h.password, p, 13.0));
+                for h in sorted_hist.into_iter().take(5) {
+                    let ts_str = password_tools::format_timestamp_ms(h.changed_at);
+                    hist = hist.push(
+                        row![
+                            column![
+                                color_coded_password(&h.password, p, 13.0),
+                                text(ts_str).size(11).color(p.text_muted),
+                            ]
+                            .spacing(2)
+                            .width(Length::Fill),
+                            button(
+                                row![
+                                    icon_svg(Icon::Copy, 13.0, p.on_primary_container),
+                                    text(t(lang, "vault.copy")).size(12)
+                                ]
+                                .spacing(4)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([6, 11])
+                            .style(pill_tonal_btn(p))
+                            .on_press(Message::CopyRawSecret(
+                                t(lang, "vault.history_copy_label").to_string(),
+                                h.password.clone(),
+                            )),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    );
                 }
                 content = content.push(
                     container(hist)
@@ -687,12 +911,24 @@ pub fn view_editor_modal<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
     let Some(ref form) = app.editor else {
         return Space::new(0, 0).into();
     };
+    let is_login = form.category == "login";
+    let is_card = form.category == "card";
+    let is_note = form.category == "note";
+
     let cat_btn = |c: &'static str, key: &'static str| {
         button(text(t(lang, key)).size(12))
             .padding([6, 12])
             .style(pill_ghost_btn(p, form.category == c))
             .on_press(Message::EditCategoryChanged(c.into()))
     };
+    let title_placeholder = if is_card {
+        t(lang, "editor.field_title_card")
+    } else if is_note {
+        t(lang, "editor.field_title_note")
+    } else {
+        t(lang, "editor.field_title")
+    };
+
     let mut form_col = Column::new().spacing(12).padding(22).push(
         row![
             text(t(
@@ -726,61 +962,149 @@ pub fn view_editor_modal<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
             .spacing(8),
         )
         .push(
-            text_input(t(lang, "editor.field_title"), &form.title)
+            text_input(title_placeholder, &form.title)
                 .padding([10, 12])
                 .style(input_style(p, false))
                 .on_input(Message::EditTitleChanged),
-        )
-        .push(
+        );
+
+    if is_login || !form.url.trim().is_empty() {
+        form_col = form_col.push(
             text_input(t(lang, "editor.field_url"), &form.url)
                 .padding([10, 12])
                 .style(input_style(p, false))
                 .on_input(Message::EditUrlChanged),
-        )
-        .push(
+        );
+    }
+
+    if !is_note || !form.label.trim().is_empty() || !form.username.trim().is_empty() {
+        let label_placeholder = if is_card {
+            t(lang, "editor.field_label_card")
+        } else {
+            t(lang, "editor.field_label")
+        };
+        let username_placeholder = if is_card {
+            t(lang, "editor.field_username_card")
+        } else {
+            t(lang, "editor.field_username")
+        };
+        form_col = form_col.push(
             row![
-                text_input(t(lang, "editor.field_label"), &form.label)
+                text_input(label_placeholder, &form.label)
                     .padding([10, 12])
                     .style(input_style(p, false))
                     .on_input(Message::EditLabelChanged),
-                text_input(t(lang, "editor.field_username"), &form.username)
+                text_input(username_placeholder, &form.username)
                     .padding([10, 12])
                     .style(input_style(p, false))
                     .on_input(Message::EditUsernameChanged),
             ]
             .spacing(8),
-        )
-        .push(
-            row![
-                text_input(t(lang, "editor.field_password"), &form.password)
-                    .padding([10, 12])
-                    .style(input_style(p, false))
-                    .on_input(Message::EditPasswordChanged),
+        );
+    }
+
+    if !is_note || !form.password.is_empty() {
+        let pw_placeholder = if is_card {
+            t(lang, "editor.field_password_card")
+        } else {
+            t(lang, "editor.field_password")
+        };
+        let mut pw_row = Row::new().spacing(8).push(
+            text_input(pw_placeholder, &form.password)
+                .padding([10, 12])
+                .style(input_style(p, false))
+                .on_input(Message::EditPasswordChanged),
+        );
+        if is_login {
+            pw_row = pw_row.push(
                 button(
                     row![
                         icon_svg(Icon::Sparkles, 14.0, p.on_primary_container),
                         text(t(lang, "editor.btn_gen_pw")).size(12)
                     ]
-                    .spacing(5)
+                    .spacing(5),
                 )
                 .padding([10, 12])
                 .style(pill_tonal_btn(p))
                 .on_press(Message::EditGeneratePassword),
-            ]
-            .spacing(8),
-        )
-        .push(
+            );
+        }
+        form_col = form_col.push(pw_row);
+    }
+
+    if is_login || !form.totp_secret.trim().is_empty() {
+        let totp_invalid = !form.totp_secret.trim().is_empty()
+            && password_tools::parse_totp_input(&form.totp_secret).is_err();
+        form_col = form_col.push(
             text_input(t(lang, "editor.field_totp"), &form.totp_secret)
                 .padding([10, 12])
-                .style(input_style(p, false))
+                .style(input_style(p, totp_invalid))
                 .on_input(Message::EditTotpChanged),
-        )
-        .push(
-            text_input(t(lang, "editor.field_notes"), &form.notes)
-                .padding([10, 12])
-                .style(input_style(p, false))
-                .on_input(Message::EditNotesChanged),
-        )
+        );
+        if totp_invalid {
+            form_col = form_col.push(
+                text(t(lang, "editor.err_totp_invalid"))
+                    .size(11)
+                    .color(p.danger),
+            );
+        }
+    }
+
+    let notes_placeholder = if is_note {
+        t(lang, "editor.field_notes_note")
+    } else {
+        t(lang, "editor.field_notes")
+    };
+    let notes_height = if is_note { 170.0 } else { 96.0 };
+    let notes_widget = text_editor(&form.notes_content)
+        .placeholder(notes_placeholder)
+        .height(notes_height)
+        .padding([10, 12])
+        .style(text_editor_style(p))
+        .on_action(Message::EditNotesAction);
+
+    // Custom Fields section (shown on all categories)
+    let mut custom_fields_section = Column::new().spacing(8).push(
+        row![
+            text(t(lang, "editor.custom_fields_title"))
+                .size(12)
+                .color(p.text_muted),
+            Space::with_width(Length::Fill),
+            button(text(t(lang, "editor.custom_fields_add")).size(12))
+                .padding([5, 10])
+                .style(pill_ghost_btn(p, false))
+                .on_press(Message::EditAddCustomField),
+        ]
+        .align_y(Alignment::Center),
+    );
+    for (idx, cf) in form.custom_fields.iter().enumerate() {
+        custom_fields_section = custom_fields_section.push(
+            row![
+                text_input(t(lang, "editor.custom_field_key"), &cf.key)
+                    .padding([8, 10])
+                    .style(input_style(p, false))
+                    .on_input(move |v| Message::EditCustomFieldKeyChanged(idx, v)),
+                text_input(t(lang, "editor.custom_field_value"), &cf.value)
+                    .padding([8, 10])
+                    .style(input_style(p, false))
+                    .on_input(move |v| Message::EditCustomFieldValueChanged(idx, v)),
+                button(icon_svg(Icon::Trash, 14.0, p.danger))
+                    .padding([8, 10])
+                    .style(pill_danger_btn(p))
+                    .on_press(Message::EditRemoveCustomField(idx)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    if is_note {
+        form_col = form_col.push(notes_widget).push(custom_fields_section);
+    } else {
+        form_col = form_col.push(custom_fields_section).push(notes_widget);
+    }
+
+    form_col = form_col
         .push(
             checkbox(t(lang, "editor.honeypot"), form.is_honeypot)
                 .size(16)
