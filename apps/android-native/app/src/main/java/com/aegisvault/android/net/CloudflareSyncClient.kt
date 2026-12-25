@@ -57,6 +57,15 @@ data class SecurityEventsResponse(
     val loginLocked: Boolean = false,
 )
 
+data class RekeyResult(
+    val newRing: DerivedKeyRing,
+    val newSaltB64: String,
+    val newWrappedVaultKey: WrappedVaultKey,
+    val freshToken: String?,
+    val sessionVersion: Int,
+    val synced: Boolean,
+)
+
 class UnauthorizedException(message: String) : IllegalStateException(message)
 class SessionRevokedException(message: String) : IllegalStateException(message)
 class AccountLoginLockedException(message: String, val lockedAt: Long? = null) : IllegalStateException(message)
@@ -337,6 +346,108 @@ class CloudflareSyncClient(private val baseUrl: String) {
 
     fun unlockAccountLogin(token: String, deviceName: String) {
         postJson("/api/security/unlock-login", JSONObject().put("deviceName", deviceName), token)
+    }
+
+    /**
+     * Rotates the master password in-place without re-encrypting vault items:
+     * 1. Generates a fresh 32-byte salt and derives new KEK + Ed25519 auth keypair.
+     * 2. Re-wraps the existing 32-byte `vaultKey` DEK under the new KEK.
+     * 3. Signs a fresh `/api/auth/challenge` with the CURRENT Ed25519 private seed.
+     * 4. Calls `/api/auth/rekey` with the Bearer token + HMAC headers, receiving a fresh session token
+     *    and bumped `sessionVersion` (also clears any server-side login lock).
+     */
+    fun rekeyMasterPassword(
+        email: String,
+        currentRing: DerivedKeyRing,
+        currentToken: String,
+        newMasterPassword: String,
+        secretKey: String,
+        deviceName: String = "Android",
+    ): RekeyResult {
+        require(newMasterPassword.length >= 8) { "新主密码至少需要 8 位字符" }
+        require(secretKey.isNotBlank()) { "缺少 Secret Key，无法重新派生主密钥" }
+        val cleanEmail = email.trim().lowercase()
+
+        val ch = postJson("/api/auth/challenge", JSONObject().put("email", cleanEmail))
+        val challenge = ch.getString("challenge")
+        val currentSignature = AegisCrypto.signAuthChallenge(currentRing.authEd25519Seed, cleanEmail, challenge)
+
+        val newSalt = AegisCrypto.randomBytes(32)
+        val newSaltB64 = AegisCrypto.b64Encode(newSalt)
+        val newMaster = try {
+            AegisCrypto.deriveMasterKeys(newMasterPassword, secretKey, newSalt)
+        } finally {
+            newSalt.fill(0)
+        }
+        val newWrappedVk: WrappedVaultKey
+        val newAuthPubKey: String
+        val newRing: DerivedKeyRing
+        try {
+            newWrappedVk = AegisCrypto.wrapVaultKey(currentRing.vaultKey, newMaster.kek, cleanEmail)
+            newAuthPubKey = AegisCrypto.b64Encode(newMaster.authPubKey)
+            newRing = AegisCrypto.createVaultKeyRing(newMaster, currentRing.vaultKey)
+        } finally {
+            newMaster.wipe()
+        }
+
+        try {
+            val res = postJson(
+                "/api/auth/rekey",
+                JSONObject()
+                    .put("currentSignature", currentSignature)
+                    .put("newSaltB64", newSaltB64)
+                    .put("newAuthPubKey", newAuthPubKey)
+                    .put("newWrappedVaultKey", newWrappedVk.toJson())
+                    .put("deviceName", deviceName),
+                currentToken,
+            )
+            val freshToken = res.getString("token")
+            val nextSessionVersion = res.optInt("sessionVersion", 1)
+            return RekeyResult(
+                newRing = newRing,
+                newSaltB64 = newSaltB64,
+                newWrappedVaultKey = newWrappedVk,
+                freshToken = freshToken,
+                sessionVersion = nextSessionVersion,
+                synced = true,
+            )
+        } catch (e: Exception) {
+            newRing.wipe()
+            throw e
+        }
+    }
+
+    /** Offline/local-only master password rotation when no sync server is configured. */
+    fun rekeyLocalOnly(
+        email: String,
+        currentRing: DerivedKeyRing,
+        newMasterPassword: String,
+        secretKey: String,
+    ): RekeyResult {
+        require(newMasterPassword.length >= 8) { "新主密码至少需要 8 位字符" }
+        require(secretKey.isNotBlank()) { "缺少 Secret Key，无法重新派生主密钥" }
+        val cleanEmail = email.trim().lowercase()
+        val newSalt = AegisCrypto.randomBytes(32)
+        val newSaltB64 = AegisCrypto.b64Encode(newSalt)
+        val newMaster = try {
+            AegisCrypto.deriveMasterKeys(newMasterPassword, secretKey, newSalt)
+        } finally {
+            newSalt.fill(0)
+        }
+        try {
+            val newWrappedVk = AegisCrypto.wrapVaultKey(currentRing.vaultKey, newMaster.kek, cleanEmail)
+            val newRing = AegisCrypto.createVaultKeyRing(newMaster, currentRing.vaultKey)
+            return RekeyResult(
+                newRing = newRing,
+                newSaltB64 = newSaltB64,
+                newWrappedVaultKey = newWrappedVk,
+                freshToken = null,
+                sessionVersion = 0,
+                synced = false,
+            )
+        } finally {
+            newMaster.wipe()
+        }
     }
 
     fun fetchSecurityEvents(token: String): SecurityEventsResponse {

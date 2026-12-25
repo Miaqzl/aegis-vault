@@ -1,8 +1,8 @@
 use crate::crypto::{self, AuthOnlyBundle, EncryptedEnvelope, VaultKeyRing, WrappedVaultKey};
 use crate::i18n::Lang;
 use crate::models::{
-    now_ms, AccountSecret, AccountSummary, ApprovalRequestHandle, BreachHit, LockoutState,
-    MergeCloudResult, StoredEncryptedRecord, UiPrefs, VaultMeta, VaultServiceSecret,
+    now_ms, AccountSecret, AccountSummary, ApprovalRequestHandle, BreachHit, ColdBackupBundle,
+    LockoutState, MergeCloudResult, StoredEncryptedRecord, UiPrefs, VaultMeta, VaultServiceSecret,
     VaultServiceSummary,
 };
 use crate::net_sync;
@@ -780,6 +780,168 @@ pub fn authenticate_with_bundle(
         .ok_or_else(|| "Ed25519 authentication failed".into())
 }
 
+pub const COLD_BACKUP_FORMAT_V2: &str = "aegis-cold-backup-v2";
+
+pub fn parse_cold_backup_bundle(raw_json: &str) -> Result<ColdBackupBundle, String> {
+    let bundle: ColdBackupBundle =
+        serde_json::from_str(raw_json).map_err(|e| format!("Invalid Cold Backup JSON: {}", e))?;
+    if bundle.format != COLD_BACKUP_FORMAT_V2 {
+        return Err(format!(
+            "Unsupported backup format '{}', expected '{}'",
+            bundle.format, COLD_BACKUP_FORMAT_V2
+        ));
+    }
+    if bundle.meta.email.trim().is_empty() || bundle.meta.salt_b64.trim().is_empty() {
+        return Err("Cold Backup metadata is missing email or salt".into());
+    }
+    Ok(bundle)
+}
+
+pub fn restore_cold_backup_session(
+    bundle: &ColdBackupBundle,
+    master_pw: &str,
+    secret_key: &str,
+) -> Result<(VaultMeta, VaultSession, Vec<StoredEncryptedRecord>), String> {
+    if bundle.format != COLD_BACKUP_FORMAT_V2 {
+        return Err(format!(
+            "Unsupported backup format '{}', expected '{}'",
+            bundle.format, COLD_BACKUP_FORMAT_V2
+        ));
+    }
+    let email_clean = bundle.meta.email.trim().to_lowercase();
+    let mut session = VaultSession::unlock_from_wrapped(
+        &email_clean,
+        master_pw,
+        secret_key,
+        &bundle.meta.salt_b64,
+        &bundle.meta.wrapped_vault_key,
+    )
+    .map_err(|_| "Master password or Secret Key failed to unwrap backup VaultKey".to_string())?;
+
+    if !session.verify_canary(&bundle.meta.canary_envelope) {
+        return Err("Cold Backup canary verification failed".into());
+    }
+
+    let mut validated_records = Vec::new();
+    session.merge_cloud_records_with_cursor(&mut validated_records, bundle.records.clone());
+
+    let mut meta = bundle.meta.clone();
+    meta.email = email_clean;
+    meta.meta_policy_mac = session.sign_meta_policy(&meta);
+    Ok((meta, session, validated_records))
+}
+
+pub fn persist_restored_cold_backup(
+    meta: &VaultMeta,
+    session: &mut VaultSession,
+    records: &[StoredEncryptedRecord],
+    secret_key: &str,
+    save_dpapi: bool,
+) -> Result<(), String> {
+    if save_dpapi && !secret_key.trim().is_empty() {
+        let _ = platform::dpapi_save_secret_key(secret_key);
+    }
+    session.save_dpapi_auth_bundle();
+    save_meta(meta)?;
+    save_records(records)?;
+    Ok(())
+}
+
+/// Merges authenticated records from `backup_session` into `target_session`.
+/// If both sessions share the same `VaultKey`, records are merged directly with anti-rollback checks.
+/// If they have different `VaultKey`s, live items are decrypted with `backup_session` and re-encrypted under `target_session`.
+pub fn merge_cold_backup_into_session(
+    target_session: &mut VaultSession,
+    target_records: &mut Vec<StoredEncryptedRecord>,
+    backup_session: &mut VaultSession,
+    backup_records: &[StoredEncryptedRecord],
+) -> Result<usize, String> {
+    let same_key = target_session
+        .with_ring(|tr| backup_session.with_ring(|br| Ok(tr.vault_key == br.vault_key)))?;
+    if same_key {
+        let before_ids: HashSet<String> =
+            target_records.iter().map(|r| r.item_id.clone()).collect();
+        let res =
+            target_session.merge_cloud_records_with_cursor(target_records, backup_records.to_vec());
+        if res.changed {
+            let after_new = target_records
+                .iter()
+                .filter(|r| !before_ids.contains(&r.item_id))
+                .count();
+            return Ok(after_new.max(1));
+        }
+        return Ok(0);
+    }
+
+    let mut reencrypted = Vec::new();
+    for rec in backup_records {
+        if rec.deleted || rec.item_id != rec.envelope.item_id {
+            continue;
+        }
+        if let Ok(svc) = backup_session.decrypt_record_jit(&rec.item_id, &rec.envelope) {
+            let env = target_session.encrypt_service(&svc)?;
+            reencrypted.push(StoredEncryptedRecord {
+                item_id: svc.id.clone(),
+                envelope: env,
+                revision: 0,
+                deleted: false,
+                updated_at: svc.updated_at,
+                dirty: true,
+            });
+        }
+    }
+    let count = reencrypted.len();
+    if count > 0 {
+        let _ = target_session.merge_cloud_records_with_cursor(target_records, reencrypted);
+        // Ensure re-encrypted cross-vault records stay marked dirty so they sync to cloud
+        let target_ids: HashSet<String> = backup_records
+            .iter()
+            .filter(|r| !r.deleted)
+            .map(|r| r.item_id.clone())
+            .collect();
+        for rec in target_records.iter_mut() {
+            if target_ids.contains(&rec.item_id) && rec.revision == 0 {
+                rec.dirty = true;
+            }
+        }
+        let _ = save_records(target_records);
+    }
+    Ok(count)
+}
+
+pub fn format_emergency_kit(
+    email: &str,
+    secret_key: &str,
+    server_url: &str,
+    local_only: bool,
+) -> String {
+    let sync_line = if local_only || server_url.trim().is_empty() {
+        "Local-only offline mode".to_string()
+    } else {
+        server_url.trim().to_string()
+    };
+    format!(
+        "========================================================\n\
+         AegisVault Pro v2 — Emergency Kit\n\
+         ========================================================\n\
+         Account Email : {}\n\
+         Secret Key    : {}\n\
+         Sync Server   : {}\n\
+         Created At MS : {}\n\
+         --------------------------------------------------------\n\
+         IMPORTANT:\n\
+         1. Store this Emergency Kit offline in a safe location.\n\
+         2. Your Master Password is NEVER written to this file.\n\
+         3. You need BOTH your Master Password and this Secret Key\n\
+            to unlock or restore your zero-knowledge vault.\n\
+         ========================================================\n",
+        email.trim().to_lowercase(),
+        secret_key.trim(),
+        sync_line,
+        now_ms()
+    )
+}
+
 pub fn restore_from_server(
     email: &str,
     server_url: &str,
@@ -1201,5 +1363,101 @@ mod tests {
         let res2 = sess.merge_cloud_records_with_cursor(&mut local, vec![fake_del]);
         assert!(!res2.changed);
         assert!(!local[0].deleted);
+    }
+
+    #[test]
+    fn cold_backup_v2_roundtrip_and_tamper_rejection() {
+        let email = "backup@aegis.dev";
+        let pw = "StrongMaster#2026!";
+        let salt = password_tools::generate_salt_b64();
+        let sk = password_tools::generate_secret_key();
+        let (mut sess, wrapped_vk) = VaultSession::create_new(email, pw, &sk, &salt).unwrap();
+        let canary = sess.create_canary().unwrap();
+
+        let svc = VaultServiceSecret {
+            id: "svc-cold-1".into(),
+            category: "login".into(),
+            title: "Cloudflare".into(),
+            url: "https://dash.cloudflare.com".into(),
+            favorite: true,
+            is_honeypot: false,
+            trashed_at: None,
+            accounts: vec![AccountSecret {
+                id: "acc-1".into(),
+                label: "Main".into(),
+                username: "admin@aegis.dev".into(),
+                password: "Cf#SecretPassword99".into(),
+                totp_secret: "JBSWY3DPEHPK3PXP".into(),
+                notes: "Recovery note".into(),
+                custom_fields: vec![],
+                password_history: vec![],
+                updated_at: 5_000,
+            }],
+            updated_at: 5_000,
+        };
+        let env = sess.encrypt_service(&svc).unwrap();
+        let meta = VaultMeta {
+            email: email.into(),
+            salt_b64: salt,
+            server_url: String::new(),
+            local_only: true,
+            allow_insecure_local: false,
+            wrapped_vault_key: wrapped_vk,
+            auto_sync: false,
+            require_phone_approval: false,
+            meta_policy_mac: String::new(),
+            duress_hash: String::new(),
+            last_pull_since: 0,
+            canary_envelope: canary,
+        };
+        let bundle = ColdBackupBundle {
+            format: COLD_BACKUP_FORMAT_V2.into(),
+            exported_at: now_ms(),
+            meta,
+            records: vec![StoredEncryptedRecord {
+                item_id: svc.id.clone(),
+                envelope: env,
+                revision: 1,
+                deleted: false,
+                updated_at: 5_000,
+                dirty: false,
+            }],
+        };
+
+        let json = serde_json::to_string_pretty(&bundle).unwrap();
+        assert!(!json.contains("Cf#SecretPassword99"));
+        assert!(!json.contains(pw));
+
+        let parsed = parse_cold_backup_bundle(&json).unwrap();
+        let (restored_meta, mut restored_sess, restored_recs) =
+            restore_cold_backup_session(&parsed, pw, &sk).unwrap();
+        assert_eq!(restored_meta.email, email);
+        assert_eq!(restored_recs.len(), 1);
+        let dec = restored_sess
+            .decrypt_record_jit(&restored_recs[0].item_id, &restored_recs[0].envelope)
+            .unwrap();
+        assert_eq!(dec.title, "Cloudflare");
+        assert_eq!(dec.accounts[0].password, "Cf#SecretPassword99");
+
+        // Wrong password must fail
+        assert!(restore_cold_backup_session(&parsed, "WrongPass#2026!", &sk).is_err());
+
+        // Wrong format must fail
+        let bad_fmt = json.replace("aegis-cold-backup-v2", "aegis-cold-backup-v1");
+        assert!(parse_cold_backup_bundle(&bad_fmt).is_err());
+
+        // Tampered canary must fail
+        let mut tampered = parsed.clone();
+        tampered.meta.canary_envelope.ciphertext = "AAAA".into();
+        assert!(restore_cold_backup_session(&tampered, pw, &sk).is_err());
+    }
+
+    #[test]
+    fn emergency_kit_excludes_master_password() {
+        let sk = password_tools::generate_secret_key();
+        let kit = format_emergency_kit("Alice@Example.com", &sk, "https://sync.example.com", false);
+        assert!(kit.contains("alice@example.com"));
+        assert!(kit.contains(&sk));
+        assert!(kit.contains("https://sync.example.com"));
     }
 }
