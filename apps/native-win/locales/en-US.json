@@ -123,8 +123,16 @@
   "vault.strength_very_strong": "Very Strong",
   "vault.sync_ready": "Ready (v2)",
   "vault.sync_local_only": "Local-Only",
+  "vault.sync_running": "Syncing...",
+  "vault.sync_canceled": "Sync canceled",
   "vault.sync_done": "Synced just now",
   "vault.sync_offline": "Offline / Retry",
+  "vault.cancel": "Cancel",
+
+  "storage.err_title": "Local save failed",
+  "storage.err_banner": "Failed to write vault data to disk: {0}",
+  "storage.retry": "Retry",
+  "storage.dismiss": "Dismiss",
 
   "editor.title_new": "New Encrypted Item",
   "editor.title_edit": "Edit Encrypted Item",
@@ -147,6 +155,7 @@
   "audit.subtitle": "zxcvbn entropy scoring + HIBP k-Anonymity breach check (zero plaintext leaves device)",
   "audit.run_btn": "Run HIBP Breach Check",
   "audit.running": "Scanning anonymously...",
+  "audit.cancel_btn": "Cancel Scan",
   "audit.stat_total": "Protected Accounts",
   "audit.stat_weak": "Weak Passwords",
   "audit.stat_no2fa": "Logins Without 2FA",
@@ -206,6 +215,7 @@
   "settings.backup_title": "Emergency Recovery & Encrypted Backup",
   "settings.shamir_btn": "Generate 2-of-3 Shamir Shards",
   "settings.export_btn": "Export Encrypted Backup (.json)",
+  "settings.export_busy": "Exporting Backup...",
   "settings.purge_btn": "Purge Server Tombstones",
   "settings.shard_label": "Shard {0}: {1}",
 

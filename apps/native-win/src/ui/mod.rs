@@ -16,15 +16,18 @@ use crate::models::{
 use crate::password_tools;
 use crate::ui::components::{icon_svg, Icon};
 use crate::ui::spring::SpringF32;
-use crate::ui::theme::{badge_box_style, M3Seed, Palette};
-use crate::vault::{self, VaultSession};
+use crate::ui::theme::{badge_box_style, pill_danger_btn, pill_ghost_btn, M3Seed, Palette};
+use crate::vault::{self, BgSyncResult, VaultSession};
 use crate::win_security::{platform, SecurityShieldStatus};
 use iced::futures::SinkExt;
 use iced::keyboard;
-use iced::widget::{container, row, stack, text, text_input};
+use iced::widget::{button, column, container, row, stack, text, text_input};
 use iced::{window, Alignment, Element, Length, Size, Subscription, Task, Theme};
 use raw_window_handle::RawWindowHandle;
+use std::fmt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
@@ -165,6 +168,86 @@ impl Drop for EditForm {
     }
 }
 
+#[derive(Clone)]
+pub struct BoxedSession(Arc<Mutex<Option<VaultSession>>>);
+
+impl BoxedSession {
+    pub fn new(session: VaultSession) -> Self {
+        Self(Arc::new(Mutex::new(Some(session))))
+    }
+
+    pub fn take(&self) -> Option<VaultSession> {
+        self.0.lock().ok().and_then(|mut guard| guard.take())
+    }
+}
+
+impl fmt::Debug for BoxedSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BoxedSession(<redacted>)")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum StorageRetryAction {
+    SetTrashed { id: String, trashed_at: Option<i64> },
+    ToggleFavorite(String),
+    ShredService(String),
+    SaveEditor,
+    WriteColdBackup(PathBuf),
+    SaveServerSettings,
+    SubmitDuressPassword,
+    TriggerSync,
+    PurgeTombstones,
+}
+
+#[derive(Debug, Clone)]
+pub struct StorageErrorBanner {
+    pub message: String,
+    pub retry: StorageRetryAction,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthSetupOutcome {
+    pub meta: VaultMeta,
+    pub session: BoxedSession,
+    pub records: Vec<StoredEncryptedRecord>,
+    pub summaries: Vec<VaultServiceSummary>,
+    pub registered_online: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum UnlockOutcome {
+    Unlocked {
+        session: BoxedSession,
+        records: Vec<StoredEncryptedRecord>,
+        summaries: Vec<VaultServiceSummary>,
+    },
+    Duress {
+        session: Option<BoxedSession>,
+        summaries: Vec<VaultServiceSummary>,
+    },
+    WrongPassword,
+}
+
+#[derive(Debug, Clone)]
+pub enum RemotePollOutcome {
+    Pending,
+    Unlocked {
+        session: BoxedSession,
+        records: Vec<StoredEncryptedRecord>,
+        summaries: Vec<VaultServiceSummary>,
+    },
+    Denied,
+    Expired,
+}
+
+#[derive(Debug, Clone)]
+pub enum ColdBackupOutcome {
+    Saved,
+    Canceled,
+    Failed { path: PathBuf, error: String },
+}
+
 pub struct AegisApp {
     pub main_window_id: window::Id,
     pub main_hwnd: isize,
@@ -180,6 +263,7 @@ pub struct AegisApp {
     pub error_shake_at: Option<Instant>,
 
     // Auth & Session state
+    pub session_epoch: u64,
     pub meta: Option<VaultMeta>,
     pub session: Option<VaultSession>,
     pub records: Vec<StoredEncryptedRecord>,
@@ -191,6 +275,18 @@ pub struct AegisApp {
     pub has_dpapi_auth_bundle: bool,
     pub has_dpapi_pin_ring: bool,
     pub pin_busy: bool,
+
+    // Async task abort handles & storage error banner
+    pub auth_abort: Option<iced::task::Handle>,
+    pub sync_abort: Option<iced::task::Handle>,
+    pub breach_abort: Option<iced::task::Handle>,
+    pub remote_login_abort: Option<iced::task::Handle>,
+    pub rekey_abort: Option<iced::task::Handle>,
+    pub purge_abort: Option<iced::task::Handle>,
+    pub backup_abort: Option<iced::task::Handle>,
+    pub backup_inflight: bool,
+    pub remote_login_poll_inflight: bool,
+    pub storage_error: Option<StorageErrorBanner>,
 
     // Auth inputs
     pub auth_mode: AuthMode,
@@ -279,15 +375,38 @@ pub enum Message {
     VkbBackspace,
     VkbShuffle,
     SubmitAuthSetup,
+    AuthSetupFinished {
+        epoch: u64,
+        mode: AuthMode,
+        result: Result<AuthSetupOutcome, String>,
+    },
     SubmitUnlock,
+    UnlockFinished {
+        epoch: u64,
+        outcome: UnlockOutcome,
+    },
     RequestPinUnlock,
-    PinUnlockFinished(Result<(), String>),
+    PinUnlockFinished {
+        epoch: u64,
+        result: Result<(), String>,
+    },
     EnablePinUnlock,
-    EnablePinFinished(Result<(), String>),
+    EnablePinFinished {
+        epoch: u64,
+        result: Result<(), String>,
+    },
     DisablePinUnlock,
     SignOutLocal,
     StartRemotePhoneLogin,
+    RemoteLoginCreated {
+        epoch: u64,
+        result: Result<(ApprovalRequestHandle, [u8; 32]), String>,
+    },
     RemoteLoginPollTick,
+    RemoteLoginPollFinished {
+        epoch: u64,
+        result: Result<RemotePollOutcome, String>,
+    },
     LockVault,
 
     // Navigation & List
@@ -331,8 +450,22 @@ pub enum Message {
 
     // Sync & Audit
     TriggerSync,
+    SyncFinished {
+        epoch: u64,
+        result: Result<BgSyncResult, String>,
+    },
+    CancelSync,
     RunBreachAudit,
+    BreachAuditFinished {
+        epoch: u64,
+        result: Result<Vec<BreachHit>, String>,
+    },
+    CancelBreachAudit,
     PurgeCloudTombstones,
+    PurgeTombstonesFinished {
+        epoch: u64,
+        result: Result<Option<u64>, String>,
+    },
 
     // Generator
     GenSetPassphraseMode(bool),
@@ -356,10 +489,20 @@ pub enum Message {
     SaveServerSettings,
     RekeyNewPwChanged(String),
     SubmitInstantRekey,
+    RekeyFinished {
+        epoch: u64,
+        result: Result<(VaultMeta, BoxedSession, bool), String>,
+    },
     DuressPwChanged(String),
     SubmitDuressPassword,
     GenerateShamir,
     ExportColdBackup,
+    ColdBackupFinished {
+        epoch: u64,
+        outcome: ColdBackupOutcome,
+    },
+    DismissStorageError,
+    RetryStorageError,
 
     // Quick Access Spotlight (`Ctrl+\`)
     ToggleQuickAccess,
@@ -439,6 +582,7 @@ impl AegisApp {
             shield: platform::build_status_initial(dll_ok, hooks_ok, dacl_ok, false, false),
             strength_spring: SpringF32::new((init_score as f32 + 1.0) / 5.0, 260.0, 26.0),
             error_shake_at: None,
+            session_epoch: 0,
             meta: meta.clone(),
             session: None,
             records: Vec::new(),
@@ -450,6 +594,16 @@ impl AegisApp {
             has_dpapi_auth_bundle: platform::dpapi_has_auth_bundle(),
             has_dpapi_pin_ring: platform::dpapi_has_pin_ring(),
             pin_busy: false,
+            auth_abort: None,
+            sync_abort: None,
+            breach_abort: None,
+            remote_login_abort: None,
+            rekey_abort: None,
+            purge_abort: None,
+            backup_abort: None,
+            backup_inflight: false,
+            remote_login_poll_inflight: false,
+            storage_error: None,
             auth_mode: AuthMode::Create,
             email_input: meta.as_ref().map(|m| m.email.clone()).unwrap_or_default(),
             secret_key_input: password_tools::generate_secret_key(),
@@ -666,7 +820,25 @@ impl AegisApp {
             _ => vault_view::view_vault_split(self, p),
         };
 
-        let workspace = row![vault_view::view_sidebar(self, p), main_content]
+        let right_pane: Element<'_, Message> =
+            if let Some(err_banner) = view_storage_error_banner(self, p) {
+                column![
+                    container(err_banner).padding(iced::Padding {
+                        top: 12.0,
+                        right: 16.0,
+                        bottom: 0.0,
+                        left: 16.0,
+                    }),
+                    main_content
+                ]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+            } else {
+                main_content
+            };
+
+        let workspace = row![vault_view::view_sidebar(self, p), right_pane]
             .width(Length::Fill)
             .height(Length::Fill);
 
@@ -697,4 +869,39 @@ impl AegisApp {
 
         layers.into()
     }
+}
+
+pub fn view_storage_error_banner<'a>(
+    app: &'a AegisApp,
+    p: Palette,
+) -> Option<Element<'a, Message>> {
+    let err = app.storage_error.as_ref()?;
+    let lang = app.lang;
+    Some(
+        container(
+            row![
+                icon_svg(Icon::AlertTriangle, 16.0, p.danger),
+                column![
+                    text(t(lang, "storage.err_title")).size(12).color(p.danger),
+                    text(&err.message).size(12).color(p.text),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                button(text(t(lang, "storage.retry")).size(12))
+                    .padding([6, 12])
+                    .style(pill_danger_btn(p))
+                    .on_press(Message::RetryStorageError),
+                button(text(t(lang, "storage.dismiss")).size(12))
+                    .padding([6, 10])
+                    .style(pill_ghost_btn(p, false))
+                    .on_press(Message::DismissStorageError),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([10, 14])
+        .style(badge_box_style(p.danger_bg, 10.0))
+        .into(),
+    )
 }
