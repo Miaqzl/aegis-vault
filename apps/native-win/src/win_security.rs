@@ -76,16 +76,32 @@ pub mod platform {
     const DPAPI_AUTHKEY_ENTROPY: &[u8] = b"AegisVault-Win32-DPAPI-AuthBundle-v2-2026-Ed25519";
     const DPAPI_PIN_RING_ENTROPY: &[u8] = b"AegisVault-Win32-DPAPI-WindowsHelloPIN-v2-2026";
 
-    fn dpapi_file_path() -> Result<std::path::PathBuf, String> {
-        Ok(storage::data_dir()?.join("sk.dpapi"))
+    struct DpapiBlobSpec {
+        file_name: &'static str,
+        entropy: &'static [u8],
+        missing_err: &'static str,
     }
 
-    fn dpapi_auth_bundle_path() -> Result<std::path::PathBuf, String> {
-        Ok(storage::data_dir()?.join("ak_v2.dpapi"))
-    }
+    const DPAPI_SECRET_KEY_SPEC: DpapiBlobSpec = DpapiBlobSpec {
+        file_name: "sk.dpapi",
+        entropy: DPAPI_ENTROPY,
+        missing_err: "未保存 DPAPI Secret Key",
+    };
 
-    fn dpapi_pin_ring_path() -> Result<std::path::PathBuf, String> {
-        Ok(storage::data_dir()?.join("pin_v2.dpapi"))
+    const DPAPI_AUTH_BUNDLE_SPEC: DpapiBlobSpec = DpapiBlobSpec {
+        file_name: "ak_v2.dpapi",
+        entropy: DPAPI_AUTHKEY_ENTROPY,
+        missing_err: "未绑定本机一键授权凭证，请先使用主密码解锁一次",
+    };
+
+    const DPAPI_PIN_RING_SPEC: DpapiBlobSpec = DpapiBlobSpec {
+        file_name: "pin_v2.dpapi",
+        entropy: DPAPI_PIN_RING_ENTROPY,
+        missing_err: "Windows PIN unlock not enrolled",
+    };
+
+    fn dpapi_blob_path(spec: &DpapiBlobSpec) -> Result<std::path::PathBuf, String> {
+        Ok(storage::data_dir()?.join(spec.file_name))
     }
 
     fn dpapi_protect_bytes(mut input_bytes: Vec<u8>, entropy: &[u8]) -> Result<Vec<u8>, String> {
@@ -151,29 +167,45 @@ pub mod platform {
         }
     }
 
-    pub fn dpapi_save_secret_key(secret_key: &str) -> Result<(), String> {
-        let encrypted = dpapi_protect_bytes(secret_key.as_bytes().to_vec(), DPAPI_ENTROPY)?;
-        let path = dpapi_file_path()?;
+    fn dpapi_save_blob(spec: &DpapiBlobSpec, plaintext: Vec<u8>) -> Result<(), String> {
+        let encrypted = dpapi_protect_bytes(plaintext, spec.entropy)?;
+        let path = dpapi_blob_path(spec)?;
         storage::atomic_write_with_backups(&path, &encrypted, 0)
     }
 
+    fn dpapi_has_blob(spec: &DpapiBlobSpec) -> bool {
+        dpapi_blob_path(spec).map(|p| p.exists()).unwrap_or(false)
+    }
+
+    fn dpapi_load_blob(spec: &DpapiBlobSpec) -> Result<Vec<u8>, String> {
+        let path = dpapi_blob_path(spec)?;
+        let encrypted = std::fs::read(&path).map_err(|_| spec.missing_err.to_string())?;
+        dpapi_unprotect_bytes(encrypted, spec.entropy)
+    }
+
+    fn dpapi_clear_blob(spec: &DpapiBlobSpec) -> Result<(), String> {
+        let path = dpapi_blob_path(spec)?;
+        storage::shred_file(&path);
+        Ok(())
+    }
+
+    pub fn dpapi_save_secret_key(secret_key: &str) -> Result<(), String> {
+        dpapi_save_blob(&DPAPI_SECRET_KEY_SPEC, secret_key.as_bytes().to_vec())
+    }
+
     pub fn dpapi_has_secret_key() -> bool {
-        dpapi_file_path().map(|p| p.exists()).unwrap_or(false)
+        dpapi_has_blob(&DPAPI_SECRET_KEY_SPEC)
     }
 
     pub fn dpapi_load_secret_key() -> Result<String, String> {
-        let path = dpapi_file_path()?;
-        let encrypted = std::fs::read(&path).map_err(|_| "未保存 DPAPI Secret Key".to_string())?;
-        let mut plain = dpapi_unprotect_bytes(encrypted, DPAPI_ENTROPY)?;
-        let s = String::from_utf8(plain.clone()).map_err(|e| e.to_string())?;
+        let mut plain = dpapi_load_blob(&DPAPI_SECRET_KEY_SPEC)?;
+        let s = String::from_utf8(plain.clone()).map_err(|e| e.to_string());
         plain.zeroize();
-        Ok(s)
+        s
     }
 
     pub fn dpapi_clear_secret_key() -> Result<(), String> {
-        let path = dpapi_file_path()?;
-        storage::shred_file(&path);
-        Ok(())
+        dpapi_clear_blob(&DPAPI_SECRET_KEY_SPEC)
     }
 
     /// Seals ONLY the 64-byte AuthOnlyBundle (`auth_ed25519_seed || approval_mac_key`) via Windows DPAPI.
@@ -182,22 +214,15 @@ pub mod platform {
         let mut raw = Vec::with_capacity(64);
         raw.extend_from_slice(&bundle.auth_ed25519_seed);
         raw.extend_from_slice(&bundle.approval_mac_key);
-        let encrypted = dpapi_protect_bytes(raw, DPAPI_AUTHKEY_ENTROPY)?;
-        let path = dpapi_auth_bundle_path()?;
-        storage::atomic_write_with_backups(&path, &encrypted, 0)
+        dpapi_save_blob(&DPAPI_AUTH_BUNDLE_SPEC, raw)
     }
 
     pub fn dpapi_has_auth_bundle() -> bool {
-        dpapi_auth_bundle_path()
-            .map(|p| p.exists())
-            .unwrap_or(false)
+        dpapi_has_blob(&DPAPI_AUTH_BUNDLE_SPEC)
     }
 
     pub fn dpapi_load_auth_bundle() -> Result<AuthOnlyBundle, String> {
-        let path = dpapi_auth_bundle_path()?;
-        let encrypted = std::fs::read(&path)
-            .map_err(|_| "未绑定本机一键授权凭证，请先使用主密码解锁一次".to_string())?;
-        let mut plain = dpapi_unprotect_bytes(encrypted, DPAPI_AUTHKEY_ENTROPY)?;
+        let mut plain = dpapi_load_blob(&DPAPI_AUTH_BUNDLE_SPEC)?;
         if plain.len() != 64 {
             plain.zeroize();
             return Err("DPAPI auth_bundle 长度异常".into());
@@ -214,54 +239,32 @@ pub mod platform {
     }
 
     pub fn dpapi_clear_auth_bundle() -> Result<(), String> {
-        let path = dpapi_auth_bundle_path()?;
-        storage::shred_file(&path);
-        Ok(())
+        dpapi_clear_blob(&DPAPI_AUTH_BUNDLE_SPEC)
     }
 
     /// Seals the 96-byte VaultKeyRing via Windows DPAPI for Windows Hello PIN quick-unlock.
     /// Must only be unsealed immediately after `verify_windows_hello_pin` returns `Ok(())`.
     pub fn dpapi_save_pin_ring(ring: &VaultKeyRing) -> Result<(), String> {
-        let mut raw = Vec::with_capacity(96);
-        raw.extend_from_slice(&ring.auth_ed25519_seed);
-        raw.extend_from_slice(&ring.approval_mac_key);
-        raw.extend_from_slice(&ring.vault_key);
-        let encrypted = dpapi_protect_bytes(raw, DPAPI_PIN_RING_ENTROPY)?;
-        let path = dpapi_pin_ring_path()?;
-        storage::atomic_write_with_backups(&path, &encrypted, 0)
+        let mut raw = ring.to_bytes();
+        let res = dpapi_save_blob(&DPAPI_PIN_RING_SPEC, raw.to_vec());
+        raw.zeroize();
+        res
     }
 
     pub fn dpapi_has_pin_ring() -> bool {
-        dpapi_pin_ring_path().map(|p| p.exists()).unwrap_or(false)
+        dpapi_has_blob(&DPAPI_PIN_RING_SPEC)
     }
 
     pub fn dpapi_load_pin_ring() -> Result<VaultKeyRing, String> {
-        let path = dpapi_pin_ring_path()?;
-        let encrypted =
-            std::fs::read(&path).map_err(|_| "Windows PIN unlock not enrolled".to_string())?;
-        let mut plain = dpapi_unprotect_bytes(encrypted, DPAPI_PIN_RING_ENTROPY)?;
-        if plain.len() != 96 {
-            plain.zeroize();
-            return Err("Corrupted PIN unlock blob".into());
-        }
-        let mut auth_ed25519_seed = [0u8; 32];
-        let mut approval_mac_key = [0u8; 32];
-        let mut vault_key = [0u8; 32];
-        auth_ed25519_seed.copy_from_slice(&plain[0..32]);
-        approval_mac_key.copy_from_slice(&plain[32..64]);
-        vault_key.copy_from_slice(&plain[64..96]);
+        let mut plain = dpapi_load_blob(&DPAPI_PIN_RING_SPEC)?;
+        let ring =
+            VaultKeyRing::from_bytes(&plain).map_err(|_| "Corrupted PIN unlock blob".to_string());
         plain.zeroize();
-        Ok(VaultKeyRing {
-            auth_ed25519_seed,
-            approval_mac_key,
-            vault_key,
-        })
+        ring
     }
 
     pub fn dpapi_clear_pin_ring() -> Result<(), String> {
-        let path = dpapi_pin_ring_path()?;
-        storage::shred_file(&path);
-        Ok(())
+        dpapi_clear_blob(&DPAPI_PIN_RING_SPEC)
     }
 
     /// Prompts the native Windows Security dialog (Windows Hello PIN / Fingerprint / Face)

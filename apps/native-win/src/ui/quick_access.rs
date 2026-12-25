@@ -171,18 +171,14 @@ pub fn view_quick_access<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
     .align_y(Alignment::Center);
 
     let mut list = Column::new().spacing(4);
-    for (idx, (svc, acc)) in matches.iter().take(12).enumerate() {
+    for (idx, (svc, acc)) in matches.iter().enumerate() {
         let active = idx == sel_idx;
         let (badge_col, glyph) = brand_badge(&svc.title, &svc.url, &svc.category);
-        let user_disp = if acc.username.is_empty() {
-            t(lang, "vault.no_username")
-        } else {
-            acc.username.as_str()
-        };
-        let subtitle = if acc.label.is_empty() {
-            user_disp.to_string()
-        } else {
-            format!("{} · {}", acc.label, user_disp)
+        let subtitle = match (acc.label.trim().is_empty(), acc.username.trim().is_empty()) {
+            (false, false) => format!("{} · {}", acc.label.trim(), acc.username.trim()),
+            (true, false) => acc.username.trim().to_string(),
+            (false, true) => acc.label.trim().to_string(),
+            (true, true) => t(lang, "vault.no_username").to_string(),
         };
 
         let mut row_content = row![
@@ -265,9 +261,15 @@ pub fn view_quick_access<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Messa
     .align_y(Alignment::Center);
 
     container(
-        column![search, scrollable(list).height(Length::Fill), footer]
-            .spacing(10)
-            .padding(16),
+        column![
+            search,
+            scrollable(list)
+                .id(app.quick_scroll_id.clone())
+                .height(Length::Fill),
+            footer
+        ]
+        .spacing(10)
+        .padding(16),
     )
     .width(Length::Fill)
     .height(Length::Fill)

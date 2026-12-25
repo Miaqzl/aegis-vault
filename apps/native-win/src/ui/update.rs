@@ -8,13 +8,14 @@ use crate::password_tools;
 use crate::shamir;
 use crate::ui::{
     extract_hwnd_task, set_session_unlocked, shuffled_keypad, touch_activity, AegisApp, AuthMode,
-    AuthSetupOutcome, BoxedSession, ColdBackupOutcome, EditForm, JitReveal, Message, RailTab,
-    RemotePollOutcome, StorageErrorBanner, StorageRetryAction, UnlockOutcome,
+    AuthSetupOutcome, BoxedSession, ColdBackupOutcome, EditForm, JitReveal, Message,
+    PendingBackupImport, PendingConfirm, RailTab, RemotePollOutcome, RestoreSource,
+    StorageErrorBanner, StorageRetryAction, ToastNotice, UnlockOutcome,
 };
 use crate::vault::{self, RemoteLoginPollResult, VaultSession};
 use crate::win_security::platform;
 use iced::keyboard;
-use iced::widget::text_input;
+use iced::widget::{scrollable, text_input};
 use iced::{window, Size, Task};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -23,7 +24,25 @@ use zeroize::Zeroize;
 
 impl AegisApp {
     fn set_toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(3)));
+        self.toast = Some(ToastNotice {
+            message: msg.into(),
+            expires_at: Instant::now() + Duration::from_secs(3),
+            action: None,
+        });
+    }
+
+    fn set_toast_with_action(
+        &mut self,
+        msg: impl Into<String>,
+        action_label: impl Into<String>,
+        action_msg: Message,
+        secs: u64,
+    ) {
+        self.toast = Some(ToastNotice {
+            message: msg.into(),
+            expires_at: Instant::now() + Duration::from_secs(secs),
+            action: Some((action_label.into(), action_msg)),
+        });
     }
 
     fn set_storage_error(&mut self, err: &str, retry: StorageRetryAction) {
@@ -82,15 +101,31 @@ impl AegisApp {
         self.jit_reveal = None;
         self.large_type_pw = None;
         self.editor = None;
+        self.pending_confirm = None;
         self.decoy_mode = false;
         self.master_pw_input.zeroize();
+        self.master_pw_confirm_input.zeroize();
         self.secret_key_input.zeroize();
+        self.show_master_pw = false;
+        self.show_master_pw_confirm = false;
+        self.shamir_shard1_input.zeroize();
+        self.shamir_shard2_input.zeroize();
+        self.shamir_recovery_error = None;
+        if let Some(mut sk) = self.shamir_recovered_sk.take() {
+            sk.zeroize();
+        }
+        self.show_shamir_recovery = false;
+        self.pending_backup_import = None;
+        self.restore_backup_bundle = None;
+        self.restore_backup_name = None;
         self.rekey_new_pw.zeroize();
         self.duress_pw_input.zeroize();
         platform::clear_clipboard();
         self.clipboard_label = None;
         self.clipboard_until = None;
         self.toast = None;
+        self.breach_scanned = false;
+        self.breach_hits.clear();
         self.storage_error = None;
         self.auth_error = reason;
     }
@@ -149,15 +184,15 @@ impl AegisApp {
         Some((svc, acc))
     }
 
-    fn set_trashed(&mut self, id: &str, trashed_at: Option<i64>) {
+    fn set_trashed(&mut self, id: &str, trashed_at: Option<i64>) -> bool {
         if self.decoy_mode {
-            return;
+            return false;
         }
         let Some(rec) = self.records.iter().find(|r| r.item_id == id).cloned() else {
-            return;
+            return false;
         };
         let Some(sess) = self.session.as_mut() else {
-            return;
+            return false;
         };
         if let Ok(mut svc) = sess.decrypt_record_jit(&rec.item_id, &rec.envelope) {
             svc.trashed_at = trashed_at;
@@ -174,6 +209,7 @@ impl AegisApp {
                         self.records = next_records;
                         self.summaries = sess.build_summaries(&self.records);
                         self.storage_error = None;
+                        return true;
                     }
                     Err(e) => {
                         self.set_storage_error(
@@ -187,6 +223,7 @@ impl AegisApp {
                 }
             }
         }
+        false
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -226,8 +263,8 @@ impl AegisApp {
                         self.jit_reveal = None;
                     }
                 }
-                if let Some((_, exp)) = &self.toast {
-                    if now >= *exp {
+                if let Some(ref toast) = self.toast {
+                    if now >= toast.expires_at {
                         self.toast = None;
                     }
                 }
@@ -246,8 +283,8 @@ impl AegisApp {
                         self.jit_reveal = None;
                     }
                 }
-                if let Some((_, exp)) = &self.toast {
-                    if now >= *exp {
+                if let Some(ref toast) = self.toast {
+                    if now >= toast.expires_at {
                         self.toast = None;
                     }
                 }
@@ -265,6 +302,12 @@ impl AegisApp {
             Message::KeyEvent(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                 self.last_activity = Instant::now();
                 touch_activity();
+                if self.pending_confirm.is_some() {
+                    if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
+                        self.pending_confirm = None;
+                    }
+                    return Task::none();
+                }
                 if self.quick_window_id.is_some() {
                     match key {
                         keyboard::Key::Named(keyboard::key::Named::Escape) => {
@@ -275,7 +318,18 @@ impl AegisApp {
                         {
                             let len = self.quick_access_matches().len();
                             if len > 0 {
-                                self.quick_selected_idx = (self.quick_selected_idx + 1) % len;
+                                let cur = self.quick_selected_idx.min(len - 1);
+                                self.quick_selected_idx = (cur + 1) % len;
+                                if len > 1 {
+                                    let y = (self.quick_selected_idx as f32 / (len - 1) as f32)
+                                        .clamp(0.0, 1.0);
+                                    return scrollable::snap_to(
+                                        self.quick_scroll_id.clone(),
+                                        scrollable::RelativeOffset { x: 0.0, y },
+                                    );
+                                }
+                            } else {
+                                self.quick_selected_idx = 0;
                             }
                         }
                         keyboard::Key::Named(keyboard::key::Named::ArrowUp)
@@ -283,7 +337,18 @@ impl AegisApp {
                         {
                             let len = self.quick_access_matches().len();
                             if len > 0 {
-                                self.quick_selected_idx = (self.quick_selected_idx + len - 1) % len;
+                                let cur = self.quick_selected_idx.min(len - 1);
+                                self.quick_selected_idx = (cur + len - 1) % len;
+                                if len > 1 {
+                                    let y = (self.quick_selected_idx as f32 / (len - 1) as f32)
+                                        .clamp(0.0, 1.0);
+                                    return scrollable::snap_to(
+                                        self.quick_scroll_id.clone(),
+                                        scrollable::RelativeOffset { x: 0.0, y },
+                                    );
+                                }
+                            } else {
+                                self.quick_selected_idx = 0;
                             }
                         }
                         _ => {}
@@ -376,11 +441,53 @@ impl AegisApp {
             Message::SetAuthMode(m) => {
                 self.auth_mode = m;
                 self.auth_error = None;
+                self.master_pw_confirm_input.zeroize();
+                self.show_master_pw = false;
+                self.show_master_pw_confirm = false;
+                self.shamir_shard1_input.zeroize();
+                self.shamir_shard2_input.zeroize();
+                self.shamir_recovery_error = None;
+                self.show_shamir_recovery = false;
                 if m == AuthMode::Create && self.secret_key_input.is_empty() {
                     self.secret_key_input = password_tools::generate_secret_key();
                 } else if m == AuthMode::Restore {
-                    self.secret_key_input.clear();
+                    self.secret_key_input.zeroize();
                     self.local_only_opt = false;
+                }
+                Task::none()
+            }
+            Message::SetRestoreSource(src) => {
+                self.restore_source = src;
+                self.auth_error = None;
+                Task::none()
+            }
+            Message::PickRestoreBackupFile => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Aegis Cold Backup", &["json"])
+                    .pick_file()
+                {
+                    match std::fs::read_to_string(&path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|raw| vault::parse_cold_backup_bundle(&raw))
+                    {
+                        Ok(bundle) => {
+                            let fname = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("aegis-vault-v2-backup.json")
+                                .to_string();
+                            self.email_input = bundle.meta.email.clone();
+                            self.restore_backup_name = Some(fname);
+                            self.restore_backup_bundle = Some(bundle);
+                            self.auth_error = None;
+                        }
+                        Err(e) => {
+                            self.restore_backup_name = None;
+                            self.restore_backup_bundle = None;
+                            self.auth_error = Some(e);
+                            self.error_shake_at = Some(Instant::now());
+                        }
+                    }
                 }
                 Task::none()
             }
@@ -394,6 +501,106 @@ impl AegisApp {
             }
             Message::MasterPwChanged(s) => {
                 self.master_pw_input = s;
+                Task::none()
+            }
+            Message::MasterPwConfirmChanged(s) => {
+                self.master_pw_confirm_input = s;
+                Task::none()
+            }
+            Message::ToggleShowMasterPw => {
+                self.show_master_pw = !self.show_master_pw;
+                Task::none()
+            }
+            Message::ToggleShowMasterPwConfirm => {
+                self.show_master_pw_confirm = !self.show_master_pw_confirm;
+                Task::none()
+            }
+            Message::CopyAuthSecretKey => {
+                if !self.secret_key_input.trim().is_empty() {
+                    let sk = self.secret_key_input.clone();
+                    self.copy_tracked("Secret Key", &sk);
+                }
+                Task::none()
+            }
+            Message::DownloadEmergencyKit => {
+                if self.secret_key_input.trim().is_empty() {
+                    return Task::none();
+                }
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("aegis-vault-emergency-kit.txt")
+                    .add_filter("Text", &["txt"])
+                    .save_file()
+                {
+                    let mut kit = vault::format_emergency_kit(
+                        &self.email_input,
+                        &self.secret_key_input,
+                        &self.server_url_input,
+                        self.local_only_opt,
+                    );
+                    let write_res = std::fs::write(&path, &kit);
+                    kit.zeroize();
+                    match write_res {
+                        Ok(()) => self.set_toast(t(self.lang, "toast.emergency_kit_ok")),
+                        Err(e) => self.auth_error = Some(e.to_string()),
+                    }
+                }
+                Task::none()
+            }
+            Message::ToggleShamirRecovery => {
+                self.show_shamir_recovery = !self.show_shamir_recovery;
+                self.shamir_recovery_error = None;
+                if !self.show_shamir_recovery {
+                    self.shamir_shard1_input.zeroize();
+                    self.shamir_shard2_input.zeroize();
+                    if let Some(mut sk) = self.shamir_recovered_sk.take() {
+                        sk.zeroize();
+                    }
+                }
+                Task::none()
+            }
+            Message::ShamirShard1Changed(s) => {
+                self.shamir_shard1_input = s;
+                self.shamir_recovery_error = None;
+                Task::none()
+            }
+            Message::ShamirShard2Changed(s) => {
+                self.shamir_shard2_input = s;
+                self.shamir_recovery_error = None;
+                Task::none()
+            }
+            Message::SubmitShamirRecovery => {
+                match shamir::combine_shares(&self.shamir_shard1_input, &self.shamir_shard2_input) {
+                    Ok(recovered) => {
+                        self.shamir_shard1_input.zeroize();
+                        self.shamir_shard2_input.zeroize();
+                        self.shamir_recovery_error = None;
+                        if self.session.is_none() {
+                            self.secret_key_input.zeroize();
+                            self.secret_key_input = recovered;
+                            self.show_shamir_recovery = false;
+                            self.auth_error = None;
+                        } else {
+                            if let Some(mut old) = self.shamir_recovered_sk.take() {
+                                old.zeroize();
+                            }
+                            self.shamir_recovered_sk = Some(recovered);
+                        }
+                        self.set_toast(t(self.lang, "toast.shamir_recovered"));
+                    }
+                    Err(err) => {
+                        self.shamir_recovery_error = Some(t(self.lang, err.i18n_key()).to_string());
+                        self.error_shake_at = Some(Instant::now());
+                    }
+                }
+                Task::none()
+            }
+            Message::WipeRecoveredSecretKey => {
+                if let Some(mut sk) = self.shamir_recovered_sk.take() {
+                    sk.zeroize();
+                }
+                self.shamir_shard1_input.zeroize();
+                self.shamir_shard2_input.zeroize();
+                self.set_toast(t(self.lang, "toast.shamir_wiped"));
                 Task::none()
             }
             Message::ServerUrlChanged(s) => {
@@ -434,13 +641,52 @@ impl AegisApp {
                 Task::none()
             }
             Message::SignOutLocal => {
-                vault::clear_local_account();
-                self.meta = None;
-                self.has_dpapi_sk = false;
-                self.has_dpapi_auth_bundle = false;
-                self.has_dpapi_pin_ring = false;
-                self.lock_now(None);
-                self.secret_key_input = password_tools::generate_secret_key();
+                self.pending_confirm = Some(PendingConfirm::SignOutLocal);
+                Task::none()
+            }
+            Message::CancelPendingAction => {
+                self.pending_confirm = None;
+                Task::none()
+            }
+            Message::ConfirmPendingAction => {
+                let Some(action) = self.pending_confirm.take() else {
+                    return Task::none();
+                };
+                match action {
+                    PendingConfirm::SignOutLocal => {
+                        vault::clear_local_account();
+                        self.meta = None;
+                        self.has_dpapi_sk = false;
+                        self.has_dpapi_auth_bundle = false;
+                        self.has_dpapi_pin_ring = false;
+                        self.lock_now(None);
+                        self.secret_key_input = password_tools::generate_secret_key();
+                        self.set_toast(t(self.lang, "toast.signout_ok"));
+                    }
+                    PendingConfirm::ShredService { service_id, .. } => {
+                        self.execute_shred_service(service_id);
+                    }
+                    PendingConfirm::EnableSelfDestruct => {
+                        if !self.decoy_mode {
+                            self.lockout.self_destruct_enabled = true;
+                            vault::save_lockout_state(&self.lockout);
+                            self.set_toast(t(self.lang, "toast.self_destruct_enabled"));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::ToggleSelfDestruct(enable) => {
+                if self.decoy_mode {
+                    return Task::none();
+                }
+                if enable {
+                    self.pending_confirm = Some(PendingConfirm::EnableSelfDestruct);
+                } else {
+                    self.lockout.self_destruct_enabled = false;
+                    vault::save_lockout_state(&self.lockout);
+                    self.set_toast(t(self.lang, "toast.self_destruct_disabled"));
+                }
                 Task::none()
             }
             Message::SubmitAuthSetup => self.handle_auth_setup(),
@@ -460,7 +706,10 @@ impl AegisApp {
                             return Task::none();
                         };
                         self.master_pw_input.zeroize();
+                        self.master_pw_confirm_input.zeroize();
                         self.secret_key_input.zeroize();
+                        self.show_master_pw = false;
+                        self.show_master_pw_confirm = false;
                         self.has_dpapi_sk = platform::dpapi_has_secret_key();
                         self.has_dpapi_auth_bundle = platform::dpapi_has_auth_bundle();
                         self.settings_server_url = out.meta.server_url.clone();
@@ -557,12 +806,13 @@ impl AegisApp {
                             self.has_dpapi_sk = false;
                             self.has_dpapi_auth_bundle = false;
                             self.has_dpapi_pin_ring = false;
-                            self.auth_error =
-                                Some(t(self.lang, "auth.err_self_destruct").to_string());
-                        } else {
-                            self.auth_error =
-                                Some(tf(self.lang, "auth.err_wrong_pw", &[&fails.to_string()]));
                         }
+                        self.auth_error = Some(vault::format_unlock_error(
+                            self.lang,
+                            fails,
+                            self.lockout.self_destruct_enabled,
+                            destroyed,
+                        ));
                     }
                 }
                 Task::none()
@@ -1023,37 +1273,42 @@ impl AegisApp {
                 Task::none()
             }
             Message::MoveToTrash(id) => {
-                self.set_trashed(&id, Some(now_ms()));
+                if !self.decoy_mode {
+                    let title = self
+                        .summaries
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(|s| s.title.clone())
+                        .unwrap_or_default();
+                    if self.set_trashed(&id, Some(now_ms())) {
+                        self.set_toast_with_action(
+                            tf(self.lang, "toast.trashed", &[&title]),
+                            t(self.lang, "toast.undo"),
+                            Message::RestoreFromTrash(id),
+                            5,
+                        );
+                    }
+                }
                 Task::none()
             }
             Message::RestoreFromTrash(id) => {
-                self.set_trashed(&id, None);
+                if !self.decoy_mode && self.set_trashed(&id, None) {
+                    self.set_toast(t(self.lang, "toast.restored_trash"));
+                }
                 Task::none()
             }
             Message::ShredService(id) => {
-                if let Some(sess) = self.session.as_mut() {
-                    if let Ok(shred_env) = sess.shred_envelope(&id) {
-                        let mut next_records = self.records.clone();
-                        if let Some(rec) = next_records.iter_mut().find(|r| r.item_id == id) {
-                            rec.envelope = shred_env;
-                            rec.deleted = true;
-                            rec.dirty = true;
-                            rec.updated_at = now_ms();
-                        }
-                        match vault::save_records(&next_records) {
-                            Ok(()) => {
-                                self.records = next_records;
-                                self.summaries = sess.build_summaries(&self.records);
-                                self.selected_service_id =
-                                    self.summaries.first().map(|s| s.id.clone());
-                                self.storage_error = None;
-                                self.set_toast(t(self.lang, "toast.shred_ok"));
-                            }
-                            Err(e) => {
-                                self.set_storage_error(&e, StorageRetryAction::ShredService(id));
-                            }
-                        }
-                    }
+                if !self.decoy_mode {
+                    let service_title = self
+                        .summaries
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(|s| s.title.clone())
+                        .unwrap_or_else(|| id.clone());
+                    self.pending_confirm = Some(PendingConfirm::ShredService {
+                        service_id: id,
+                        service_title,
+                    });
                 }
                 Task::none()
             }
@@ -1198,8 +1453,13 @@ impl AegisApp {
             Message::SaveEditor => self.handle_save_editor(),
 
             // ===== Sync & Audit =====
-            Message::TriggerSync => self.handle_sync(),
-            Message::SyncFinished { epoch, result } => {
+            Message::TriggerSync => self.handle_sync(true),
+            Message::AutoSyncTick => self.handle_sync(false),
+            Message::SyncFinished {
+                epoch,
+                manual,
+                result,
+            } => {
                 if epoch != self.session_epoch || !self.sync_inflight {
                     return Task::none();
                 }
@@ -1241,14 +1501,18 @@ impl AegisApp {
                         }
                         self.storage_error = None;
                         self.sync_status = t(self.lang, "vault.sync_done").to_string();
-                        self.set_toast(t(self.lang, "toast.sync_ok"));
+                        if manual {
+                            self.set_toast(t(self.lang, "toast.sync_ok"));
+                        }
                     }
                     Err(e) if e.contains("revoked") || e.contains("kill-switch") => {
                         self.lock_now(Some(t(self.lang, "toast.lock_revoked").to_string()));
                     }
                     Err(e) => {
                         self.sync_status = t(self.lang, "vault.sync_offline").to_string();
-                        self.set_toast(tf(self.lang, "toast.sync_err", &[&e]));
+                        if manual {
+                            self.set_toast(tf(self.lang, "toast.sync_err", &[&e]));
+                        }
                     }
                 }
                 Task::none()
@@ -1290,6 +1554,7 @@ impl AegisApp {
                 match result {
                     Ok(hits) => {
                         let n = hits.len();
+                        self.breach_scanned = true;
                         self.breach_hits = hits;
                         self.set_toast(if n == 0 {
                             t(self.lang, "toast.breach_clean").to_string()
@@ -1629,7 +1894,7 @@ impl AegisApp {
                     return Task::none();
                 };
                 let bundle = ColdBackupBundle {
-                    format: "aegis-cold-backup-v2".into(),
+                    format: vault::COLD_BACKUP_FORMAT_V2.into(),
                     exported_at: now_ms(),
                     meta,
                     records: self.records.clone(),
@@ -1683,6 +1948,63 @@ impl AegisApp {
                 }
                 Task::none()
             }
+            Message::PickSettingsImportBackup => {
+                if self.decoy_mode {
+                    return Task::none();
+                }
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Aegis Cold Backup", &["json"])
+                    .pick_file()
+                {
+                    match std::fs::read_to_string(&path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|raw| vault::parse_cold_backup_bundle(&raw))
+                    {
+                        Ok(bundle) => {
+                            let fname = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("aegis-vault-v2-backup.json")
+                                .to_string();
+                            let same_vk = self
+                                .session
+                                .as_mut()
+                                .map(|s| s.verify_canary(&bundle.meta.canary_envelope))
+                                .unwrap_or(false);
+                            self.pending_backup_import = Some(PendingBackupImport {
+                                file_name: fname,
+                                bundle,
+                                same_vault_key: same_vk,
+                                master_pw_input: String::new(),
+                                secret_key_input: String::new(),
+                                error: None,
+                            });
+                        }
+                        Err(e) => self.set_toast(e),
+                    }
+                }
+                Task::none()
+            }
+            Message::ImportBackupPwChanged(s) => {
+                if let Some(p) = &mut self.pending_backup_import {
+                    p.master_pw_input = s;
+                    p.error = None;
+                }
+                Task::none()
+            }
+            Message::ImportBackupSkChanged(s) => {
+                if let Some(p) = &mut self.pending_backup_import {
+                    p.secret_key_input = s;
+                    p.error = None;
+                }
+                Task::none()
+            }
+            Message::CancelImportColdBackup => {
+                self.pending_backup_import = None;
+                Task::none()
+            }
+            Message::ConfirmImportColdBackupMerge => self.handle_settings_import_backup(false),
+            Message::ConfirmImportColdBackupReplace => self.handle_settings_import_backup(true),
             Message::DismissStorageError => {
                 self.storage_error = None;
                 Task::none()
@@ -1702,7 +2024,10 @@ impl AegisApp {
                     StorageRetryAction::ToggleFavorite(id) => {
                         self.update(Message::ToggleFavorite(id))
                     }
-                    StorageRetryAction::ShredService(id) => self.update(Message::ShredService(id)),
+                    StorageRetryAction::ShredService(id) => {
+                        self.execute_shred_service(id);
+                        Task::none()
+                    }
                     StorageRetryAction::SaveEditor => self.handle_save_editor(),
                     StorageRetryAction::WriteColdBackup(path) => {
                         self.start_cold_backup_write_to_path(path)
@@ -1713,7 +2038,7 @@ impl AegisApp {
                     StorageRetryAction::SubmitDuressPassword => {
                         self.update(Message::SubmitDuressPassword)
                     }
-                    StorageRetryAction::TriggerSync => self.handle_sync(),
+                    StorageRetryAction::TriggerSync => self.handle_sync(true),
                     StorageRetryAction::PurgeTombstones => {
                         self.update(Message::PurgeCloudTombstones)
                     }
@@ -1759,7 +2084,8 @@ impl AegisApp {
                 Task::none()
             }
             Message::QuickSelectIndex(idx) => {
-                self.quick_selected_idx = idx;
+                let len = self.quick_access_matches().len();
+                self.quick_selected_idx = if len > 0 { idx.min(len - 1) } else { 0 };
                 Task::none()
             }
             Message::QuickCopySelectedPassword => {
@@ -1815,6 +2141,121 @@ impl AegisApp {
         }
     }
 
+    fn handle_settings_import_backup(&mut self, replace_all: bool) -> Task<Message> {
+        if self.decoy_mode {
+            self.pending_backup_import = None;
+            return Task::none();
+        }
+        let Some(mut pending) = self.pending_backup_import.take() else {
+            return Task::none();
+        };
+
+        if pending.same_vault_key && !replace_all {
+            if let Some(sess) = self.session.as_mut() {
+                let before = self.records.len();
+                let res = sess.merge_cloud_records_with_cursor(
+                    &mut self.records,
+                    pending.bundle.records.clone(),
+                );
+                let _ = vault::save_records(&self.records);
+                self.summaries = sess.build_summaries(&self.records);
+                let count = if res.changed {
+                    self.records.len().saturating_sub(before).max(1)
+                } else {
+                    0
+                };
+                self.set_toast(tf(self.lang, "toast.backup_merged", &[&count.to_string()]));
+            }
+            return Task::none();
+        }
+
+        if pending.same_vault_key && replace_all {
+            if let Some(sess) = self.session.as_mut() {
+                let mut next_recs = Vec::new();
+                sess.merge_cloud_records_with_cursor(
+                    &mut next_recs,
+                    pending.bundle.records.clone(),
+                );
+                let _ = vault::save_records(&next_recs);
+                self.summaries = sess.build_summaries(&next_recs);
+                self.selected_service_id = self.summaries.first().map(|s| s.id.clone());
+                self.records = next_recs;
+                self.set_toast(tf(
+                    self.lang,
+                    "toast.backup_restored",
+                    &[&self.records.len().to_string()],
+                ));
+            }
+            return Task::none();
+        }
+
+        // Cross-vault / rekeyed backup: verify backup master password + secret key & canary
+        match vault::restore_cold_backup_session(
+            &pending.bundle,
+            &pending.master_pw_input,
+            &pending.secret_key_input,
+        ) {
+            Ok((meta, mut backup_sess, backup_recs)) => {
+                if replace_all {
+                    let persist = vault::persist_restored_cold_backup(
+                        &meta,
+                        &mut backup_sess,
+                        &backup_recs,
+                        &pending.secret_key_input,
+                        self.has_dpapi_sk,
+                    );
+                    if let Err(e) = persist {
+                        pending.error = Some(e);
+                        self.pending_backup_import = Some(pending);
+                        return Task::none();
+                    }
+                    let sums = backup_sess.build_summaries(&backup_recs);
+                    self.selected_service_id = sums.first().map(|s| s.id.clone());
+                    self.settings_server_url = meta.server_url.clone();
+                    self.settings_local_only = meta.local_only;
+                    self.settings_allow_insecure = meta.allow_insecure_local;
+                    self.meta = Some(meta);
+                    self.session = Some(backup_sess);
+                    self.cached_token = None;
+                    self.records = backup_recs;
+                    self.summaries = sums;
+                    self.has_dpapi_sk = platform::dpapi_has_secret_key();
+                    self.has_dpapi_auth_bundle = platform::dpapi_has_auth_bundle();
+                    self.set_toast(tf(
+                        self.lang,
+                        "toast.backup_restored",
+                        &[&self.records.len().to_string()],
+                    ));
+                } else if let Some(target_sess) = self.session.as_mut() {
+                    match vault::merge_cold_backup_into_session(
+                        target_sess,
+                        &mut self.records,
+                        &mut backup_sess,
+                        &backup_recs,
+                    ) {
+                        Ok(count) => {
+                            self.summaries = target_sess.build_summaries(&self.records);
+                            self.set_toast(tf(
+                                self.lang,
+                                "toast.backup_merged",
+                                &[&count.to_string()],
+                            ));
+                        }
+                        Err(e) => {
+                            pending.error = Some(e);
+                            self.pending_backup_import = Some(pending);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                pending.error = Some(e);
+                self.pending_backup_import = Some(pending);
+            }
+        }
+        Task::none()
+    }
+
     fn start_cold_backup_write_to_path(&mut self, path: PathBuf) -> Task<Message> {
         if self.backup_inflight || self.decoy_mode {
             return Task::none();
@@ -1823,7 +2264,7 @@ impl AegisApp {
             return Task::none();
         };
         let bundle = ColdBackupBundle {
-            format: "aegis-cold-backup-v2".into(),
+            format: vault::COLD_BACKUP_FORMAT_V2.into(),
             exported_at: now_ms(),
             meta,
             records: self.records.clone(),
@@ -1855,11 +2296,90 @@ impl AegisApp {
         if self.busy {
             return Task::none();
         }
+        if self.auth_mode == AuthMode::Restore && self.restore_source == RestoreSource::LocalBackup
+        {
+            let Some(bundle) = self.restore_backup_bundle.clone() else {
+                self.auth_error = Some(t(self.lang, "auth.backup_err_missing").to_string());
+                self.error_shake_at = Some(Instant::now());
+                return Task::none();
+            };
+            if self.secret_key_input.trim().is_empty() || self.master_pw_input.is_empty() {
+                self.auth_error = Some(t(self.lang, "auth.err_incomplete").to_string());
+                self.error_shake_at = Some(Instant::now());
+                return Task::none();
+            }
+            self.auth_error = None;
+            match vault::restore_cold_backup_session(
+                &bundle,
+                &self.master_pw_input,
+                &self.secret_key_input,
+            ) {
+                Ok((meta, mut sess, recs)) => {
+                    if let Err(e) = vault::persist_restored_cold_backup(
+                        &meta,
+                        &mut sess,
+                        &recs,
+                        &self.secret_key_input,
+                        self.save_dpapi_opt,
+                    ) {
+                        self.auth_error = Some(e);
+                        self.error_shake_at = Some(Instant::now());
+                        return Task::none();
+                    }
+                    let sums = sess.build_summaries(&recs);
+                    self.master_pw_input.zeroize();
+                    self.master_pw_confirm_input.zeroize();
+                    self.secret_key_input.zeroize();
+                    self.restore_backup_bundle = None;
+                    self.restore_backup_name = None;
+                    self.show_master_pw = false;
+                    self.show_master_pw_confirm = false;
+                    self.has_dpapi_sk = platform::dpapi_has_secret_key();
+                    self.has_dpapi_auth_bundle = platform::dpapi_has_auth_bundle();
+                    self.settings_server_url = meta.server_url.clone();
+                    self.settings_local_only = meta.local_only;
+                    self.settings_allow_insecure = meta.allow_insecure_local;
+                    self.selected_service_id = sums.first().map(|s| s.id.clone());
+                    self.sync_status = t(
+                        self.lang,
+                        if meta.local_only {
+                            "vault.sync_local_only"
+                        } else {
+                            "vault.sync_ready"
+                        },
+                    )
+                    .to_string();
+                    let count = recs.len();
+                    self.meta = Some(meta);
+                    self.session = Some(sess);
+                    set_session_unlocked(true);
+                    self.records = recs;
+                    self.summaries = sums;
+                    self.set_toast(tf(
+                        self.lang,
+                        "toast.backup_restored",
+                        &[&count.to_string()],
+                    ));
+                }
+                Err(e) => {
+                    self.auth_error = Some(e);
+                    self.error_shake_at = Some(Instant::now());
+                }
+            }
+            return Task::none();
+        }
         if self.email_input.trim().is_empty()
             || self.secret_key_input.trim().is_empty()
             || self.master_pw_input.len() < 8
         {
             self.auth_error = Some(t(self.lang, "auth.err_incomplete").to_string());
+            self.error_shake_at = Some(Instant::now());
+            return Task::none();
+        }
+        if self.auth_mode == AuthMode::Create
+            && self.master_pw_input != self.master_pw_confirm_input
+        {
+            self.auth_error = Some(t(self.lang, "auth.err_pw_mismatch").to_string());
             self.error_shake_at = Some(Instant::now());
             return Task::none();
         }
@@ -2119,6 +2639,32 @@ impl AegisApp {
         task
     }
 
+    fn execute_shred_service(&mut self, id: String) {
+        if let Some(sess) = self.session.as_mut() {
+            if let Ok(shred_env) = sess.shred_envelope(&id) {
+                let mut next_records = self.records.clone();
+                if let Some(rec) = next_records.iter_mut().find(|r| r.item_id == id) {
+                    rec.envelope = shred_env;
+                    rec.deleted = true;
+                    rec.dirty = true;
+                    rec.updated_at = now_ms();
+                }
+                match vault::save_records(&next_records) {
+                    Ok(()) => {
+                        self.records = next_records;
+                        self.summaries = sess.build_summaries(&self.records);
+                        self.selected_service_id = self.summaries.first().map(|s| s.id.clone());
+                        self.storage_error = None;
+                        self.set_toast(t(self.lang, "toast.shred_ok"));
+                    }
+                    Err(e) => {
+                        self.set_storage_error(&e, StorageRetryAction::ShredService(id));
+                    }
+                }
+            }
+        }
+    }
+
     fn handle_save_editor(&mut self) -> Task<Message> {
         if self.decoy_mode {
             self.editor = None;
@@ -2239,7 +2785,7 @@ impl AegisApp {
         Task::none()
     }
 
-    fn handle_sync(&mut self) -> Task<Message> {
+    fn handle_sync(&mut self, manual: bool) -> Task<Message> {
         if self.sync_inflight || self.decoy_mode {
             return Task::none();
         }
@@ -2247,7 +2793,12 @@ impl AegisApp {
             return Task::none();
         };
         if meta.local_only || meta.server_url.trim().is_empty() {
-            self.set_toast(t(self.lang, "toast.sync_local_skip"));
+            if manual {
+                self.set_toast(t(self.lang, "toast.sync_local_skip"));
+            }
+            return Task::none();
+        }
+        if !manual && !meta.auto_sync {
             return Task::none();
         }
         let Ok(bundle) = sess.auth_bundle() else {
@@ -2265,7 +2816,11 @@ impl AegisApp {
         let epoch = self.session_epoch;
         let (task, handle) = Task::perform(
             vault::run_bg_sync_job_async(meta, bundle, cached_token, dirty),
-            move |result| Message::SyncFinished { epoch, result },
+            move |result| Message::SyncFinished {
+                epoch,
+                manual,
+                result,
+            },
         )
         .abortable();
         self.sync_abort = Some(handle);
@@ -2406,6 +2961,7 @@ mod tests {
         // Stale SyncFinished must be ignored
         let _ = app.update(Message::SyncFinished {
             epoch: stale_epoch,
+            manual: true,
             result: Ok(BgSyncResult {
                 token: "stale-tok".into(),
                 accepted: Vec::new(),
@@ -2652,6 +3208,7 @@ mod tests {
             let _env = EnvGuard::set_local_appdata(&unwritable);
             let _ = app.update(Message::SyncFinished {
                 epoch,
+                manual: true,
                 result: Ok(BgSyncResult {
                     token: "tok-1".into(),
                     accepted: Vec::new(),
@@ -2668,5 +3225,309 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(unwritable.parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod confirmation_tests {
+    use super::*;
+    use crate::i18n::Lang;
+    use crate::models::{LockoutState, VaultServiceSecret};
+
+    fn test_app_with_service() -> (AegisApp, String) {
+        let (mut app, _) = AegisApp::boot(false, false, false);
+        let salt = password_tools::generate_salt_b64();
+        let sk = password_tools::generate_secret_key();
+        let (mut sess, wrapped) =
+            VaultSession::create_new("user@example.com", "MasterPass!2026", &sk, &salt).unwrap();
+        let canary = sess.create_canary().unwrap();
+        let svc = VaultServiceSecret {
+            id: "svc-confirm-test".into(),
+            category: "login".into(),
+            title: "GitHub".into(),
+            url: "https://github.com".into(),
+            favorite: false,
+            is_honeypot: false,
+            trashed_at: None,
+            accounts: Vec::new(),
+            updated_at: 1000,
+        };
+        let env = sess.encrypt_service(&svc).unwrap();
+        let records = vec![StoredEncryptedRecord {
+            item_id: svc.id.clone(),
+            envelope: env,
+            revision: 1,
+            deleted: false,
+            updated_at: 1000,
+            dirty: false,
+        }];
+        let summaries = sess.build_summaries(&records);
+        let meta = VaultMeta {
+            email: "user@example.com".into(),
+            salt_b64: salt,
+            server_url: String::new(),
+            local_only: true,
+            allow_insecure_local: false,
+            wrapped_vault_key: wrapped,
+            auto_sync: false,
+            require_phone_approval: false,
+            meta_policy_mac: String::new(),
+            duress_hash: String::new(),
+            last_pull_since: 0,
+            canary_envelope: canary,
+        };
+
+        app.lang = Lang::EnUs;
+        app.meta = Some(meta);
+        app.session = Some(sess);
+        app.records = records;
+        app.summaries = summaries;
+        app.decoy_mode = false;
+        app.lockout = LockoutState::default();
+        app.selected_service_id = Some("svc-confirm-test".into());
+        app.toast = None;
+        app.pending_confirm = None;
+        app.storage_error = None;
+        (app, "svc-confirm-test".into())
+    }
+
+    #[test]
+    fn destructive_actions_require_confirmation_and_escape_dismisses() {
+        let (mut app, svc_id) = test_app_with_service();
+
+        // SignOutLocal opens confirmation without clearing meta
+        let _ = app.update(Message::SignOutLocal);
+        assert_eq!(app.pending_confirm, Some(PendingConfirm::SignOutLocal));
+        assert!(app.meta.is_some());
+
+        // Escape dismisses confirmation cleanly
+        let _ = app.update(Message::KeyEvent(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+        }));
+        assert!(app.pending_confirm.is_none());
+        assert!(app.meta.is_some());
+
+        // ShredService opens confirmation with service title without overwriting record
+        let _ = app.update(Message::ShredService(svc_id.clone()));
+        assert_eq!(
+            app.pending_confirm,
+            Some(PendingConfirm::ShredService {
+                service_id: svc_id.clone(),
+                service_title: "GitHub".into(),
+            })
+        );
+        assert!(!app.records[0].deleted);
+
+        // Cancel leaves record intact
+        let _ = app.update(Message::CancelPendingAction);
+        assert!(app.pending_confirm.is_none());
+        assert!(!app.records[0].deleted);
+
+        // ToggleSelfDestruct(true) requires confirmation; stays false until confirmed
+        assert!(!app.lockout.self_destruct_enabled);
+        let _ = app.update(Message::ToggleSelfDestruct(true));
+        assert_eq!(
+            app.pending_confirm,
+            Some(PendingConfirm::EnableSelfDestruct)
+        );
+        assert!(!app.lockout.self_destruct_enabled);
+    }
+
+    #[test]
+    fn move_to_trash_shows_undo_toast_and_restores_in_one_click() {
+        let (mut app, svc_id) = test_app_with_service();
+
+        let _ = app.update(Message::MoveToTrash(svc_id.clone()));
+        assert!(app.summaries[0].trashed_at.is_some());
+
+        let toast = app.toast.as_ref().expect("undo toast should be present");
+        let (action_label, action_msg) = toast.action.as_ref().expect("undo action expected");
+        assert_eq!(action_label, "Undo");
+        assert!(matches!(action_msg, Message::RestoreFromTrash(id) if id == &svc_id));
+
+        // Clicking Undo restores immediately
+        let undo_msg = action_msg.clone();
+        let _ = app.update(undo_msg);
+        assert!(app.summaries[0].trashed_at.is_none());
+        assert!(app.toast.as_ref().and_then(|t| t.action.as_ref()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod interaction_tests {
+    use super::*;
+    use crate::models::{AccountSummary, VaultServiceSummary};
+
+    fn make_test_app() -> AegisApp {
+        let (mut app, _) = AegisApp::boot(false, false, false);
+        app.quick_window_id = Some(window::Id::unique());
+        app.lang = crate::i18n::Lang::EnUs;
+        app.meta = None;
+        app.session = None;
+        app.records.clear();
+        app.summaries.clear();
+        app.decoy_mode = false;
+        app.breach_scanned = false;
+        app.breach_hits.clear();
+        app.toast = None;
+        app.storage_error = None;
+        app
+    }
+
+    fn make_service(id: &str, title: &str, accounts: &[(&str, &str, &str)]) -> VaultServiceSummary {
+        VaultServiceSummary {
+            id: id.into(),
+            category: "login".into(),
+            title: title.into(),
+            url: format!("https://{title}.example"),
+            favorite: false,
+            is_honeypot: false,
+            trashed_at: None,
+            accounts: accounts
+                .iter()
+                .map(|(aid, label, user)| AccountSummary {
+                    id: (*aid).into(),
+                    label: (*label).into(),
+                    username: (*user).into(),
+                    has_password: true,
+                    strength_score: 3,
+                    has_totp: false,
+                    has_notes: false,
+                    history_count: 0,
+                })
+                .collect(),
+            updated_at: 1,
+        }
+    }
+
+    #[test]
+    fn quick_access_flattens_multi_account_services_and_navigates_past_12() {
+        let mut app = make_test_app();
+        let salt = password_tools::generate_salt_b64();
+        let sk = password_tools::generate_secret_key();
+        let (sess, _) =
+            VaultSession::create_new("qa@example.com", "QuickPass#2026!", &sk, &salt).unwrap();
+        app.session = Some(sess);
+        app.summaries.push(make_service(
+            "svc-gh",
+            "GitHub",
+            &[
+                ("acc-work", "Work", "work@corp.com"),
+                ("acc-personal", "Personal", "me@home.io"),
+            ],
+        ));
+        for i in 0..13 {
+            app.summaries.push(make_service(
+                &format!("svc-{i}"),
+                &format!("Service {i}"),
+                &[(&format!("acc-{i}"), "Main", &format!("user{i}@test.com"))],
+            ));
+        }
+
+        let matches = app.quick_access_matches();
+        assert_eq!(matches.len(), 15);
+        assert_eq!(matches[0].1.id, "acc-work");
+        assert_eq!(matches[1].1.id, "acc-personal");
+
+        // Filtering by secondary account label narrows to that exact account
+        app.quick_query = "personal".into();
+        let filtered = app.quick_access_matches();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].0.id, "svc-gh");
+        assert_eq!(filtered[0].1.id, "acc-personal");
+
+        // Clearing filter restores all 15 rows; ArrowDown advances past row 12
+        app.quick_query.clear();
+        app.quick_selected_idx = 11;
+        let _ = app.update(Message::KeyEvent(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+        }));
+        assert_eq!(app.quick_selected_idx, 12);
+
+        // ArrowDown wraps from last row back to 0
+        app.quick_selected_idx = 14;
+        let _ = app.update(Message::KeyEvent(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+        }));
+        assert_eq!(app.quick_selected_idx, 0);
+    }
+
+    #[test]
+    fn should_auto_sync_checks_unlocked_cloud_and_inflight_guards() {
+        let mut app = make_test_app();
+        let salt = password_tools::generate_salt_b64();
+        let sk = password_tools::generate_secret_key();
+        let (mut sess, wrapped) =
+            VaultSession::create_new("u@test.com", "StrongPass#2026", &sk, &salt).unwrap();
+        let canary = sess.create_canary().unwrap();
+        let meta = VaultMeta {
+            email: "u@test.com".into(),
+            salt_b64: salt,
+            server_url: "https://sync.example.com".into(),
+            local_only: false,
+            allow_insecure_local: false,
+            wrapped_vault_key: wrapped,
+            auto_sync: true,
+            require_phone_approval: false,
+            meta_policy_mac: String::new(),
+            duress_hash: String::new(),
+            last_pull_since: 0,
+            canary_envelope: canary,
+        };
+
+        // Locked -> false
+        app.meta = Some(meta.clone());
+        assert!(!app.should_auto_sync());
+
+        // Unlocked cloud vault with auto_sync=true -> true
+        app.session = Some(sess);
+        assert!(app.should_auto_sync());
+
+        // Sync already in flight -> false
+        app.sync_inflight = true;
+        assert!(!app.should_auto_sync());
+        app.sync_inflight = false;
+
+        // local_only=true -> false
+        app.meta.as_mut().unwrap().local_only = true;
+        assert!(!app.should_auto_sync());
+        app.meta.as_mut().unwrap().local_only = false;
+
+        // auto_sync=false -> false
+        app.meta.as_mut().unwrap().auto_sync = false;
+        assert!(!app.should_auto_sync());
+    }
+
+    #[test]
+    fn watchtower_starts_unscanned_and_jump_to_service_selects_breached_service() {
+        let mut app = make_test_app();
+        assert!(!app.breach_scanned);
+        assert!(app.breach_hits.is_empty());
+
+        app.tab = RailTab::Audit;
+        let _ = app.update(Message::JumpToService("svc-breached".into()));
+        assert_eq!(app.tab, RailTab::All);
+        assert_eq!(app.selected_service_id.as_deref(), Some("svc-breached"));
     }
 }

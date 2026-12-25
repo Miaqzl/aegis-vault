@@ -3,7 +3,7 @@ use aes_gcm_siv::{Aes256GcmSiv, Nonce as SivNonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use rand::RngCore;
@@ -34,6 +34,35 @@ pub struct VaultKeyRing {
     pub approval_mac_key: [u8; 32],
     /// Random 256-bit Data Encryption Key (DEK) decoupled from master password
     pub vault_key: [u8; 32],
+}
+
+impl VaultKeyRing {
+    pub const BYTE_LEN: usize = 96;
+
+    pub fn to_bytes(&self) -> [u8; Self::BYTE_LEN] {
+        let mut raw = [0u8; Self::BYTE_LEN];
+        raw[0..32].copy_from_slice(&self.auth_ed25519_seed);
+        raw[32..64].copy_from_slice(&self.approval_mac_key);
+        raw[64..96].copy_from_slice(&self.vault_key);
+        raw
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, String> {
+        if raw.len() != Self::BYTE_LEN {
+            return Err("Invalid VaultKeyRing length".into());
+        }
+        let mut auth_ed25519_seed = [0u8; 32];
+        let mut approval_mac_key = [0u8; 32];
+        let mut vault_key = [0u8; 32];
+        auth_ed25519_seed.copy_from_slice(&raw[0..32]);
+        approval_mac_key.copy_from_slice(&raw[32..64]);
+        vault_key.copy_from_slice(&raw[64..96]);
+        Ok(Self {
+            auth_ed25519_seed,
+            approval_mac_key,
+            vault_key,
+        })
+    }
 }
 
 /// Device-only passwordless login credentials (64 bytes sealed in DPAPI `ak.dpapi`).
@@ -399,38 +428,6 @@ pub fn sign_auth_challenge(
     Ok(B64.encode(sig.to_bytes()))
 }
 
-#[allow(dead_code)]
-pub fn verify_auth_challenge(
-    pubkey_b64: &str,
-    email: &str,
-    challenge: &str,
-    sig_b64: &str,
-) -> bool {
-    let Ok(pub_vec) = B64.decode(pubkey_b64.trim()) else {
-        return false;
-    };
-    let Ok(sig_vec) = B64.decode(sig_b64.trim()) else {
-        return false;
-    };
-    if pub_vec.len() != 32 || sig_vec.len() != 64 {
-        return false;
-    }
-    let mut pub_arr = [0u8; 32];
-    pub_arr.copy_from_slice(&pub_vec);
-    let mut sig_arr = [0u8; 64];
-    sig_arr.copy_from_slice(&sig_vec);
-    let Ok(vk) = VerifyingKey::from_bytes(&pub_arr) else {
-        return false;
-    };
-    let sig = Signature::from_bytes(&sig_arr);
-    let msg = format!(
-        "aegis-auth-v2|{}|{}",
-        email.trim().to_lowercase(),
-        challenge
-    );
-    vk.verify(msg.as_bytes(), &sig).is_ok()
-}
-
 pub fn compute_remote_login_action_digest(win_pub_b64: &str, hmac_sig: &str) -> String {
     let canonical = format!("x25519-login-v2|{}|{}", win_pub_b64.trim(), hmac_sig.trim());
     B64.encode(Sha256::digest(canonical.as_bytes()))
@@ -624,6 +621,38 @@ pub fn verify_duress_password(input_pw: &str, salt_b64: &str, expected_hash: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
+    fn verify_auth_challenge(
+        pubkey_b64: &str,
+        email: &str,
+        challenge: &str,
+        sig_b64: &str,
+    ) -> bool {
+        let Ok(pub_vec) = B64.decode(pubkey_b64.trim()) else {
+            return false;
+        };
+        let Ok(sig_vec) = B64.decode(sig_b64.trim()) else {
+            return false;
+        };
+        if pub_vec.len() != 32 || sig_vec.len() != 64 {
+            return false;
+        }
+        let mut pub_arr = [0u8; 32];
+        pub_arr.copy_from_slice(&pub_vec);
+        let mut sig_arr = [0u8; 64];
+        sig_arr.copy_from_slice(&sig_vec);
+        let Ok(vk) = VerifyingKey::from_bytes(&pub_arr) else {
+            return false;
+        };
+        let sig = Signature::from_bytes(&sig_arr);
+        let msg = format!(
+            "aegis-auth-v2|{}|{}",
+            email.trim().to_lowercase(),
+            challenge
+        );
+        vk.verify(msg.as_bytes(), &sig).is_ok()
+    }
 
     /// Verifies exact byte-for-byte parity with TypeScript `@aegis/crypto-core` v2 test vector!
     #[test]
@@ -762,5 +791,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unwrapped.vault_key, vault_key);
+    }
+
+    #[test]
+    fn vault_key_ring_bytes_roundtrip() {
+        let mut auth_ed25519_seed = [0u8; 32];
+        let mut approval_mac_key = [0u8; 32];
+        let mut vault_key = [0u8; 32];
+        for i in 0..32 {
+            auth_ed25519_seed[i] = i as u8;
+            approval_mac_key[i] = (i + 32) as u8;
+            vault_key[i] = (i + 64) as u8;
+        }
+        let ring = VaultKeyRing {
+            auth_ed25519_seed,
+            approval_mac_key,
+            vault_key,
+        };
+
+        let packed = ring.to_bytes();
+        assert_eq!(packed.len(), VaultKeyRing::BYTE_LEN);
+        assert_eq!(&packed[0..32], &auth_ed25519_seed);
+        assert_eq!(&packed[32..64], &approval_mac_key);
+        assert_eq!(&packed[64..96], &vault_key);
+
+        let unpacked = VaultKeyRing::from_bytes(&packed).unwrap();
+        assert_eq!(unpacked.auth_ed25519_seed, auth_ed25519_seed);
+        assert_eq!(unpacked.approval_mac_key, approval_mac_key);
+        assert_eq!(unpacked.vault_key, vault_key);
+    }
+
+    #[test]
+    fn vault_key_ring_from_bytes_rejects_invalid_length() {
+        assert!(VaultKeyRing::from_bytes(&[]).is_err());
+        assert!(VaultKeyRing::from_bytes(&[0u8; 95]).is_err());
+        assert!(VaultKeyRing::from_bytes(&[0u8; 97]).is_err());
     }
 }

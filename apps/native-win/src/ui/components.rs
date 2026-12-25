@@ -31,10 +31,12 @@ pub enum Icon {
     AlertTriangle,
     Edit,
     Fingerprint,
+    Download,
+    Upload,
 }
 
 impl Icon {
-    const ALL: [Icon; 22] = [
+    const ALL: [Icon; 24] = [
         Icon::Shield,
         Icon::Key,
         Icon::Star,
@@ -57,6 +59,8 @@ impl Icon {
         Icon::AlertTriangle,
         Icon::Edit,
         Icon::Fingerprint,
+        Icon::Download,
+        Icon::Upload,
     ];
 
     fn svg_bytes(self) -> &'static [u8] {
@@ -83,11 +87,13 @@ impl Icon {
             Icon::AlertTriangle => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>"#,
             Icon::Edit => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>"#,
             Icon::Fingerprint => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="3"/><circle cx="8" cy="8" r="1"/><circle cx="12" cy="8" r="1"/><circle cx="16" cy="8" r="1"/><circle cx="8" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="16" cy="12" r="1"/><circle cx="12" cy="16" r="1"/></svg>"#,
+            Icon::Download => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>"#,
+            Icon::Upload => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>"#,
         }
     }
 
     fn handle(self) -> svg::Handle {
-        static CACHE: OnceLock<[svg::Handle; 22]> = OnceLock::new();
+        static CACHE: OnceLock<[svg::Handle; 24]> = OnceLock::new();
         let table =
             CACHE.get_or_init(|| Icon::ALL.map(|ic| svg::Handle::from_memory(ic.svg_bytes())));
         table[self as usize].clone()
