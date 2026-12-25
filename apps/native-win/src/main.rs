@@ -146,6 +146,7 @@ enum PendingApprovalAction {
         session: VaultSession,
         meta: VaultMeta,
         records: Vec<StoredEncryptedRecord>,
+        summaries: Vec<VaultServiceSummary>,
     },
     RemotePhoneLogin {
         meta: VaultMeta,
@@ -163,9 +164,23 @@ enum PendingApprovalAction {
     DisablePhoneApproval,
 }
 
+enum RemoteLoginPollExpanded {
+    Pending,
+    Unlocked {
+        upgraded_meta: Option<VaultMeta>,
+        session: VaultSession,
+        records: Vec<StoredEncryptedRecord>,
+        summaries: Vec<VaultServiceSummary>,
+        has_dpapi: bool,
+        has_dpapi_auth_key: bool,
+    },
+    Denied,
+    Expired,
+}
+
 enum ApprovalPollEvent {
     Standard(Result<vault::ApprovalPollResult, String>),
-    Remote(Result<vault::RemoteLoginPollResult, String>),
+    Remote(Result<RemoteLoginPollExpanded, String>),
 }
 
 struct PendingPhoneApproval {
@@ -178,6 +193,642 @@ struct PendingPhoneApproval {
     poll_rx: Option<std::sync::mpsc::Receiver<ApprovalPollEvent>>,
 }
 
+enum VaultWorkerCmd {
+    RestoreFromCloud {
+        gen: u64,
+        email: String,
+        server_url: String,
+        master_pw: String,
+        secret_key: String,
+        save_dpapi: bool,
+    },
+    CreateVault {
+        gen: u64,
+        email: String,
+        server_url: String,
+        master_pw: String,
+        secret_key: String,
+        save_dpapi: bool,
+    },
+    UnlockVault {
+        gen: u64,
+        meta: VaultMeta,
+        master_pw: String,
+        secret_key: String,
+        using_dpapi: bool,
+        save_dpapi: bool,
+    },
+    RemotePhoneLogin {
+        gen: u64,
+        meta: VaultMeta,
+    },
+    BgSync {
+        gen: u64,
+        base_version: u64,
+        meta: VaultMeta,
+        session: VaultSession,
+        cached_token: Option<String>,
+        local_records: Vec<StoredEncryptedRecord>,
+    },
+    BreachAudit {
+        gen: u64,
+        session: VaultSession,
+        records: Vec<StoredEncryptedRecord>,
+    },
+    CreatePhoneApproval {
+        gen: u64,
+        meta: VaultMeta,
+        session: VaultSession,
+        title: String,
+        detail: String,
+        modal_title: String,
+        modal_detail: String,
+        action: PendingApprovalAction,
+    },
+    RekeyAndSync {
+        gen: u64,
+        meta: VaultMeta,
+        session: VaultSession,
+        records: Vec<StoredEncryptedRecord>,
+        new_master_pw: String,
+        manual_sk: String,
+        has_dpapi: bool,
+        from_phone_approval: bool,
+    },
+    PurgeCloudTombstones {
+        gen: u64,
+        meta: VaultMeta,
+        session: VaultSession,
+        records: Vec<StoredEncryptedRecord>,
+    },
+    SetDuressPassword {
+        gen: u64,
+        salt_b64: String,
+        duress_pw: String,
+    },
+}
+
+impl Drop for VaultWorkerCmd {
+    fn drop(&mut self) {
+        match self {
+            VaultWorkerCmd::RestoreFromCloud { master_pw, secret_key, .. }
+            | VaultWorkerCmd::CreateVault { master_pw, secret_key, .. }
+            | VaultWorkerCmd::UnlockVault { master_pw, secret_key, .. } => {
+                master_pw.zeroize();
+                secret_key.zeroize();
+            }
+            VaultWorkerCmd::RekeyAndSync { new_master_pw, manual_sk, .. } => {
+                new_master_pw.zeroize();
+                manual_sk.zeroize();
+            }
+            VaultWorkerCmd::SetDuressPassword { duress_pw, .. } => {
+                duress_pw.zeroize();
+            }
+            _ => {}
+        }
+    }
+}
+
+enum UnlockOutcome {
+    Unlocked {
+        meta: VaultMeta,
+        session: VaultSession,
+        records: Vec<StoredEncryptedRecord>,
+        summaries: Vec<VaultServiceSummary>,
+        has_dpapi: bool,
+        has_dpapi_auth_key: bool,
+    },
+    NeedsPhoneApproval {
+        handle: vault::ApprovalRequestHandle,
+        session: VaultSession,
+        meta: VaultMeta,
+        records: Vec<StoredEncryptedRecord>,
+        summaries: Vec<VaultServiceSummary>,
+        has_dpapi_auth_key: bool,
+    },
+    DuressTriggered(VaultMeta),
+    CanaryFailed,
+    Error(String),
+}
+
+struct BgSyncDone {
+    token: String,
+    records: Vec<StoredEncryptedRecord>,
+    summaries: Option<Vec<VaultServiceSummary>>,
+    remote_changed: bool,
+}
+
+enum VaultWorkerResult {
+    RestoreFromCloud {
+        gen: u64,
+        result: Result<
+            (
+                VaultMeta,
+                VaultSession,
+                Vec<StoredEncryptedRecord>,
+                Vec<VaultServiceSummary>,
+                bool,
+                bool,
+            ),
+            String,
+        >,
+    },
+    CreateVault {
+        gen: u64,
+        result: Result<(VaultMeta, VaultSession, String, String, bool, bool), String>,
+    },
+    UnlockVault {
+        gen: u64,
+        outcome: UnlockOutcome,
+    },
+    RemotePhoneLogin {
+        gen: u64,
+        result: Result<(VaultMeta, vault::ApprovalRequestHandle, RemoteLoginSecrets), String>,
+    },
+    BgSync {
+        gen: u64,
+        base_version: u64,
+        result: Result<BgSyncDone, String>,
+    },
+    BreachAudit {
+        gen: u64,
+        result: Result<Vec<BreachHit>, String>,
+    },
+    CreatePhoneApproval {
+        gen: u64,
+        modal_title: String,
+        modal_detail: String,
+        action: PendingApprovalAction,
+        result: Result<vault::ApprovalRequestHandle, String>,
+    },
+    RekeyAndSync {
+        gen: u64,
+        from_phone_approval: bool,
+        result: Result<
+            (
+                VaultMeta,
+                VaultSession,
+                Vec<StoredEncryptedRecord>,
+                Vec<VaultServiceSummary>,
+                bool,
+            ),
+            String,
+        >,
+    },
+    PurgeCloudTombstones {
+        gen: u64,
+        result: Result<(u64, Vec<StoredEncryptedRecord>), String>,
+    },
+    SetDuressPassword {
+        gen: u64,
+        result: Result<String, String>,
+    },
+}
+
+impl VaultWorkerResult {
+    fn gen(&self) -> u64 {
+        match self {
+            VaultWorkerResult::RestoreFromCloud { gen, .. }
+            | VaultWorkerResult::CreateVault { gen, .. }
+            | VaultWorkerResult::UnlockVault { gen, .. }
+            | VaultWorkerResult::RemotePhoneLogin { gen, .. }
+            | VaultWorkerResult::BgSync { gen, .. }
+            | VaultWorkerResult::BreachAudit { gen, .. }
+            | VaultWorkerResult::CreatePhoneApproval { gen, .. }
+            | VaultWorkerResult::RekeyAndSync { gen, .. }
+            | VaultWorkerResult::PurgeCloudTombstones { gen, .. }
+            | VaultWorkerResult::SetDuressPassword { gen, .. } => *gen,
+        }
+    }
+}
+
+enum SentinelEvent {
+    CaptureThreats(Vec<String>),
+    RuntimeAudit {
+        debugger_detected: bool,
+        suspicious_dlls: Vec<String>,
+    },
+    ExeSha256(Option<String>),
+}
+
+fn execute_vault_worker_cmd(mut cmd: VaultWorkerCmd) -> VaultWorkerResult {
+    match &mut cmd {
+        VaultWorkerCmd::RestoreFromCloud {
+            gen,
+            email,
+            server_url,
+            master_pw,
+            secret_key,
+            save_dpapi,
+        } => {
+            let gen = *gen;
+            let res = vault::restore_from_cloudflare(
+                email,
+                server_url,
+                master_pw,
+                secret_key,
+                *save_dpapi,
+            )
+            .map(|(meta, mut sess, recs)| {
+                let sums = sess.build_summaries(&recs);
+                let has_dpapi = platform::dpapi_has_secret_key();
+                let has_dpapi_auth_key = platform::dpapi_has_auth_key();
+                (meta, sess, recs, sums, has_dpapi, has_dpapi_auth_key)
+            });
+            master_pw.zeroize();
+            secret_key.zeroize();
+            VaultWorkerResult::RestoreFromCloud { gen, result: res }
+        }
+        VaultWorkerCmd::CreateVault {
+            gen,
+            email,
+            server_url,
+            master_pw,
+            secret_key,
+            save_dpapi,
+        } => {
+            let gen = *gen;
+            let res = (|| -> Result<(VaultMeta, VaultSession, String, String, bool, bool), String> {
+                let salt_b64 = vault::generate_salt_b64();
+                let mut sess = VaultSession::derive_and_seal(master_pw, secret_key, &salt_b64)?;
+                let canary = sess.create_canary()?;
+                if *save_dpapi {
+                    let _ = platform::dpapi_save_secret_key(secret_key);
+                }
+                let mut meta = VaultMeta {
+                    email: email.trim().to_lowercase(),
+                    salt_b64,
+                    server_url: server_url.trim().to_string(),
+                    auto_sync: true,
+                    require_phone_approval: false,
+                    meta_policy_mac: String::new(),
+                    duress_hash: String::new(),
+                    canary_envelope: canary,
+                };
+                meta.meta_policy_mac = sess.sign_meta_policy(&meta);
+                let (sync_status, toast_msg) = match sess.register_on_cloudflare(&meta) {
+                    Ok(()) => (
+                        "云端零知识账号已注册".to_string(),
+                        "已注册云端零知识账号并创建保险库（手机端现可直接登录）".to_string(),
+                    ),
+                    Err(e) if e.contains("已在云端注册") => return Err(e),
+                    Err(_) => (
+                        "离线模式（联网点同步自动注册）".to_string(),
+                        "本地保险库已创建（离线状态，联网点云同步后自动注册云端）".to_string(),
+                    ),
+                };
+                let _ = vault::save_meta(&meta);
+                sess.save_dpapi_auth_key();
+                let has_dpapi = platform::dpapi_has_secret_key();
+                let has_dpapi_auth_key = platform::dpapi_has_auth_key();
+                Ok((meta, sess, sync_status, toast_msg, has_dpapi, has_dpapi_auth_key))
+            })();
+            master_pw.zeroize();
+            secret_key.zeroize();
+            VaultWorkerResult::CreateVault { gen, result: res }
+        }
+        VaultWorkerCmd::UnlockVault {
+            gen,
+            meta,
+            master_pw,
+            secret_key,
+            using_dpapi,
+            save_dpapi,
+        } => {
+            let gen = *gen;
+            let meta_owned = meta.clone();
+            let outcome = if !meta_owned.duress_hash.is_empty()
+                && crypto::verify_duress_password(master_pw, &meta_owned.salt_b64, &meta_owned.duress_hash)
+            {
+                UnlockOutcome::DuressTriggered(meta_owned)
+            } else {
+                let sk_res = if *using_dpapi {
+                    platform::dpapi_load_secret_key()
+                } else {
+                    Ok(secret_key.clone())
+                };
+                match sk_res {
+                    Err(e) => UnlockOutcome::Error(e),
+                    Ok(mut sk) => {
+                        let derived = VaultSession::derive_and_seal(master_pw, &sk, &meta_owned.salt_b64);
+                        if !*using_dpapi && *save_dpapi && derived.is_ok() {
+                            let _ = platform::dpapi_save_secret_key(&sk);
+                        }
+                        sk.zeroize();
+                        match derived {
+                            Err(e) => UnlockOutcome::Error(e),
+                            Ok(mut sess) => {
+                                if !sess.verify_canary(&meta_owned.canary_envelope) {
+                                    UnlockOutcome::CanaryFailed
+                                } else {
+                                    sess.save_dpapi_auth_key();
+                                    let has_dpapi_auth_key = platform::dpapi_has_auth_key();
+                                    let recs = vault::load_records();
+                                    let policy_valid = sess.verify_meta_policy(&meta_owned);
+                                    let must_phone_approve = meta_owned.require_phone_approval || !policy_valid;
+                                    if must_phone_approve {
+                                        let req_detail = if !policy_valid {
+                                            "安全告警：检测到本地策略或同步地址被篡改，已强制要求手机端扫脸授权解锁"
+                                        } else {
+                                            "同账号 Windows 电脑请求解锁 AegisVault 零知识保险库"
+                                        };
+                                        match sess.create_phone_approval(&meta_owned, "解锁 Windows 密码库", req_detail) {
+                                            Ok(handle) => {
+                                                let summaries = sess.build_summaries(&recs);
+                                                UnlockOutcome::NeedsPhoneApproval {
+                                                    handle,
+                                                    session: sess,
+                                                    meta: meta_owned,
+                                                    records: recs,
+                                                    summaries,
+                                                    has_dpapi_auth_key,
+                                                }
+                                            }
+                                            Err(e) => UnlockOutcome::Error(format!("发起手机端批准请求失败: {}", e)),
+                                        }
+                                    } else {
+                                        let mut upgraded_meta = meta_owned;
+                                        let expected_v2_mac = sess.sign_meta_policy(&upgraded_meta);
+                                        if upgraded_meta.meta_policy_mac != expected_v2_mac {
+                                            upgraded_meta.meta_policy_mac = expected_v2_mac;
+                                            let _ = vault::save_meta(&upgraded_meta);
+                                        }
+                                        let summaries = sess.build_summaries(&recs);
+                                        let has_dpapi = platform::dpapi_has_secret_key();
+                                        UnlockOutcome::Unlocked {
+                                            meta: upgraded_meta,
+                                            session: sess,
+                                            records: recs,
+                                            summaries,
+                                            has_dpapi,
+                                            has_dpapi_auth_key,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            master_pw.zeroize();
+            secret_key.zeroize();
+            VaultWorkerResult::UnlockVault { gen, outcome }
+        }
+        VaultWorkerCmd::RemotePhoneLogin { gen, meta } => {
+            let gen = *gen;
+            let meta_owned = meta.clone();
+            let res = match platform::dpapi_load_auth_key() {
+                Err(e) => Err(e),
+                Ok(mut auth_key) => match vault::create_remote_login_request(&meta_owned, &auth_key) {
+                    Ok((handle, win_priv)) => Ok((meta_owned, handle, RemoteLoginSecrets { auth_key, win_priv })),
+                    Err(e) => {
+                        auth_key.zeroize();
+                        Err(format!("发起手机一键授权失败: {}", e))
+                    }
+                },
+            };
+            VaultWorkerResult::RemotePhoneLogin { gen, result: res }
+        }
+        VaultWorkerCmd::BgSync {
+            gen,
+            base_version,
+            meta,
+            session,
+            cached_token,
+            local_records,
+        } => {
+            let gen = *gen;
+            let base_version = *base_version;
+            let res = (|| -> Result<BgSyncDone, String> {
+                let auth_key = session.with_ring(|r| Ok(r.auth_key))?;
+                let dirty_records: Vec<StoredEncryptedRecord> = local_records
+                    .iter()
+                    .filter(|r| r.dirty || r.revision == 0)
+                    .cloned()
+                    .collect();
+                let sync_res = vault::run_bg_sync_job(
+                    meta.clone(),
+                    auth_key,
+                    cached_token.take(),
+                    dirty_records,
+                )?;
+
+                let mut merged_records = std::mem::take(local_records);
+                let mut local_updated = false;
+                for (id, rev, ts) in sync_res.accepted {
+                    if let Some(rec) = merged_records.iter_mut().find(|r| r.item_id == id) {
+                        rec.revision = rev;
+                        rec.updated_at = ts;
+                        rec.dirty = false;
+                        local_updated = true;
+                    }
+                }
+                let remote_changed = session.merge_cloud_records(&mut merged_records, sync_res.remote);
+                if local_updated && !remote_changed {
+                    let _ = vault::save_records(&merged_records);
+                }
+                let summaries = if remote_changed {
+                    Some(session.build_summaries(&merged_records))
+                } else {
+                    None
+                };
+                Ok(BgSyncDone {
+                    token: sync_res.token,
+                    records: merged_records,
+                    summaries,
+                    remote_changed,
+                })
+            })();
+            VaultWorkerResult::BgSync {
+                gen,
+                base_version,
+                result: res,
+            }
+        }
+        VaultWorkerCmd::BreachAudit { gen, session, records } => {
+            let gen = *gen;
+            let res = session.run_breach_audit(records);
+            VaultWorkerResult::BreachAudit { gen, result: res }
+        }
+        VaultWorkerCmd::CreatePhoneApproval {
+            gen,
+            meta,
+            session,
+            title,
+            detail,
+            modal_title,
+            modal_detail,
+            action,
+        } => {
+            let gen = *gen;
+            let res = session.create_phone_approval(meta, title, detail);
+            let taken_action = std::mem::replace(action, PendingApprovalAction::DisablePhoneApproval);
+            VaultWorkerResult::CreatePhoneApproval {
+                gen,
+                modal_title: std::mem::take(modal_title),
+                modal_detail: std::mem::take(modal_detail),
+                action: taken_action,
+                result: res,
+            }
+        }
+        VaultWorkerCmd::RekeyAndSync {
+            gen,
+            meta,
+            session,
+            records,
+            new_master_pw,
+            manual_sk,
+            has_dpapi,
+            from_phone_approval,
+        } => {
+            let gen = *gen;
+            let from_phone_approval = *from_phone_approval;
+            let res = (|| -> Result<(VaultMeta, VaultSession, Vec<StoredEncryptedRecord>, Vec<VaultServiceSummary>, bool), String> {
+                let mut sk_val = if *has_dpapi {
+                    platform::dpapi_load_secret_key()?
+                } else {
+                    manual_sk.clone()
+                };
+                let mut next_meta = meta.clone();
+                let mut next_records = std::mem::take(records);
+                let synced_res = session.rekey_and_sync(&mut next_meta, &mut next_records, new_master_pw, &sk_val);
+                sk_val.zeroize();
+                let synced = synced_res?;
+                let summaries = session.build_summaries(&next_records);
+                let new_sess = session.clone_sealed()?;
+                Ok((next_meta, new_sess, next_records, summaries, synced))
+            })();
+            new_master_pw.zeroize();
+            manual_sk.zeroize();
+            VaultWorkerResult::RekeyAndSync {
+                gen,
+                from_phone_approval,
+                result: res,
+            }
+        }
+        VaultWorkerCmd::PurgeCloudTombstones {
+            gen,
+            meta,
+            session,
+            records,
+        } => {
+            let gen = *gen;
+            let mut recs = std::mem::take(records);
+            let res = session.purge_cloud_tombstones(meta, &mut recs).map(|n| (n, recs));
+            VaultWorkerResult::PurgeCloudTombstones { gen, result: res }
+        }
+        VaultWorkerCmd::SetDuressPassword {
+            gen,
+            salt_b64,
+            duress_pw,
+        } => {
+            let gen = *gen;
+            let res = crypto::compute_duress_hash(duress_pw, salt_b64);
+            duress_pw.zeroize();
+            VaultWorkerResult::SetDuressPassword { gen, result: res }
+        }
+    }
+}
+
+fn spawn_vault_worker(
+    egui_ctx: Option<egui::Context>,
+) -> (
+    std::sync::mpsc::Sender<VaultWorkerCmd>,
+    std::sync::mpsc::Receiver<VaultWorkerResult>,
+) {
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<VaultWorkerCmd>();
+    let (res_tx, res_rx) = std::sync::mpsc::channel::<VaultWorkerResult>();
+    std::thread::Builder::new()
+        .name("aegis-vault-worker".into())
+        .spawn(move || {
+            while let Ok(cmd) = cmd_rx.recv() {
+                let res = execute_vault_worker_cmd(cmd);
+                if res_tx.send(res).is_err() {
+                    break;
+                }
+                if let Some(ref ctx) = egui_ctx {
+                    ctx.request_repaint();
+                }
+            }
+        })
+        .expect("spawn aegis-vault-worker");
+    (cmd_tx, res_rx)
+}
+
+fn spawn_security_sentinel(
+    egui_ctx: Option<egui::Context>,
+) -> (
+    std::sync::mpsc::Receiver<SentinelEvent>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel::<SentinelEvent>();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::Builder::new()
+        .name("aegis-security-sentinel".into())
+        .spawn(move || {
+            let send_event = |ev: SentinelEvent| -> bool {
+                if ev_tx.send(ev).is_err() {
+                    return false;
+                }
+                if let Some(ref ctx) = egui_ctx {
+                    ctx.request_repaint();
+                }
+                true
+            };
+
+            // Initial startup baseline scans (off the UI thread)
+            if !send_event(SentinelEvent::CaptureThreats(platform::detect_capture_threats())) {
+                return;
+            }
+            if !send_event(SentinelEvent::RuntimeAudit {
+                debugger_detected: platform::is_debugger_attached(),
+                suspicious_dlls: platform::audit_loaded_dlls(),
+            }) {
+                return;
+            }
+            if !send_event(SentinelEvent::ExeSha256(platform::compute_current_exe_sha256())) {
+                return;
+            }
+
+            let mut last_capture = Instant::now();
+            let mut last_runtime = Instant::now();
+            let mut last_exe_hash = Instant::now();
+
+            loop {
+                match stop_rx.recv_timeout(Duration::from_millis(500)) {
+                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                }
+
+                if last_runtime.elapsed() >= Duration::from_secs(3) {
+                    last_runtime = Instant::now();
+                    if !send_event(SentinelEvent::RuntimeAudit {
+                        debugger_detected: platform::is_debugger_attached(),
+                        suspicious_dlls: platform::audit_loaded_dlls(),
+                    }) {
+                        break;
+                    }
+                }
+
+                if last_capture.elapsed() >= Duration::from_secs(4) {
+                    last_capture = Instant::now();
+                    if !send_event(SentinelEvent::CaptureThreats(platform::detect_capture_threats())) {
+                        break;
+                    }
+                }
+
+                if last_exe_hash.elapsed() >= Duration::from_secs(15) {
+                    last_exe_hash = Instant::now();
+                    if !send_event(SentinelEvent::ExeSha256(platform::compute_current_exe_sha256())) {
+                        break;
+                    }
+                }
+            }
+        })
+        .expect("spawn aegis-security-sentinel");
+    (ev_rx, stop_tx)
+}
+
 struct AegisNativeApp {
     seed: M3Seed,
     dark_mode: bool,
@@ -185,9 +836,10 @@ struct AegisNativeApp {
     app_icon_tex: Option<egui::TextureHandle>,
     shield: SecurityShieldStatus,
     capture_threats: Vec<String>,
-    last_threat_scan: Instant,
     meta: Option<VaultMeta>,
     session: Option<VaultSession>,
+    session_gen: u64,
+    local_records_version: u64,
     records: Vec<StoredEncryptedRecord>,
     summaries: Vec<VaultServiceSummary>,
     pending_approval: Option<PendingPhoneApproval>,
@@ -195,12 +847,18 @@ struct AegisNativeApp {
     last_bg_sync: Instant,
     last_sync_success: Option<Instant>,
     sync_online: bool,
-    bg_sync_rx: Option<std::sync::mpsc::Receiver<Result<vault::BgSyncResult, String>>>,
+    sync_in_flight: bool,
     sync_pending_rerun: bool,
     sync_manual_toast: bool,
     sync_status_text: String,
     clipboard_until: Option<Instant>,
     clipboard_seq: Option<u32>,
+
+    // Dedicated background worker & security sentinel channels
+    worker_tx: std::sync::mpsc::Sender<VaultWorkerCmd>,
+    worker_rx: std::sync::mpsc::Receiver<VaultWorkerResult>,
+    sentinel_rx: std::sync::mpsc::Receiver<SentinelEvent>,
+    _sentinel_stop_tx: std::sync::mpsc::Sender<()>,
 
     // Active Defense Suite (v1.1)
     lockout: vault::LockoutState,
@@ -209,10 +867,17 @@ struct AegisNativeApp {
     duress_pw_input: String,
     exe_sha256_baseline: Option<String>,
     baseline_dlls: Vec<String>,
-    last_runtime_check: Instant,
-    last_exe_hash_check: Instant,
-    exe_hash_rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    baseline_dlls_initialized: bool,
     runtime_integrity_ok: bool,
+
+    // In-flight background job flags (prevent duplicate submissions)
+    auth_in_flight: bool,
+    auth_busy_label: String,
+    breach_audit_in_flight: bool,
+    approval_create_in_flight: bool,
+    rekey_in_flight: bool,
+    purge_in_flight: bool,
+    duress_save_in_flight: bool,
 
     // Auth / setup
     setup_mode: SetupMode,
@@ -415,13 +1080,9 @@ impl AegisNativeApp {
             }
         }
 
-        let shield = platform::build_status(dll_ok, hooks_ok, dacl_ok, capture_ok);
-        let capture_threats = platform::detect_capture_threats();
-        let baseline_dlls = shield.suspicious_dlls.clone();
-        let (exe_tx, exe_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = exe_tx.send(platform::compute_current_exe_sha256());
-        });
+        let shield = platform::build_status_initial(dll_ok, hooks_ok, dacl_ok, capture_ok);
+        let (worker_tx, worker_rx) = spawn_vault_worker(Some(cc.egui_ctx.clone()));
+        let (sentinel_rx, sentinel_stop_tx) = spawn_security_sentinel(Some(cc.egui_ctx.clone()));
         let lockout = vault::load_lockout_state();
 
         let app_icon_tex = image::load_from_memory(include_bytes!("../../tauri-app/src-tauri/icons/icon.png"))
@@ -453,10 +1114,11 @@ impl AegisNativeApp {
             raw_hwnd,
             app_icon_tex,
             shield,
-            capture_threats,
-            last_threat_scan: Instant::now(),
+            capture_threats: Vec::new(),
             meta,
             session: None,
+            session_gen: 1,
+            local_records_version: 0,
             records: Vec::new(),
             summaries: Vec::new(),
             pending_approval: None,
@@ -464,22 +1126,31 @@ impl AegisNativeApp {
             last_bg_sync: Instant::now(),
             last_sync_success: None,
             sync_online: false,
-            bg_sync_rx: None,
+            sync_in_flight: false,
             sync_pending_rerun: false,
             sync_manual_toast: false,
             sync_status_text: "零知识端到端加密就绪".into(),
             clipboard_until: None,
             clipboard_seq: None,
+            worker_tx,
+            worker_rx,
+            sentinel_rx,
+            _sentinel_stop_tx: sentinel_stop_tx,
             lockout,
             duress_mode: false,
             decoy_services: Vec::new(),
             duress_pw_input: String::new(),
             exe_sha256_baseline: None,
-            baseline_dlls,
-            last_runtime_check: Instant::now(),
-            last_exe_hash_check: Instant::now(),
-            exe_hash_rx: Some(exe_rx),
+            baseline_dlls: Vec::new(),
+            baseline_dlls_initialized: false,
             runtime_integrity_ok: true,
+            auth_in_flight: false,
+            auth_busy_label: String::new(),
+            breach_audit_in_flight: false,
+            approval_create_in_flight: false,
+            rekey_in_flight: false,
+            purge_in_flight: false,
+            duress_save_in_flight: false,
             setup_mode: SetupMode::Create,
             email,
             server_url,
@@ -541,7 +1212,28 @@ impl AegisNativeApp {
         self.set_toast(format!("已复制 {}（20 秒后自动噪声覆盖清空剪贴板）", label));
     }
 
+    fn bump_session_gen(&mut self) {
+        self.session_gen = self.session_gen.wrapping_add(1);
+    }
+
+    fn bump_local_records_version(&mut self) {
+        self.local_records_version = self.local_records_version.wrapping_add(1);
+    }
+
+    fn clear_inflight_flags(&mut self) {
+        self.auth_in_flight = false;
+        self.auth_busy_label.clear();
+        self.sync_in_flight = false;
+        self.sync_pending_rerun = false;
+        self.breach_audit_in_flight = false;
+        self.approval_create_in_flight = false;
+        self.rekey_in_flight = false;
+        self.purge_in_flight = false;
+        self.duress_save_in_flight = false;
+    }
+
     fn trigger_honeypot(&mut self, svc_title: &str) {
+        self.bump_session_gen();
         let detail = format!(
             "蜜罐诱饵条目「{}」在电脑端被尝试查看或复制，系统已立即擦除内存并自动锁屏！",
             svc_title
@@ -557,6 +1249,7 @@ impl AegisNativeApp {
     }
 
     fn trip_runtime_tamper(&mut self, reason: &str) {
+        self.bump_session_gen();
         self.runtime_integrity_ok = false;
         if let (Some(meta), Some(sess)) = (self.meta.clone(), self.session.as_mut()) {
             if let Ok(ak) = sess.with_ring(|r| Ok(r.auth_key)) {
@@ -569,6 +1262,8 @@ impl AegisNativeApp {
     }
 
     fn enter_duress_mode(&mut self, meta: VaultMeta) {
+        self.bump_session_gen();
+        self.clear_inflight_flags();
         // Silently report duress event to Cloudflare (which bumps session_version & alerts Android)
         // before shredding local DPAPI keys so real secrets are completely unreachable.
         if let Ok(ak) = platform::dpapi_load_auth_key() {
@@ -676,12 +1371,13 @@ impl AegisNativeApp {
     }
 
     fn lock_vault(&mut self) {
+        self.bump_session_gen();
+        self.clear_inflight_flags();
         self.session = None;
         self.duress_mode = false;
         self.decoy_services.clear();
         self.pending_approval = None;
         self.cf_token = None;
-        self.bg_sync_rx = None;
         self.jit_revealed = None;
         self.form.zeroize_secrets();
         self.master_password.zeroize();
@@ -697,18 +1393,20 @@ impl AegisNativeApp {
     }
 
     fn sign_out_account(&mut self) {
+        self.bump_session_gen();
+        self.clear_inflight_flags();
         self.session = None;
         self.duress_mode = false;
         self.decoy_services.clear();
         self.pending_approval = None;
         self.cf_token = None;
-        self.bg_sync_rx = None;
         self.jit_revealed = None;
         self.form.zeroize_secrets();
         self.master_password.zeroize();
         self.secret_key.zeroize();
         self.duress_pw_input.zeroize();
         self.records.clear();
+        self.bump_local_records_version();
         self.summaries.clear();
         self.selected_service_id = None;
         self.selected_account_id = None;
@@ -734,9 +1432,9 @@ impl AegisNativeApp {
         self.spawn_bg_sync(false);
     }
 
-    /// Launches a 100% non-blocking background push+pull sync thread (< 1ms on UI thread, zero freeze!).
+    /// Launches a 100% non-blocking background push+pull+merge sync job on the persistent vault worker (< 1ms on UI thread).
     fn spawn_bg_sync(&mut self, show_toast_on_done: bool) {
-        if self.bg_sync_rx.is_some() {
+        if self.sync_in_flight {
             // Another sync is already in-flight; queue an immediate follow-up so dirty edits are never missed!
             self.sync_pending_rerun = true;
             if show_toast_on_done {
@@ -744,127 +1442,528 @@ impl AegisNativeApp {
             }
             return;
         }
+        if self.rekey_in_flight || self.purge_in_flight {
+            return;
+        }
         let (Some(meta), Some(sess)) = (self.meta.clone(), self.session.as_mut()) else {
             return;
         };
-        let Ok(auth_key) = sess.with_ring(|r| Ok(r.auth_key)) else {
+        let Ok(worker_sess) = sess.clone_sealed() else {
             return;
         };
         let cached_token = self
             .cf_token
             .as_ref()
             .and_then(|(t, exp)| if Instant::now() < *exp { Some(t.clone()) } else { None });
-        let dirty_records: Vec<StoredEncryptedRecord> = self
-            .records
-            .iter()
-            .filter(|r| r.dirty || r.revision == 0)
-            .cloned()
-            .collect();
+        let local_records = self.records.clone();
+        let has_dirty = local_records.iter().any(|r| r.dirty || r.revision == 0);
 
         if show_toast_on_done {
             self.sync_manual_toast = true;
             self.sync_status_text = "正在后台加密同步...".into();
-        } else if !dirty_records.is_empty() {
+        } else if has_dirty {
             self.sync_status_text = "正在静默同步变更...".into();
         }
 
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.bg_sync_rx = Some(rx);
-        self.last_bg_sync = Instant::now();
-        std::thread::spawn(move || {
-            let _ = tx.send(vault::run_bg_sync_job(meta, auth_key, cached_token, dirty_records));
-        });
+        let cmd = VaultWorkerCmd::BgSync {
+            gen: self.session_gen,
+            base_version: self.local_records_version,
+            meta,
+            session: worker_sess,
+            cached_token,
+            local_records,
+        };
+        if self.worker_tx.send(cmd).is_ok() {
+            self.sync_in_flight = true;
+            self.last_bg_sync = Instant::now();
+        }
     }
 
-    /// Non-blocking background cloud sync poller (zero UI thread blocking on delete, save, star, or 5s poll!).
+    /// Non-blocking 5-second background sync scheduler (zero record decryptions & zero disk writes on render thread).
     fn poll_background_sync(&mut self) {
-        // 1. Check if an in-flight background push+pull finished
-        if let Some(rx) = self.bg_sync_rx.take() {
-            match rx.try_recv() {
-                Ok(Ok(res)) => {
-                    let want_toast = std::mem::take(&mut self.sync_manual_toast);
-                    self.cf_token = Some((res.token, Instant::now() + Duration::from_secs(60 * 60 * 10)));
-                    self.last_sync_success = Some(Instant::now());
-                    self.sync_online = true;
-
-                    let mut local_updated = false;
-                    for (id, rev, ts) in res.accepted {
-                        if let Some(rec) = self.records.iter_mut().find(|r| r.item_id == id) {
-                            rec.revision = rev;
-                            rec.updated_at = ts;
-                            rec.dirty = false;
-                            local_updated = true;
-                        }
-                    }
-
-                    let remote_changed = if let Some(sess) = self.session.as_mut() {
-                        sess.merge_cloud_records(&mut self.records, res.remote)
-                    } else {
-                        false
-                    };
-                    if local_updated && !remote_changed {
-                        let _ = vault::save_records(&self.records);
-                    }
-                    if remote_changed {
-                        if let Some(sess) = self.session.as_mut() {
-                            self.summaries = sess.build_summaries(&self.records);
-                            if self.selected_service_id.is_none() {
-                                self.selected_service_id = self.summaries.iter().find(|s| s.trashed_at.is_none()).map(|s| s.id.clone());
-                                self.selected_account_id = self.summaries.iter().find(|s| s.trashed_at.is_none()).and_then(|s| s.accounts.first()).map(|a| a.id.clone());
-                            }
-                        }
-                        self.sync_status_text = "刚刚从云端同步最新数据".into();
-                        if !want_toast {
-                            self.set_toast("已自动同步手机端/云端最新账密");
-                        }
-                    } else {
-                        self.sync_status_text = "双端已零知识实时同步".into();
-                    }
-
-                    if want_toast {
-                        let active_n = self.records.iter().filter(|r| !r.deleted).count();
-                        self.set_toast(format!("已同步 {} 条三层密文记录", active_n));
-                    }
-
-                    if std::mem::take(&mut self.sync_pending_rerun) {
-                        self.spawn_bg_sync(false);
-                        return;
-                    }
-                }
-                Ok(Err(e)) => {
-                    let want_toast = std::mem::take(&mut self.sync_manual_toast);
-                    self.sync_online = false;
-                    if e.contains("revoked") || e.contains("kill-switch") {
-                        let _ = platform::dpapi_clear_auth_key();
-                        self.has_dpapi_auth_key = false;
-                        self.lock_vault();
-                        self.auth_error =
-                            "已收到手机端远程一键熔断指令：本机物理内存已立即擦除，快捷登录凭证已销毁！请使用主密码重新验证。".into();
-                        return;
-                    }
-                    if e.contains("401") || e.contains("Unauthorized") || e.contains("expired") {
-                        self.cf_token = None;
-                        self.last_bg_sync = Instant::now() - Duration::from_secs(5);
-                    }
-                    self.sync_status_text = "离线缓存模式（联网自动重连）".into();
-                    if want_toast {
-                        self.set_toast(format!("同步失败: {}", e));
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    self.bg_sync_rx = Some(rx);
-                    return;
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
-            }
-        }
-
-        // 2. Every 5 seconds while unlocked + auto_sync enabled, kick off a non-blocking sync
         let auto_on = self.meta.as_ref().map(|m| m.auto_sync).unwrap_or(false);
-        if !auto_on || self.session.is_none() || self.last_bg_sync.elapsed() < Duration::from_secs(5) {
+        if !auto_on
+            || self.session.is_none()
+            || self.sync_in_flight
+            || self.rekey_in_flight
+            || self.purge_in_flight
+            || self.last_bg_sync.elapsed() < Duration::from_secs(5)
+        {
             return;
         }
         self.spawn_bg_sync(false);
+    }
+
+    /// Drains all pending events from the dedicated security sentinel thread without blocking the render thread.
+    fn poll_sentinel_events(&mut self) {
+        while let Ok(ev) = self.sentinel_rx.try_recv() {
+            self.handle_sentinel_event(ev);
+        }
+    }
+
+    fn handle_sentinel_event(&mut self, ev: SentinelEvent) {
+        match ev {
+            SentinelEvent::CaptureThreats(threats) => {
+                self.capture_threats = threats;
+                if !self.capture_threats.is_empty() {
+                    self.jit_revealed = None;
+                }
+            }
+            SentinelEvent::RuntimeAudit {
+                debugger_detected,
+                suspicious_dlls,
+            } => {
+                self.shield.debugger_detected = debugger_detected;
+                if !self.baseline_dlls_initialized {
+                    self.baseline_dlls = suspicious_dlls.clone();
+                    self.shield.suspicious_dlls = suspicious_dlls.clone();
+                    self.baseline_dlls_initialized = true;
+                }
+                if self.session.is_some() && !self.duress_mode {
+                    if debugger_detected {
+                        self.trip_runtime_tamper(
+                            "主动防御拦截：检测到外部调试器附加到本进程，已立即擦除内存密钥并锁屏！",
+                        );
+                        return;
+                    }
+                    let new_injected: Vec<String> = suspicious_dlls
+                        .iter()
+                        .filter(|d| !self.baseline_dlls.contains(*d))
+                        .cloned()
+                        .collect();
+                    if !new_injected.is_empty() {
+                        self.shield.suspicious_dlls = suspicious_dlls;
+                        self.trip_runtime_tamper(&format!(
+                            "主动防御拦截：检测到运行期新注入的非受信 DLL（{}），已立即擦除内存并锁屏！",
+                            new_injected[0]
+                        ));
+                        return;
+                    }
+                }
+            }
+            SentinelEvent::ExeSha256(Some(hash)) => {
+                if let Some(ref base) = self.exe_sha256_baseline {
+                    if base != &hash && self.session.is_some() && !self.duress_mode {
+                        self.trip_runtime_tamper(
+                            "主动防御拦截：检测到程序可执行文件在磁盘上被篡改，已擦除内存并锁屏！",
+                        );
+                    }
+                } else {
+                    self.exe_sha256_baseline = Some(hash);
+                }
+            }
+            SentinelEvent::ExeSha256(None) => {}
+        }
+    }
+
+    /// Drains all completed results from the persistent vault worker thread and discards stale generations.
+    fn poll_worker_results(&mut self) {
+        while let Ok(res) = self.worker_rx.try_recv() {
+            self.handle_worker_result(res);
+        }
+    }
+
+    fn handle_worker_result(&mut self, res: VaultWorkerResult) {
+        if res.gen() != self.session_gen {
+            // Stale response from a previous locked/signed-out/tripped session: drop & zeroize immediately!
+            return;
+        }
+        match res {
+            VaultWorkerResult::RestoreFromCloud { result, .. } => {
+                self.auth_in_flight = false;
+                self.auth_busy_label.clear();
+                match result {
+                    Ok((meta, sess, recs, sums, has_dpapi, has_dpapi_auth_key)) => {
+                        self.selected_service_id = sums.first().map(|s| s.id.clone());
+                        self.selected_account_id = sums
+                            .first()
+                            .and_then(|s| s.accounts.first())
+                            .map(|a| a.id.clone());
+                        self.meta = Some(meta);
+                        self.records = recs;
+                        self.bump_local_records_version();
+                        self.summaries = sums;
+                        self.session = Some(sess);
+                        self.has_dpapi = has_dpapi;
+                        self.has_dpapi_auth_key = has_dpapi_auth_key;
+                        self.master_password.zeroize();
+                        self.secret_key.zeroize();
+                        self.last_sync_success = Some(Instant::now());
+                        self.sync_online = true;
+                        self.sync_status_text = "双端已零知识加密同步".into();
+                        self.set_toast(format!("已从 Cloudflare 恢复 {} 个加密服务", self.summaries.len()));
+                    }
+                    Err(e) => self.auth_error = e,
+                }
+            }
+            VaultWorkerResult::CreateVault { result, .. } => {
+                self.auth_in_flight = false;
+                self.auth_busy_label.clear();
+                match result {
+                    Ok((meta, sess, sync_status, toast_msg, has_dpapi, has_dpapi_auth_key)) => {
+                        self.sync_status_text = sync_status;
+                        self.meta = Some(meta);
+                        self.records = Vec::new();
+                        self.bump_local_records_version();
+                        self.summaries = Vec::new();
+                        self.session = Some(sess);
+                        self.has_dpapi = has_dpapi;
+                        self.has_dpapi_auth_key = has_dpapi_auth_key;
+                        self.master_password.zeroize();
+                        self.secret_key.zeroize();
+                        self.set_toast(toast_msg);
+                    }
+                    Err(e) => self.auth_error = e,
+                }
+            }
+            VaultWorkerResult::UnlockVault { outcome, .. } => {
+                self.auth_in_flight = false;
+                self.auth_busy_label.clear();
+                match outcome {
+                    UnlockOutcome::DuressTriggered(meta) => {
+                        self.enter_duress_mode(meta);
+                    }
+                    UnlockOutcome::CanaryFailed => {
+                        let (fails, cd_until, destroyed) = vault::record_unlock_failure(&mut self.lockout);
+                        if destroyed {
+                            self.sign_out_account();
+                            self.auth_error =
+                                "已触发防暴力破解自毁保护：连续输错 10 次密码，本机密钥与离线缓存已彻底粉碎（云端密文安全无损）！"
+                                    .into();
+                        } else if cd_until > vault::now_ms() {
+                            let rem_s = ((cd_until - vault::now_ms() + 999) / 1000).max(1);
+                            let left = 10u32.saturating_sub(fails);
+                            self.auth_error = if self.lockout.self_destruct_enabled {
+                                format!(
+                                    "主密码或密钥错误（第 {} 次）：已触发 {} 秒指数冷却，再错 {} 次将自动粉碎本机缓存",
+                                    fails, rem_s, left
+                                )
+                            } else {
+                                format!("主密码或密钥错误（第 {} 次）：已触发 {} 秒安全冷却", fails, rem_s)
+                            };
+                        } else {
+                            self.auth_error = format!("主密码或 Secret Key 不正确，本地认证失败（第 {} 次）", fails);
+                        }
+                    }
+                    UnlockOutcome::NeedsPhoneApproval {
+                        handle,
+                        session,
+                        meta,
+                        records,
+                        summaries,
+                        has_dpapi_auth_key,
+                    } => {
+                        vault::reset_lockout_state(&mut self.lockout);
+                        self.has_dpapi_auth_key = has_dpapi_auth_key;
+                        self.master_password.zeroize();
+                        self.secret_key.zeroize();
+                        self.pending_approval = Some(PendingPhoneApproval {
+                            title: "等待 Android 手机端扫脸 / 锁屏批准".into(),
+                            detail: "请打开手机端 AegisVault →「批准」页并验证扫脸/锁屏密码放行本次解锁".into(),
+                            handle,
+                            action: PendingApprovalAction::UnlockVault {
+                                session,
+                                meta,
+                                records,
+                                summaries,
+                            },
+                            last_poll: Instant::now(),
+                            created_at: Instant::now(),
+                            poll_rx: None,
+                        });
+                    }
+                    UnlockOutcome::Unlocked {
+                        meta,
+                        session,
+                        records,
+                        summaries,
+                        has_dpapi,
+                        has_dpapi_auth_key,
+                    } => {
+                        vault::reset_lockout_state(&mut self.lockout);
+                        self.meta = Some(meta);
+                        self.selected_service_id = summaries
+                            .iter()
+                            .find(|s| s.trashed_at.is_none())
+                            .map(|s| s.id.clone());
+                        self.selected_account_id = summaries
+                            .iter()
+                            .find(|s| s.trashed_at.is_none())
+                            .and_then(|s| s.accounts.first())
+                            .map(|a| a.id.clone());
+                        self.records = records;
+                        self.bump_local_records_version();
+                        self.summaries = summaries;
+                        self.session = Some(session);
+                        self.has_dpapi = has_dpapi;
+                        self.has_dpapi_auth_key = has_dpapi_auth_key;
+                        self.master_password.zeroize();
+                        self.secret_key.zeroize();
+                        self.set_toast("本地解锁成功（0 WebView / 物理内存加密保护中）");
+                        self.do_auto_sync();
+                    }
+                    UnlockOutcome::Error(e) => self.auth_error = e,
+                }
+            }
+            VaultWorkerResult::RemotePhoneLogin { result, .. } => {
+                self.auth_in_flight = false;
+                self.auth_busy_label.clear();
+                match result {
+                    Ok((meta, handle, secrets)) => {
+                        self.master_password.zeroize();
+                        self.secret_key.zeroize();
+                        self.pending_approval = Some(PendingPhoneApproval {
+                            title: "等待手机扫脸授权登录".into(),
+                            detail: "请打开同账号手机端 AegisVault →「批准」页，扫脸或输入锁屏密码即可一键免密解锁电脑端"
+                                .into(),
+                            handle,
+                            action: PendingApprovalAction::RemotePhoneLogin { meta, secrets },
+                            last_poll: Instant::now(),
+                            created_at: Instant::now(),
+                            poll_rx: None,
+                        });
+                    }
+                    Err(e) => self.auth_error = e,
+                }
+            }
+            VaultWorkerResult::BgSync {
+                base_version,
+                result,
+                ..
+            } => {
+                self.sync_in_flight = false;
+                let want_toast = std::mem::take(&mut self.sync_manual_toast);
+                match result {
+                    Ok(done) => {
+                        self.cf_token = Some((done.token, Instant::now() + Duration::from_secs(60 * 60 * 10)));
+                        self.last_sync_success = Some(Instant::now());
+                        self.sync_online = true;
+
+                        if base_version != self.local_records_version {
+                            // Preserve concurrent local edits made while the background sync was in flight!
+                            self.sync_pending_rerun = false;
+                            self.sync_status_text = "检测到本地新变更，正在重新同步...".into();
+                            self.spawn_bg_sync(want_toast);
+                            return;
+                        }
+
+                        self.records = done.records;
+                        if done.remote_changed {
+                            if let Some(sums) = done.summaries {
+                                self.summaries = sums;
+                                if self.selected_service_id.is_none() {
+                                    self.selected_service_id = self
+                                        .summaries
+                                        .iter()
+                                        .find(|s| s.trashed_at.is_none())
+                                        .map(|s| s.id.clone());
+                                    self.selected_account_id = self
+                                        .summaries
+                                        .iter()
+                                        .find(|s| s.trashed_at.is_none())
+                                        .and_then(|s| s.accounts.first())
+                                        .map(|a| a.id.clone());
+                                }
+                            }
+                            self.sync_status_text = "刚刚从云端同步最新数据".into();
+                            if !want_toast {
+                                self.set_toast("已自动同步手机端/云端最新账密");
+                            }
+                        } else {
+                            self.sync_status_text = "双端已零知识实时同步".into();
+                        }
+
+                        if want_toast {
+                            let active_n = self.records.iter().filter(|r| !r.deleted).count();
+                            self.set_toast(format!("已同步 {} 条三层密文记录", active_n));
+                        }
+
+                        if std::mem::take(&mut self.sync_pending_rerun) {
+                            self.spawn_bg_sync(false);
+                        }
+                    }
+                    Err(e) => {
+                        self.sync_online = false;
+                        if e.contains("revoked") || e.contains("kill-switch") {
+                            let _ = platform::dpapi_clear_auth_key();
+                            self.has_dpapi_auth_key = false;
+                            self.lock_vault();
+                            self.auth_error =
+                                "已收到手机端远程一键熔断指令：本机物理内存已立即擦除，快捷登录凭证已销毁！请使用主密码重新验证。"
+                                    .into();
+                            return;
+                        }
+                        if e.contains("401") || e.contains("Unauthorized") || e.contains("expired") {
+                            self.cf_token = None;
+                            self.last_bg_sync = Instant::now() - Duration::from_secs(5);
+                        }
+                        self.sync_status_text = "离线缓存模式（联网自动重连）".into();
+                        if want_toast {
+                            self.set_toast(format!("同步失败: {}", e));
+                        }
+                    }
+                }
+            }
+            VaultWorkerResult::BreachAudit { result, .. } => {
+                self.breach_audit_in_flight = false;
+                match result {
+                    Ok(hits) => {
+                        let n = hits.len();
+                        self.breach_hits = Some(hits);
+                        self.set_toast(if n == 0 {
+                            "全部密码安全，未命中任何已知历史拖库！".into()
+                        } else {
+                            format!("发现 {} 个密码曾出现在历史拖库中，建议尽快升级", n)
+                        });
+                    }
+                    Err(e) => self.set_toast(e),
+                }
+            }
+            VaultWorkerResult::CreatePhoneApproval {
+                modal_title,
+                modal_detail,
+                action,
+                result,
+                ..
+            } => {
+                self.approval_create_in_flight = false;
+                match result {
+                    Ok(handle) => {
+                        self.pending_approval = Some(PendingPhoneApproval {
+                            title: modal_title,
+                            detail: modal_detail,
+                            handle,
+                            action,
+                            last_poll: Instant::now(),
+                            created_at: Instant::now(),
+                            poll_rx: None,
+                        });
+                    }
+                    Err(e) => {
+                        if matches!(action, PendingApprovalAction::DisablePhoneApproval) {
+                            self.set_toast(format!("无法发起关闭审批（已保持保护开启）: {}", e));
+                        } else {
+                            self.set_toast(format!("发起手机审批失败: {}", e));
+                        }
+                    }
+                }
+            }
+            VaultWorkerResult::RekeyAndSync {
+                from_phone_approval,
+                result,
+                ..
+            } => {
+                self.rekey_in_flight = false;
+                match result {
+                    Ok((next_meta, new_sess, next_records, sums, synced)) => {
+                        self.meta = Some(next_meta);
+                        self.session = Some(new_sess);
+                        self.records = next_records;
+                        self.bump_local_records_version();
+                        self.summaries = sums;
+                        self.cf_token = None;
+                        self.rekey_new_pw.zeroize();
+                        self.rekey_manual_sk.zeroize();
+                        self.set_toast(match (from_phone_approval, synced) {
+                            (true, true) => "手机端批准通过，主密码已修改并原子同步到 Cloudflare！",
+                            (true, false) => "手机端批准通过，本地主密码已修改并完成全库重加密",
+                            (false, true) => "主密码已修改并原子同步到 Cloudflare！",
+                            (false, false) => "本地主密码已修改并完成全库重加密",
+                        });
+                    }
+                    Err(e) => self.set_toast(format!("改密失败: {}", e)),
+                }
+            }
+            VaultWorkerResult::PurgeCloudTombstones { result, .. } => {
+                self.purge_in_flight = false;
+                match result {
+                    Ok((n, purged_records)) => {
+                        self.records = purged_records;
+                        self.bump_local_records_version();
+                        self.set_toast(format!("已从 Cloudflare D1 物理清理 {} 条墓碑", n));
+                    }
+                    Err(e) => self.set_toast(format!("清理失败: {}", e)),
+                }
+            }
+            VaultWorkerResult::SetDuressPassword { result, .. } => {
+                self.duress_save_in_flight = false;
+                match result {
+                    Ok(h) => {
+                        if let Some(meta) = self.meta.as_mut() {
+                            meta.duress_hash = h;
+                            let _ = vault::save_meta(meta);
+                            self.duress_pw_input.zeroize();
+                            self.set_toast("胁迫密码已通过 Argon2id 哈希保存（不会明文落盘）");
+                        }
+                    }
+                    Err(e) => self.set_toast(format!("设置失败: {}", e)),
+                }
+            }
+        }
+    }
+
+    fn dispatch_phone_approval(
+        &mut self,
+        title: &str,
+        detail: &str,
+        modal_title: &str,
+        modal_detail: &str,
+        action: PendingApprovalAction,
+    ) {
+        if self.approval_create_in_flight || self.pending_approval.is_some() {
+            return;
+        }
+        let (Some(meta), Some(sess)) = (self.meta.clone(), self.session.as_mut()) else {
+            return;
+        };
+        let Ok(worker_sess) = sess.clone_sealed() else {
+            return;
+        };
+        let cmd = VaultWorkerCmd::CreatePhoneApproval {
+            gen: self.session_gen,
+            meta,
+            session: worker_sess,
+            title: title.to_string(),
+            detail: detail.to_string(),
+            modal_title: modal_title.to_string(),
+            modal_detail: modal_detail.to_string(),
+            action,
+        };
+        if self.worker_tx.send(cmd).is_ok() {
+            self.approval_create_in_flight = true;
+            self.set_toast("正在向手机端发起零知识协同审批请求...");
+        }
+    }
+
+    fn dispatch_rekey_and_sync(
+        &mut self,
+        new_master_pw: String,
+        manual_sk: String,
+        from_phone_approval: bool,
+    ) {
+        if self.rekey_in_flight {
+            return;
+        }
+        let (Some(meta), Some(sess)) = (self.meta.clone(), self.session.as_mut()) else {
+            return;
+        };
+        let Ok(worker_sess) = sess.clone_sealed() else {
+            return;
+        };
+        let cmd = VaultWorkerCmd::RekeyAndSync {
+            gen: self.session_gen,
+            meta,
+            session: worker_sess,
+            records: self.records.clone(),
+            new_master_pw,
+            manual_sk,
+            has_dpapi: self.has_dpapi,
+            from_phone_approval,
+        };
+        if self.worker_tx.send(cmd).is_ok() {
+            self.rekey_in_flight = true;
+            self.set_toast("正在后台派生新密钥并全库重加密，界面可继续响应...");
+        }
     }
 
     fn render_vkb(&mut self, ui: &mut egui::Ui, p: &M3Palette, target: &mut String) {
@@ -938,6 +2037,9 @@ impl AegisNativeApp {
     }
 
     fn handle_auth_submit(&mut self) {
+        if self.auth_in_flight {
+            return;
+        }
         self.auth_error.clear();
         let now = vault::now_ms();
         if self.meta.is_some() && self.lockout.cooldown_until_ms > now {
@@ -964,229 +2066,68 @@ impl AegisNativeApp {
                 return;
             }
             if self.setup_mode == SetupMode::Restore {
-                match vault::restore_from_cloudflare(
-                    &self.email,
-                    &self.server_url,
-                    &self.master_password,
-                    &self.secret_key,
-                    self.save_dpapi,
-                ) {
-                    Ok((meta, mut sess, recs)) => {
-                        self.summaries = sess.build_summaries(&recs);
-                        self.selected_service_id = self.summaries.first().map(|s| s.id.clone());
-                        self.selected_account_id = self.summaries.first().and_then(|s| s.accounts.first()).map(|a| a.id.clone());
-                        self.meta = Some(meta);
-                        self.records = recs;
-                        self.session = Some(sess);
-                        self.has_dpapi = platform::dpapi_has_secret_key();
-                        self.has_dpapi_auth_key = platform::dpapi_has_auth_key();
-                        self.master_password.zeroize();
-                        self.secret_key.zeroize();
-                        self.last_sync_success = Some(Instant::now());
-                        self.sync_online = true;
-                        self.sync_status_text = "双端已零知识加密同步".into();
-                        self.set_toast(format!("已从 Cloudflare 恢复 {} 个加密服务", self.summaries.len()));
-                    }
-                    Err(e) => self.auth_error = e,
+                let cmd = VaultWorkerCmd::RestoreFromCloud {
+                    gen: self.session_gen,
+                    email: self.email.clone(),
+                    server_url: self.server_url.clone(),
+                    master_pw: self.master_password.clone(),
+                    secret_key: self.secret_key.clone(),
+                    save_dpapi: self.save_dpapi,
+                };
+                if self.worker_tx.send(cmd).is_ok() {
+                    self.auth_in_flight = true;
+                    self.auth_busy_label = "正在派生密钥并从云端同步还原...".into();
                 }
             } else {
-                let salt_b64 = vault::generate_salt_b64();
-                match VaultSession::derive_and_seal(&self.master_password, &self.secret_key, &salt_b64) {
-                    Ok(mut sess) => match sess.create_canary() {
-                        Ok(canary) => {
-                            if self.save_dpapi {
-                                let _ = platform::dpapi_save_secret_key(&self.secret_key);
-                            }
-                            let mut meta = VaultMeta {
-                                email: self.email.trim().to_lowercase(),
-                                salt_b64,
-                                server_url: self.server_url.trim().to_string(),
-                                auto_sync: true,
-                                require_phone_approval: false,
-                                meta_policy_mac: String::new(),
-                                duress_hash: String::new(),
-                                canary_envelope: canary,
-                            };
-                            meta.meta_policy_mac = sess.sign_meta_policy(&meta);
-                            let cloud_msg = match sess.register_on_cloudflare(&meta) {
-                                Ok(()) => {
-                                    self.sync_status_text = "云端零知识账号已注册".into();
-                                    "已注册云端零知识账号并创建保险库（手机端现可直接登录）"
-                                }
-                                Err(e) if e.contains("已在云端注册") => {
-                                    self.auth_error = e;
-                                    return;
-                                }
-                                Err(_) => {
-                                    self.sync_status_text = "离线模式（联网点同步自动注册）".into();
-                                    "本地保险库已创建（离线状态，联网点云同步后自动注册云端）"
-                                }
-                            };
-                            let _ = vault::save_meta(&meta);
-                            sess.save_dpapi_auth_key();
-                            self.meta = Some(meta);
-                            self.records = Vec::new();
-                            self.summaries = Vec::new();
-                            self.session = Some(sess);
-                            self.has_dpapi = platform::dpapi_has_secret_key();
-                            self.has_dpapi_auth_key = platform::dpapi_has_auth_key();
-                            self.master_password.zeroize();
-                            self.secret_key.zeroize();
-                            self.set_toast(cloud_msg);
-                        }
-                        Err(e) => self.auth_error = e,
-                    },
-                    Err(e) => self.auth_error = e,
+                let cmd = VaultWorkerCmd::CreateVault {
+                    gen: self.session_gen,
+                    email: self.email.clone(),
+                    server_url: self.server_url.clone(),
+                    master_pw: self.master_password.clone(),
+                    secret_key: self.secret_key.clone(),
+                    save_dpapi: self.save_dpapi,
+                };
+                if self.worker_tx.send(cmd).is_ok() {
+                    self.auth_in_flight = true;
+                    self.auth_busy_label = "正在派生密钥并注册零知识账号...".into();
                 }
             }
         } else if let Some(meta) = self.meta.clone() {
-            // Active Defense: Check optional Duress Password BEFORE touching real vault keys!
-            if !meta.duress_hash.is_empty()
-                && crypto::verify_duress_password(&self.master_password, &meta.salt_b64, &meta.duress_hash)
-            {
-                self.enter_duress_mode(meta);
-                return;
-            }
-            let mut sk = if using_dpapi {
-                match platform::dpapi_load_secret_key() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        self.auth_error = e;
-                        return;
-                    }
-                }
-            } else {
-                self.secret_key.clone()
+            let cmd = VaultWorkerCmd::UnlockVault {
+                gen: self.session_gen,
+                meta,
+                master_pw: self.master_password.clone(),
+                secret_key: if using_dpapi {
+                    String::new()
+                } else {
+                    self.secret_key.clone()
+                },
+                using_dpapi,
+                save_dpapi: self.save_dpapi,
             };
-
-            let res = VaultSession::derive_and_seal(&self.master_password, &sk, &meta.salt_b64);
-            if !using_dpapi && self.save_dpapi && res.is_ok() {
-                let _ = platform::dpapi_save_secret_key(&sk);
-            }
-            sk.zeroize();
-
-            match res {
-                Ok(mut sess) => {
-                    if !sess.verify_canary(&meta.canary_envelope) {
-                        let (fails, cd_until, destroyed) = vault::record_unlock_failure(&mut self.lockout);
-                        if destroyed {
-                            self.sign_out_account();
-                            self.auth_error =
-                                "已触发防暴力破解自毁保护：连续输错 10 次密码，本机密钥与离线缓存已彻底粉碎（云端密文安全无损）！".into();
-                        } else if cd_until > vault::now_ms() {
-                            let rem_s = ((cd_until - vault::now_ms() + 999) / 1000).max(1);
-                            let left = 10u32.saturating_sub(fails);
-                            self.auth_error = if self.lockout.self_destruct_enabled {
-                                format!(
-                                    "主密码或密钥错误（第 {} 次）：已触发 {} 秒指数冷却，再错 {} 次将自动粉碎本机缓存",
-                                    fails, rem_s, left
-                                )
-                            } else {
-                                format!("主密码或密钥错误（第 {} 次）：已触发 {} 秒安全冷却", fails, rem_s)
-                            };
-                        } else {
-                            self.auth_error = format!("主密码或 Secret Key 不正确，本地认证失败（第 {} 次）", fails);
-                        }
-                        return;
-                    }
-                    vault::reset_lockout_state(&mut self.lockout);
-                    sess.save_dpapi_auth_key();
-                    self.has_dpapi_auth_key = platform::dpapi_has_auth_key();
-                    let recs = vault::load_records();
-                    let policy_valid = sess.verify_meta_policy(&meta);
-                    let must_phone_approve = meta.require_phone_approval || !policy_valid;
-                    if must_phone_approve {
-                        let req_detail = if !policy_valid {
-                            "安全告警：检测到本地策略或同步地址被篡改，已强制要求手机端扫脸授权解锁"
-                        } else {
-                            "同账号 Windows 电脑请求解锁 AegisVault 零知识保险库"
-                        };
-                        match sess.create_phone_approval(&meta, "解锁 Windows 密码库", req_detail) {
-                            Ok(handle) => {
-                                self.master_password.zeroize();
-                                self.secret_key.zeroize();
-                                self.pending_approval = Some(PendingPhoneApproval {
-                                    title: "等待 Android 手机端扫脸 / 锁屏批准".into(),
-                                    detail: "请打开手机端 AegisVault →「批准」页并验证扫脸/锁屏密码放行本次解锁".into(),
-                                    handle,
-                                    action: PendingApprovalAction::UnlockVault {
-                                        session: sess,
-                                        meta,
-                                        records: recs,
-                                    },
-                                    last_poll: Instant::now(),
-                                    created_at: Instant::now(),
-                        poll_rx: None,
-                                });
-                            }
-                            Err(e) => self.auth_error = format!("发起手机端批准请求失败: {}", e),
-                        }
-                        return;
-                    }
-                    // Upgrade legacy v1 meta_policy_mac to v2 (binding server_url) seamlessly on verified unlock
-                    let mut upgraded_meta = meta;
-                    let expected_v2_mac = sess.sign_meta_policy(&upgraded_meta);
-                    if upgraded_meta.meta_policy_mac != expected_v2_mac {
-                        upgraded_meta.meta_policy_mac = expected_v2_mac;
-                        let _ = vault::save_meta(&upgraded_meta);
-                    }
-                    self.meta = Some(upgraded_meta);
-                    let sums = sess.build_summaries(&recs);
-                    self.selected_service_id = sums.iter().find(|s| s.trashed_at.is_none()).map(|s| s.id.clone());
-                    self.selected_account_id = sums
-                        .iter()
-                        .find(|s| s.trashed_at.is_none())
-                        .and_then(|s| s.accounts.first())
-                        .map(|a| a.id.clone());
-                    self.records = recs;
-                    self.summaries = sums;
-                    self.session = Some(sess);
-                    vault::reset_lockout_state(&mut self.lockout);
-                    self.has_dpapi = platform::dpapi_has_secret_key();
-                    self.master_password.zeroize();
-                    self.secret_key.zeroize();
-                    self.set_toast("本地解锁成功（0 WebView / 物理内存加密保护中）");
-                    self.do_auto_sync();
-                }
-                Err(e) => self.auth_error = e,
+            if self.worker_tx.send(cmd).is_ok() {
+                self.auth_in_flight = true;
+                self.auth_busy_label = "正在安全派生密钥并解锁保险库...".into();
             }
         }
     }
 
     /// Initiates 1-click zero-knowledge X25519 passwordless login approved by the same-account Android phone.
     fn handle_remote_phone_login(&mut self) {
+        if self.auth_in_flight {
+            return;
+        }
         self.auth_error.clear();
         let Some(meta) = self.meta.clone() else {
             return;
         };
-        let mut auth_key = match platform::dpapi_load_auth_key() {
-            Ok(k) => k,
-            Err(e) => {
-                self.auth_error = e;
-                return;
-            }
+        let cmd = VaultWorkerCmd::RemotePhoneLogin {
+            gen: self.session_gen,
+            meta,
         };
-        match vault::create_remote_login_request(&meta, &auth_key) {
-            Ok((handle, win_priv)) => {
-                self.master_password.zeroize();
-                self.secret_key.zeroize();
-                self.pending_approval = Some(PendingPhoneApproval {
-                    title: "等待手机扫脸授权登录".into(),
-                    detail: "请打开同账号手机端 AegisVault →「批准」页，扫脸或输入锁屏密码即可一键免密解锁电脑端".into(),
-                    handle,
-                    action: PendingApprovalAction::RemotePhoneLogin {
-                        meta,
-                        secrets: RemoteLoginSecrets { auth_key, win_priv },
-                    },
-                    last_poll: Instant::now(),
-                    created_at: Instant::now(),
-                    poll_rx: None,
-                });
-            }
-            Err(e) => {
-                auth_key.zeroize();
-                self.auth_error = format!("发起手机一键授权失败: {}", e);
-            }
+        if self.worker_tx.send(cmd).is_ok() {
+            self.auth_in_flight = true;
+            self.auth_busy_label = "正在发起手机扫脸一键授权请求...".into();
         }
     }
 
@@ -1347,7 +2288,7 @@ impl AegisNativeApp {
                                             });
                                         });
                                         let pw_resp = m3::m3_input(ui, p, &mut self.master_password, "至少 8 位强密码", true, false);
-                                        if pw_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                        if !self.auth_in_flight && pw_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                             self.handle_auth_submit();
                                         }
 
@@ -1379,6 +2320,29 @@ impl AegisNativeApp {
                                                 });
                                         }
 
+                                        if self.auth_in_flight {
+                                            ui.add_space(10.0);
+                                            Frame::none()
+                                                .fill(p.primary_container)
+                                                .rounding(Rounding::same(12.0))
+                                                .inner_margin(Margin::symmetric(12.0, 8.0))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spinner();
+                                                        ui.label(
+                                                            RichText::new(if self.auth_busy_label.is_empty() {
+                                                                "正在后台安全处理中..."
+                                                            } else {
+                                                                &self.auth_busy_label
+                                                            })
+                                                            .color(p.on_primary_container)
+                                                            .size(12.0)
+                                                            .strong(),
+                                                        );
+                                                    });
+                                                });
+                                        }
+
                                         ui.add_space(16.0);
                                         let now_ms = vault::now_ms();
                                         let cd_rem_s = if self.meta.is_some() && self.lockout.cooldown_until_ms > now_ms {
@@ -1387,7 +2351,9 @@ impl AegisNativeApp {
                                         } else {
                                             0
                                         };
-                                        let btn_text = if cd_rem_s > 0 {
+                                        let btn_text = if self.auth_in_flight {
+                                            "正在验证处理中...".into()
+                                        } else if cd_rem_s > 0 {
                                             format!("防爆破冷却中（剩余 {} 秒）", cd_rem_s)
                                         } else if self.meta.is_some() {
                                             "解锁保险库".into()
@@ -1397,7 +2363,9 @@ impl AegisNativeApp {
                                             "注册账号并创建保险库".into()
                                         };
                                         if ui
-                                            .add_enabled_ui(cd_rem_s == 0, |ui| m3::filled_btn(ui, p, &btn_text, true))
+                                            .add_enabled_ui(cd_rem_s == 0 && !self.auth_in_flight, |ui| {
+                                                m3::filled_btn(ui, p, &btn_text, true)
+                                            })
                                             .inner
                                             .clicked()
                                         {
@@ -1407,7 +2375,13 @@ impl AegisNativeApp {
                                         if self.meta.is_some() {
                                             ui.add_space(8.0);
                                             if self.has_dpapi_auth_key {
-                                                if m3::tonal_btn(ui, p, "手机扫脸一键授权登录（免输主密码）", true).clicked() {
+                                                if ui
+                                                    .add_enabled_ui(!self.auth_in_flight, |ui| {
+                                                        m3::tonal_btn(ui, p, "手机扫脸一键授权登录（免输主密码）", true)
+                                                    })
+                                                    .inner
+                                                    .clicked()
+                                                {
                                                     self.handle_remote_phone_login();
                                                 }
                                             } else {
@@ -1499,65 +2473,10 @@ impl AegisNativeApp {
             }
         }
 
-        // Periodic GPU capture / remote-control threat scan (every 4s)
-        if self.last_threat_scan.elapsed() > Duration::from_secs(4) {
-            self.capture_threats = platform::detect_capture_threats();
-            self.last_threat_scan = Instant::now();
-            if !self.capture_threats.is_empty() {
-                self.jit_revealed = None;
-            }
-        }
-
-        // Active Defense #3: Runtime Integrity Sentinel (debugger / new DLL injection / EXE disk hash)
-        if !self.duress_mode {
-            if let Some(rx) = self.exe_hash_rx.take() {
-                match rx.try_recv() {
-                    Ok(Some(hash)) => {
-                        if let Some(ref base) = self.exe_sha256_baseline {
-                            if base != &hash {
-                                self.trip_runtime_tamper("主动防御拦截：检测到程序可执行文件在磁盘上被篡改，已擦除内存并锁屏！");
-                                return;
-                            }
-                        } else {
-                            self.exe_sha256_baseline = Some(hash);
-                        }
-                    }
-                    Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        self.exe_hash_rx = Some(rx);
-                    }
-                }
-            }
-            if self.last_runtime_check.elapsed() >= Duration::from_secs(3) {
-                self.last_runtime_check = Instant::now();
-                if platform::is_debugger_attached() {
-                    self.shield.debugger_detected = true;
-                    self.trip_runtime_tamper("主动防御拦截：检测到外部调试器附加到本进程，已立即擦除内存密钥并锁屏！");
-                    return;
-                }
-                let cur_dlls = platform::audit_loaded_dlls();
-                let new_injected: Vec<String> = cur_dlls
-                    .iter()
-                    .filter(|d| !self.baseline_dlls.contains(*d))
-                    .cloned()
-                    .collect();
-                if !new_injected.is_empty() {
-                    self.shield.suspicious_dlls = cur_dlls;
-                    self.trip_runtime_tamper(&format!(
-                        "主动防御拦截：检测到运行期新注入的非受信 DLL（{}），已立即擦除内存并锁屏！",
-                        new_injected[0]
-                    ));
-                    return;
-                }
-            }
-            if self.exe_hash_rx.is_none() && self.last_exe_hash_check.elapsed() >= Duration::from_secs(15) {
-                self.last_exe_hash_check = Instant::now();
-                let (tx, rx) = std::sync::mpsc::channel();
-                self.exe_hash_rx = Some(rx);
-                std::thread::spawn(move || {
-                    let _ = tx.send(platform::compute_current_exe_sha256());
-                });
-            }
+        // Security sentinel events (capture threats every 4s, debugger & DLL audit every 3s,
+        // and EXE SHA-256 integrity every 15s) are drained in `update()` via `poll_sentinel_events()`.
+        if self.session.is_none() && !self.duress_mode {
+            return;
         }
 
         // Active Defense #6: Active Clipboard Guard (detect external clipboard overwrite during 20s window)
@@ -2077,6 +2996,7 @@ impl AegisNativeApp {
                                 }
                                 let _ = vault::save_records(&self.records);
                                 self.summaries = sess.build_summaries(&self.records);
+                                self.bump_local_records_version();
                                 self.selected_service_id = None;
                                 self.set_toast("已彻底粉碎原密文并销毁");
                                 self.do_auto_sync();
@@ -2097,6 +3017,7 @@ impl AegisNativeApp {
                                         }
                                         let _ = vault::save_records(&self.records);
                                         self.summaries = sess.build_summaries(&self.records);
+                                        self.bump_local_records_version();
                                         self.rail_tab = RailTab::All;
                                         self.set_toast("已从回收站还原");
                                         self.do_auto_sync();
@@ -2557,6 +3478,7 @@ impl AegisNativeApp {
             }
             let _ = vault::save_records(&self.records);
             self.summaries = sess.build_summaries(&self.records);
+            self.bump_local_records_version();
             self.set_toast(if is_fav { "已加入星标收藏" } else { "已取消星标" });
             self.do_auto_sync();
         }
@@ -2596,6 +3518,7 @@ impl AegisNativeApp {
         }
         let _ = vault::save_records(&self.records);
         self.summaries = sess.build_summaries(&self.records);
+        self.bump_local_records_version();
         // If the entire service was moved to Trash, immediately advance selection to the next active item!
         if full.accounts.is_empty() {
             let next_svc = self.summaries.iter().find(|s| s.trashed_at.is_none());
@@ -2817,6 +3740,7 @@ impl AegisNativeApp {
                 }
                 let _ = vault::save_records(&self.records);
                 self.summaries = sess.build_summaries(&self.records);
+                self.bump_local_records_version();
                 self.selected_service_id = Some(svc_id);
                 self.selected_account_id = Some(acc.id.clone());
                 self.form.zeroize_secrets();
@@ -2846,21 +3770,34 @@ impl AegisNativeApp {
                         ui.label(RichText::new(format!("健康评分 {} 分", health_score)).size(13.5).strong().color(p.on_primary_container));
                     });
                 ui.add_space(6.0);
-                if m3::filled_btn(ui, p, "立即全库拖库体检", false).clicked() {
+                let audit_btn_label = if self.breach_audit_in_flight {
+                    "正在后台扫描拖库..."
+                } else {
+                    "立即全库拖库体检"
+                };
+                if ui
+                    .add_enabled_ui(!self.breach_audit_in_flight && !self.duress_mode, |ui| {
+                        m3::filled_btn(ui, p, audit_btn_label, false)
+                    })
+                    .inner
+                    .clicked()
+                {
                     if let Some(sess) = self.session.as_mut() {
-                        match sess.run_breach_audit(&self.records) {
-                            Ok(hits) => {
-                                let n = hits.len();
-                                self.breach_hits = Some(hits);
-                                self.set_toast(if n == 0 {
-                                    "全部密码安全，未命中任何已知历史拖库！".into()
-                                } else {
-                                    format!("发现 {} 个密码曾出现在历史拖库中，建议尽快升级", n)
-                                });
+                        if let Ok(worker_sess) = sess.clone_sealed() {
+                            let cmd = VaultWorkerCmd::BreachAudit {
+                                gen: self.session_gen,
+                                session: worker_sess,
+                                records: self.records.clone(),
+                            };
+                            if self.worker_tx.send(cmd).is_ok() {
+                                self.breach_audit_in_flight = true;
+                                self.set_toast("已在后台启动 HIBP k-Anonymity 全库拖库体检...");
                             }
-                            Err(e) => self.set_toast(e),
                         }
                     }
+                }
+                if self.breach_audit_in_flight {
+                    ui.spinner();
                 }
             });
         });
@@ -3142,11 +4079,28 @@ impl AegisNativeApp {
                     self.cf_token = None;
                     self.spawn_bg_sync(true);
                 }
-                if m3::danger_pill_btn(ui, p, "清空云端墓碑", false).clicked() {
-                    if let (Some(meta), Some(sess)) = (self.meta.as_ref(), self.session.as_mut()) {
-                        match sess.purge_cloud_tombstones(meta, &mut self.records) {
-                            Ok(n) => self.set_toast(format!("已从 Cloudflare D1 物理清理 {} 条墓碑", n)),
-                            Err(e) => self.set_toast(format!("清理失败: {}", e)),
+                let purge_label = if self.purge_in_flight {
+                    "正在清理云端墓碑..."
+                } else {
+                    "清空云端墓碑"
+                };
+                if ui
+                    .add_enabled_ui(!self.purge_in_flight, |ui| m3::danger_pill_btn(ui, p, purge_label, false))
+                    .inner
+                    .clicked()
+                {
+                    if let (Some(meta), Some(sess)) = (self.meta.clone(), self.session.as_mut()) {
+                        if let Ok(worker_sess) = sess.clone_sealed() {
+                            let cmd = VaultWorkerCmd::PurgeCloudTombstones {
+                                gen: self.session_gen,
+                                meta,
+                                session: worker_sess,
+                                records: self.records.clone(),
+                            };
+                            if self.worker_tx.send(cmd).is_ok() {
+                                self.purge_in_flight = true;
+                                self.set_toast("正在后台物理清理 Cloudflare D1 云端墓碑...");
+                            }
                         }
                     }
                 }
@@ -3203,26 +4157,13 @@ impl AegisNativeApp {
                     self.set_toast("已开启双端协同授权保护（策略已签名防篡改）");
                 }
             } else if want_disable_phone {
-                if let (Some(meta), Some(sess)) = (self.meta.as_ref(), self.session.as_mut()) {
-                    match sess.create_phone_approval(
-                        meta,
-                        "关闭 Windows 双端协同授权保护",
-                        "高危告警：Windows 电脑请求关闭双端协同审批开关，仅本人操作请放行",
-                    ) {
-                        Ok(handle) => {
-                            self.pending_approval = Some(PendingPhoneApproval {
-                                title: "关闭双端授权需手机端指纹批准".into(),
-                                detail: "防止本机直接绕过授权：请在手机端 AegisVault「批准」页验证指纹放行".into(),
-                                handle,
-                                action: PendingApprovalAction::DisablePhoneApproval,
-                                last_poll: Instant::now(),
-                                created_at: Instant::now(),
-                        poll_rx: None,
-                            });
-                        }
-                        Err(e) => self.set_toast(format!("无法发起关闭审批（已保持保护开启）: {}", e)),
-                    }
-                }
+                self.dispatch_phone_approval(
+                    "关闭 Windows 双端协同授权保护",
+                    "高危告警：Windows 电脑请求关闭双端协同审批开关，仅本人操作请放行",
+                    "关闭双端授权需手机端指纹批准",
+                    "防止本机直接绕过授权：请在手机端 AegisVault「批准」页验证指纹放行",
+                    PendingApprovalAction::DisablePhoneApproval,
+                );
             }
         });
 
@@ -3255,6 +4196,7 @@ impl AegisNativeApp {
                                         }
                                         let _ = vault::save_records(&self.records);
                                         self.summaries = sess.build_summaries(&self.records);
+                                        self.bump_local_records_version();
                                         self.set_toast(format!("已三层加密导入 {} 个服务", count));
                                         self.do_auto_sync();
                                     }
@@ -3268,22 +4210,13 @@ impl AegisNativeApp {
                 if m3::tonal_btn(ui, p, "导出离线冷备份 (.aegis)", false).clicked() {
                     let need_phone = self.meta.as_ref().map(|m| m.require_phone_approval).unwrap_or(false);
                     if need_phone {
-                        if let (Some(meta), Some(sess)) = (self.meta.as_ref(), self.session.as_mut()) {
-                            match sess.create_phone_approval(meta, "导出离线全密文冷备份 (.aegis)", "Windows 电脑请求导出全库密文冷备份") {
-                                Ok(handle) => {
-                                    self.pending_approval = Some(PendingPhoneApproval {
-                                        title: "等待 Android 批准导出冷备份".into(),
-                                        detail: "请在手机端 AegisVault「批准」页验证指纹后继续导出".into(),
-                                        handle,
-                                        action: PendingApprovalAction::ExportColdBackup,
-                                        last_poll: Instant::now(),
-                                        created_at: Instant::now(),
-                        poll_rx: None,
-                                    });
-                                }
-                                Err(e) => self.set_toast(format!("发起手机审批失败: {}", e)),
-                            }
-                        }
+                        self.dispatch_phone_approval(
+                            "导出离线全密文冷备份 (.aegis)",
+                            "Windows 电脑请求导出全库密文冷备份",
+                            "等待 Android 批准导出冷备份",
+                            "请在手机端 AegisVault「批准」页验证指纹后继续导出",
+                            PendingApprovalAction::ExportColdBackup,
+                        );
                     } else if let Some(meta) = self.meta.as_ref() {
                         if let Some(path) = rfd::FileDialog::new().set_file_name("AegisVault-Backup.aegis").save_file() {
                             let bundle = ColdBackupBundle {
@@ -3312,6 +4245,7 @@ impl AegisNativeApp {
                                 if let Some(sess) = self.session.as_mut() {
                                     self.summaries = sess.build_summaries(&self.records);
                                 }
+                                self.bump_local_records_version();
                                 self.set_toast("冷备份导入完成");
                                 self.do_auto_sync();
                             }
@@ -3322,22 +4256,13 @@ impl AegisNativeApp {
                     if m3::surface_pill_btn(ui, p, "重导恢复卡").clicked() {
                         let need_phone = self.meta.as_ref().map(|m| m.require_phone_approval).unwrap_or(false);
                         if need_phone {
-                            if let (Some(meta), Some(sess)) = (self.meta.as_ref(), self.session.as_mut()) {
-                                match sess.create_phone_approval(meta, "导出紧急恢复卡（含明文根密钥）", "高危告警：Windows 电脑请求导出包含 256-bit Secret Key 的紧急恢复卡") {
-                                    Ok(handle) => {
-                                        self.pending_approval = Some(PendingPhoneApproval {
-                                            title: "等待 Android 批准导出恢复卡".into(),
-                                            detail: "请在手机端 AegisVault「批准」页验证指纹后继续".into(),
-                                            handle,
-                                            action: PendingApprovalAction::ExportEmergencyKit,
-                                            last_poll: Instant::now(),
-                                            created_at: Instant::now(),
-                        poll_rx: None,
-                                        });
-                                    }
-                                    Err(e) => self.set_toast(format!("发起手机审批失败: {}", e)),
-                                }
-                            }
+                            self.dispatch_phone_approval(
+                                "导出紧急恢复卡（含明文根密钥）",
+                                "高危告警：Windows 电脑请求导出包含 256-bit Secret Key 的紧急恢复卡",
+                                "等待 Android 批准导出恢复卡",
+                                "请在手机端 AegisVault「批准」页验证指纹后继续",
+                                PendingApprovalAction::ExportEmergencyKit,
+                            );
                         } else if let Ok(mut sk) = platform::dpapi_load_secret_key() {
                             if let Some(path) = rfd::FileDialog::new().set_file_name("AegisVault-Emergency-Kit.txt").save_file() {
                                 let content = format!(
@@ -3370,24 +4295,14 @@ impl AegisNativeApp {
                 if m3::surface_pill_btn(ui, p, "生成 3 份碎片").clicked() {
                     let need_phone = self.meta.as_ref().map(|m| m.require_phone_approval).unwrap_or(false);
                     if need_phone {
-                        if let (Some(meta), Some(sess)) = (self.meta.as_ref(), self.session.as_mut()) {
-                            match sess.create_phone_approval(meta, "生成 Shamir 2-of-3 根密钥恢复碎片", "Windows 电脑请求拆分并展示 256-bit 根密钥碎片") {
-                                Ok(handle) => {
-                                    self.pending_approval = Some(PendingPhoneApproval {
-                                        title: "等待 Android 批准生成 Shamir 碎片".into(),
-                                        detail: "请在手机端 AegisVault「批准」页验证指纹后继续".into(),
-                                        handle,
-                                        action: PendingApprovalAction::GenerateShamirShards {
-                                            manual_sk: self.shamir_manual_sk.trim().to_string(),
-                                        },
-                                        last_poll: Instant::now(),
-                                        created_at: Instant::now(),
-                        poll_rx: None,
-                                    });
-                                }
-                                Err(e) => self.set_toast(format!("发起手机审批失败: {}", e)),
-                            }
-                        }
+                        let manual_sk = self.shamir_manual_sk.trim().to_string();
+                        self.dispatch_phone_approval(
+                            "生成 Shamir 2-of-3 根密钥恢复碎片",
+                            "Windows 电脑请求拆分并展示 256-bit 根密钥碎片",
+                            "等待 Android 批准生成 Shamir 碎片",
+                            "请在手机端 AegisVault「批准」页验证指纹后继续",
+                            PendingApprovalAction::GenerateShamirShards { manual_sk },
+                        );
                     } else {
                         let sk = if !self.shamir_manual_sk.trim().is_empty() {
                             Ok(self.shamir_manual_sk.trim().to_string())
@@ -3426,49 +4341,36 @@ impl AegisNativeApp {
                 if !self.has_dpapi {
                     m3::m3_input_id(ui, p, "rekey_sk", &mut self.rekey_manual_sk, "输入 Secret Key", true, true, Some(190.0));
                 }
-                if m3::filled_btn(ui, p, "修改主密码并全库重加密", false).clicked() {
+                let rekey_btn_label = if self.rekey_in_flight {
+                    "正在后台全库重加密..."
+                } else {
+                    "修改主密码并全库重加密"
+                };
+                if ui
+                    .add_enabled_ui(!self.rekey_in_flight && !self.approval_create_in_flight, |ui| {
+                        m3::filled_btn(ui, p, rekey_btn_label, false)
+                    })
+                    .inner
+                    .clicked()
+                {
                     if self.rekey_new_pw.len() < 8 {
                         self.set_toast("新主密码至少 8 位");
                     } else {
                         let need_phone = self.meta.as_ref().map(|m| m.require_phone_approval).unwrap_or(false);
                         if need_phone {
-                            if let (Some(meta), Some(sess)) = (self.meta.as_ref(), self.session.as_mut()) {
-                                match sess.create_phone_approval(meta, "修改主密码并全库重加密", "高危告警：Windows 电脑请求修改主密码并重置云端密钥") {
-                                    Ok(handle) => {
-                                        self.pending_approval = Some(PendingPhoneApproval {
-                                            title: "等待 Android 批准修改主密码".into(),
-                                            detail: "请在手机端 AegisVault「批准」页验证指纹后执行重加密".into(),
-                                            handle,
-                                            action: PendingApprovalAction::RekeyMasterPassword {
-                                                new_pw: self.rekey_new_pw.clone(),
-                                                manual_sk: self.rekey_manual_sk.clone(),
-                                            },
-                                            last_poll: Instant::now(),
-                                            created_at: Instant::now(),
-                        poll_rx: None,
-                                        });
-                                    }
-                                    Err(e) => self.set_toast(format!("发起手机审批失败: {}", e)),
-                                }
-                            }
+                            let new_pw = self.rekey_new_pw.clone();
+                            let manual_sk = self.rekey_manual_sk.clone();
+                            self.dispatch_phone_approval(
+                                "修改主密码并全库重加密",
+                                "高危告警：Windows 电脑请求修改主密码并重置云端密钥",
+                                "等待 Android 批准修改主密码",
+                                "请在手机端 AegisVault「批准」页验证指纹后执行重加密",
+                                PendingApprovalAction::RekeyMasterPassword { new_pw, manual_sk },
+                            );
                         } else {
-                            let sk = if self.has_dpapi {
-                                platform::dpapi_load_secret_key()
-                            } else {
-                                Ok(self.rekey_manual_sk.clone())
-                            };
-                            if let (Ok(mut sk_val), Some(meta), Some(sess)) = (sk, self.meta.as_mut(), self.session.as_mut()) {
-                                match sess.rekey_and_sync(meta, &mut self.records, &self.rekey_new_pw, &sk_val) {
-                                    Ok(synced) => {
-                                        self.summaries = sess.build_summaries(&self.records);
-                                        self.rekey_new_pw.zeroize();
-                                        self.rekey_manual_sk.zeroize();
-                                        self.set_toast(if synced { "主密码已修改并原子同步到 Cloudflare！" } else { "本地主密码已修改并完成全库重加密" });
-                                    }
-                                    Err(e) => self.set_toast(format!("改密失败: {}", e)),
-                                }
-                                sk_val.zeroize();
-                            }
+                            let new_pw = self.rekey_new_pw.clone();
+                            let manual_sk = self.rekey_manual_sk.clone();
+                            self.dispatch_rekey_and_sync(new_pw, manual_sk, false);
                         }
                     }
                 }
@@ -3512,20 +4414,29 @@ impl AegisNativeApp {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                 m3::m3_input_id(ui, p, "duress_pw_set", &mut self.duress_pw_input, "设置胁迫密码（≥8位且不同于主密码）", true, false, Some(240.0));
-                if m3::filled_btn(ui, p, "保存胁迫密码", false).clicked() {
+                let duress_btn_label = if self.duress_save_in_flight {
+                    "正在后台计算哈希..."
+                } else {
+                    "保存胁迫密码"
+                };
+                if ui
+                    .add_enabled_ui(!self.duress_save_in_flight, |ui| m3::filled_btn(ui, p, duress_btn_label, false))
+                    .inner
+                    .clicked()
+                {
                     if self.duress_mode {
                         self.set_toast("当前处于只读会话");
                     } else if self.duress_pw_input.len() < 8 {
                         self.set_toast("胁迫密码至少需要 8 位字符");
-                    } else if let Some(meta) = self.meta.as_mut() {
-                        match crypto::compute_duress_hash(&self.duress_pw_input, &meta.salt_b64) {
-                            Ok(h) => {
-                                meta.duress_hash = h;
-                                let _ = vault::save_meta(meta);
-                                self.duress_pw_input.zeroize();
-                                self.set_toast("胁迫密码已通过 Argon2id 哈希保存（不会明文落盘）");
-                            }
-                            Err(e) => self.set_toast(format!("设置失败: {}", e)),
+                    } else if let Some(meta) = self.meta.as_ref() {
+                        let cmd = VaultWorkerCmd::SetDuressPassword {
+                            gen: self.session_gen,
+                            salt_b64: meta.salt_b64.clone(),
+                            duress_pw: self.duress_pw_input.clone(),
+                        };
+                        if self.worker_tx.send(cmd).is_ok() {
+                            self.duress_save_in_flight = true;
+                            self.set_toast("正在后台通过 Argon2id 计算胁迫密码哈希...");
                         }
                     }
                 }
@@ -3582,7 +4493,7 @@ impl AegisNativeApp {
         ctx.request_repaint_after(Duration::from_millis(250));
 
         let mut outcome: Option<Result<vault::ApprovalPollResult, String>> = None;
-        let mut remote_outcome: Option<Result<vault::RemoteLoginPollResult, String>> = None;
+        let mut remote_outcome: Option<Result<RemoteLoginPollExpanded, String>> = None;
         if let Some(pending) = self.pending_approval.as_mut() {
             // 1. Drain any completed background poll event without blocking the UI thread
             if let Some(rx) = pending.poll_rx.take() {
@@ -3611,7 +4522,32 @@ impl AegisNativeApp {
                             let (tx, rx) = std::sync::mpsc::channel();
                             pending.poll_rx = Some(rx);
                             std::thread::spawn(move || {
-                                let res = vault::poll_remote_login_status(&meta_c, &ak, &wp, &handle_clone);
+                                let res = vault::poll_remote_login_status(&meta_c, &ak, &wp, &handle_clone)
+                                    .map(|poll| match poll {
+                                        vault::RemoteLoginPollResult::Pending => RemoteLoginPollExpanded::Pending,
+                                        vault::RemoteLoginPollResult::Denied => RemoteLoginPollExpanded::Denied,
+                                        vault::RemoteLoginPollResult::Expired => RemoteLoginPollExpanded::Expired,
+                                        vault::RemoteLoginPollResult::Unlocked(mut sess) => {
+                                            let recs = vault::load_records();
+                                            let mut upgraded_meta = meta_c.clone();
+                                            let expected_v2_mac = sess.sign_meta_policy(&upgraded_meta);
+                                            if upgraded_meta.meta_policy_mac != expected_v2_mac {
+                                                upgraded_meta.meta_policy_mac = expected_v2_mac;
+                                                let _ = vault::save_meta(&upgraded_meta);
+                                            }
+                                            let summaries = sess.build_summaries(&recs);
+                                            let has_dpapi = platform::dpapi_has_secret_key();
+                                            let has_dpapi_auth_key = platform::dpapi_has_auth_key();
+                                            RemoteLoginPollExpanded::Unlocked {
+                                                upgraded_meta: Some(upgraded_meta),
+                                                session: sess,
+                                                records: recs,
+                                                summaries,
+                                                has_dpapi,
+                                                has_dpapi_auth_key,
+                                            }
+                                        }
+                                    });
                                 ak.zeroize();
                                 wp.zeroize();
                                 let _ = tx.send(ApprovalPollEvent::Remote(res));
@@ -3651,19 +4587,19 @@ impl AegisNativeApp {
 
         if let Some(r_res) = remote_outcome {
             match r_res {
-                Ok(vault::RemoteLoginPollResult::Pending) => {}
-                Ok(vault::RemoteLoginPollResult::Unlocked(mut sess)) => {
+                Ok(RemoteLoginPollExpanded::Pending) => {}
+                Ok(RemoteLoginPollExpanded::Unlocked {
+                    upgraded_meta,
+                    session: sess,
+                    records: recs,
+                    summaries: sums,
+                    has_dpapi,
+                    has_dpapi_auth_key,
+                }) => {
                     let _ = self.pending_approval.take();
-                    let recs = vault::load_records();
-                    if let Some(mut upgraded_meta) = self.meta.clone() {
-                        let expected_v2_mac = sess.sign_meta_policy(&upgraded_meta);
-                        if upgraded_meta.meta_policy_mac != expected_v2_mac {
-                            upgraded_meta.meta_policy_mac = expected_v2_mac;
-                            let _ = vault::save_meta(&upgraded_meta);
-                        }
-                        self.meta = Some(upgraded_meta);
+                    if let Some(m) = upgraded_meta {
+                        self.meta = Some(m);
                     }
-                    let sums = sess.build_summaries(&recs);
                     self.selected_service_id = sums.iter().find(|s| s.trashed_at.is_none()).map(|s| s.id.clone());
                     self.selected_account_id = sums
                         .iter()
@@ -3671,24 +4607,25 @@ impl AegisNativeApp {
                         .and_then(|s| s.accounts.first())
                         .map(|a| a.id.clone());
                     self.records = recs;
+                    self.bump_local_records_version();
                     self.summaries = sums;
                     self.session = Some(sess);
                     vault::reset_lockout_state(&mut self.lockout);
-                    self.has_dpapi = platform::dpapi_has_secret_key();
-                    self.has_dpapi_auth_key = platform::dpapi_has_auth_key();
+                    self.has_dpapi = has_dpapi;
+                    self.has_dpapi_auth_key = has_dpapi_auth_key;
                     self.master_password.zeroize();
                     self.secret_key.zeroize();
                     self.set_toast("手机扫脸授权成功，已通过 X25519 端到端免密解锁！");
                     self.do_auto_sync();
                     return;
                 }
-                Ok(vault::RemoteLoginPollResult::Denied) => {
+                Ok(RemoteLoginPollExpanded::Denied) => {
                     self.pending_approval = None;
                     self.auth_error = "手机端已拒绝本次免密登录请求".into();
                     self.set_toast("手机端已拒绝免密登录");
                     return;
                 }
-                Ok(vault::RemoteLoginPollResult::Expired) => {
+                Ok(RemoteLoginPollExpanded::Expired) => {
                     self.pending_approval = None;
                     self.auth_error = "手机端授权已超时（60 秒），请重新发起".into();
                     self.set_toast("手机端授权已超时");
@@ -3710,16 +4647,16 @@ impl AegisNativeApp {
                     if let Some(pending) = self.pending_approval.take() {
                         match pending.action {
                             PendingApprovalAction::RemotePhoneLogin { .. } => {}
-                            PendingApprovalAction::UnlockVault { mut session, meta: _, records } => {
-                                let sums = session.build_summaries(&records);
-                                self.selected_service_id = sums.iter().find(|s| s.trashed_at.is_none()).map(|s| s.id.clone());
-                                self.selected_account_id = sums
+                            PendingApprovalAction::UnlockVault { session, meta: _, records, summaries } => {
+                                self.selected_service_id = summaries.iter().find(|s| s.trashed_at.is_none()).map(|s| s.id.clone());
+                                self.selected_account_id = summaries
                                     .iter()
                                     .find(|s| s.trashed_at.is_none())
                                     .and_then(|s| s.accounts.first())
                                     .map(|a| a.id.clone());
                                 self.records = records;
-                                self.summaries = sums;
+                                self.bump_local_records_version();
+                                self.summaries = summaries;
                                 self.session = Some(session);
                                 self.has_dpapi = platform::dpapi_has_secret_key();
                                 self.set_toast("Android 手机端加密签名校验通过，已安全解锁！");
@@ -3772,30 +4709,8 @@ impl AegisNativeApp {
                                     Err(e) => self.set_toast(e),
                                 }
                             }
-                            PendingApprovalAction::RekeyMasterPassword { mut new_pw, mut manual_sk } => {
-                                let sk = if self.has_dpapi {
-                                    platform::dpapi_load_secret_key()
-                                } else {
-                                    Ok(manual_sk.clone())
-                                };
-                                if let (Ok(mut sk_val), Some(meta), Some(sess)) = (sk, self.meta.as_mut(), self.session.as_mut()) {
-                                    match sess.rekey_and_sync(meta, &mut self.records, &new_pw, &sk_val) {
-                                        Ok(synced) => {
-                                            self.summaries = sess.build_summaries(&self.records);
-                                            self.rekey_new_pw.zeroize();
-                                            self.rekey_manual_sk.zeroize();
-                                            self.set_toast(if synced {
-                                                "手机端批准通过，主密码已修改并原子同步到 Cloudflare！"
-                                            } else {
-                                                "手机端批准通过，本地主密码已修改并完成全库重加密"
-                                            });
-                                        }
-                                        Err(e) => self.set_toast(format!("改密失败: {}", e)),
-                                    }
-                                    sk_val.zeroize();
-                                }
-                                new_pw.zeroize();
-                                manual_sk.zeroize();
+                            PendingApprovalAction::RekeyMasterPassword { new_pw, manual_sk } => {
+                                self.dispatch_rekey_and_sync(new_pw, manual_sk, true);
                             }
                             PendingApprovalAction::DisablePhoneApproval => {
                                 if let (Some(m), Some(sess)) = (self.meta.as_mut(), self.session.as_mut()) {
@@ -3902,6 +4817,9 @@ impl eframe::App for AegisNativeApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_worker_results();
+        self.poll_sentinel_events();
+
         let p = self.palette();
         m3::apply_m3_style(ctx, &p, self.dark_mode);
 
@@ -3972,4 +4890,584 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(AegisNativeApp::new(cc, dll_ok, hooks_ok, dacl_ok)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+
+    fn make_test_session() -> VaultSession {
+        let salt_b64 = B64.encode([7u8; 32]);
+        VaultSession::derive_and_seal(
+            "TestMasterPass#2026",
+            "A3-ABCDEF-123456-GHIJKL-789012-MNOPQR",
+            &salt_b64,
+        )
+        .expect("derive test session")
+    }
+
+    fn make_test_meta(sess: &mut VaultSession) -> VaultMeta {
+        let salt_b64 = B64.encode([7u8; 32]);
+        let mut meta = VaultMeta {
+            email: "test@example.com".into(),
+            salt_b64,
+            server_url: "https://example.workers.dev".into(),
+            auto_sync: true,
+            require_phone_approval: false,
+            meta_policy_mac: String::new(),
+            duress_hash: String::new(),
+            canary_envelope: sess.create_canary().expect("canary"),
+        };
+        meta.meta_policy_mac = sess.sign_meta_policy(&meta);
+        meta
+    }
+
+    fn make_test_service(idx: usize, password: &str) -> VaultServiceSecret {
+        let now = vault::now_ms();
+        VaultServiceSecret {
+            id: format!("svc-{}", idx),
+            category: "login".into(),
+            title: format!("Service {}", idx),
+            url: format!("https://service{}.example.com", idx),
+            favorite: idx % 10 == 0,
+            is_honeypot: false,
+            trashed_at: None,
+            accounts: vec![AccountSecret {
+                id: format!("acc-{}", idx),
+                label: "主力号".into(),
+                username: format!("user{}@example.com", idx),
+                password: password.into(),
+                totp_secret: String::new(),
+                notes: String::new(),
+                custom_fields: Vec::new(),
+                password_history: Vec::new(),
+                updated_at: now,
+            }],
+            updated_at: now,
+        }
+    }
+
+    fn make_test_app() -> (
+        AegisNativeApp,
+        std::sync::mpsc::Receiver<VaultWorkerCmd>,
+        std::sync::mpsc::Sender<VaultWorkerResult>,
+        std::sync::mpsc::Sender<SentinelEvent>,
+    ) {
+        let (worker_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (res_tx, worker_rx) = std::sync::mpsc::channel();
+        let (sentinel_tx, sentinel_rx) = std::sync::mpsc::channel();
+        let (stop_tx, _stop_rx) = std::sync::mpsc::channel();
+
+        let app = AegisNativeApp {
+            seed: M3Seed::Indigo,
+            dark_mode: false,
+            raw_hwnd: 0,
+            app_icon_tex: None,
+            shield: platform::build_status_initial(true, true, true, true),
+            capture_threats: Vec::new(),
+            meta: None,
+            session: None,
+            session_gen: 1,
+            local_records_version: 0,
+            records: Vec::new(),
+            summaries: Vec::new(),
+            pending_approval: None,
+            cf_token: None,
+            last_bg_sync: Instant::now(),
+            last_sync_success: None,
+            sync_online: false,
+            sync_in_flight: false,
+            sync_pending_rerun: false,
+            sync_manual_toast: false,
+            sync_status_text: "就绪".into(),
+            clipboard_until: None,
+            clipboard_seq: None,
+            worker_tx,
+            worker_rx,
+            sentinel_rx,
+            _sentinel_stop_tx: stop_tx,
+            lockout: vault::LockoutState::default(),
+            duress_mode: false,
+            decoy_services: Vec::new(),
+            duress_pw_input: String::new(),
+            exe_sha256_baseline: None,
+            baseline_dlls: Vec::new(),
+            baseline_dlls_initialized: false,
+            runtime_integrity_ok: true,
+            auth_in_flight: false,
+            auth_busy_label: String::new(),
+            breach_audit_in_flight: false,
+            approval_create_in_flight: false,
+            rekey_in_flight: false,
+            purge_in_flight: false,
+            duress_save_in_flight: false,
+            setup_mode: SetupMode::Create,
+            email: "test@example.com".into(),
+            server_url: "https://example.workers.dev".into(),
+            master_password: String::new(),
+            secret_key: String::new(),
+            save_dpapi: false,
+            has_dpapi: false,
+            has_dpapi_auth_key: false,
+            manual_sk_override: false,
+            show_vkb_auth: false,
+            vkb_upper: false,
+            vkb_keys: shuffled_keypad(false),
+            restore_shard_a: String::new(),
+            restore_shard_b: String::new(),
+            auth_error: String::new(),
+            rail_tab: RailTab::All,
+            type_filter: TypeFilter::All,
+            search_query: String::new(),
+            focus_search_next: false,
+            selected_service_id: None,
+            selected_account_id: None,
+            jit_revealed: None,
+            editing: false,
+            form: EditForm::new(None),
+            show_vkb_edit: false,
+            show_edit_pw: false,
+            gen_passphrase_mode: false,
+            gen_len: 18,
+            gen_upper: true,
+            gen_lower: true,
+            gen_num: true,
+            gen_sym: true,
+            gen_word_count: 4,
+            gen_capitalize: true,
+            gen_preview: String::new(),
+            breach_hits: None,
+            shamir_shares: Vec::new(),
+            shamir_manual_sk: String::new(),
+            rekey_new_pw: String::new(),
+            rekey_manual_sk: String::new(),
+            last_activity: Instant::now(),
+            toast: None,
+        };
+        (app, cmd_rx, res_tx, sentinel_tx)
+    }
+
+    #[test]
+    fn worker_stale_generation_discarded_after_lock() {
+        let mut sess = make_test_session();
+        let meta = make_test_meta(&mut sess);
+        let svc = make_test_service(1, "SecretPass#12345");
+        let env = sess.encrypt_service(&svc).expect("encrypt");
+        let rec = StoredEncryptedRecord {
+            item_id: svc.id.clone(),
+            envelope: env,
+            revision: 1,
+            deleted: false,
+            updated_at: svc.updated_at,
+            dirty: false,
+        };
+        let sums = sess.build_summaries(&[rec.clone()]);
+
+        let (mut app, _cmd_rx, res_tx, _sentinel_tx) = make_test_app();
+        app.meta = Some(meta.clone());
+        app.session = Some(sess.clone_sealed().expect("clone sealed"));
+        let stale_gen = app.session_gen;
+
+        // Lock vault while auth, sync, and breach audit jobs are in flight
+        app.auth_in_flight = true;
+        app.sync_in_flight = true;
+        app.breach_audit_in_flight = true;
+        app.lock_vault();
+
+        assert!(app.session.is_none());
+        assert!(app.session_gen > stale_gen);
+        assert!(!app.auth_in_flight);
+        assert!(!app.sync_in_flight);
+        assert!(!app.breach_audit_in_flight);
+
+        // Deliver late responses tagged with stale_gen
+        res_tx
+            .send(VaultWorkerResult::UnlockVault {
+                gen: stale_gen,
+                outcome: UnlockOutcome::Unlocked {
+                    meta: meta.clone(),
+                    session: sess.clone_sealed().expect("clone sealed"),
+                    records: vec![rec.clone()],
+                    summaries: sums.clone(),
+                    has_dpapi: false,
+                    has_dpapi_auth_key: false,
+                },
+            })
+            .unwrap();
+        res_tx
+            .send(VaultWorkerResult::BgSync {
+                gen: stale_gen,
+                base_version: app.local_records_version,
+                result: Ok(BgSyncDone {
+                    token: "stale-tok".into(),
+                    records: vec![rec],
+                    summaries: Some(sums),
+                    remote_changed: true,
+                }),
+            })
+            .unwrap();
+        res_tx
+            .send(VaultWorkerResult::BreachAudit {
+                gen: stale_gen,
+                result: Ok(vec![BreachHit {
+                    service_id: "svc-1".into(),
+                    service_title: "Service 1".into(),
+                    account_id: "acc-1".into(),
+                    account_label: "主力号".into(),
+                    username: "user1@example.com".into(),
+                    pwn_count: 99,
+                }]),
+            })
+            .unwrap();
+
+        app.poll_worker_results();
+
+        // All stale responses must be discarded; session stays None and state untouched
+        assert!(app.session.is_none());
+        assert!(app.summaries.is_empty());
+        assert!(app.breach_hits.is_none());
+        assert!(app.cf_token.is_none());
+
+        // Verify trigger_honeypot, trip_runtime_tamper, and sign_out_account also increment session_gen
+        let g1 = app.session_gen;
+        app.trigger_honeypot("Decoy");
+        assert!(app.session_gen > g1);
+        let g2 = app.session_gen;
+        app.trip_runtime_tamper("Tamper");
+        assert!(app.session_gen > g2);
+        let g3 = app.session_gen;
+        app.sign_out_account();
+        assert!(app.session_gen > g3);
+    }
+
+    #[test]
+    fn bg_sync_preserves_concurrent_local_edits() {
+        let mut sess = make_test_session();
+        let meta = make_test_meta(&mut sess);
+        let svc_v1 = make_test_service(1, "InitialPass#1");
+        let env_v1 = sess.encrypt_service(&svc_v1).expect("encrypt v1");
+        let rec_v1 = StoredEncryptedRecord {
+            item_id: svc_v1.id.clone(),
+            envelope: env_v1,
+            revision: 1,
+            deleted: false,
+            updated_at: 1000,
+            dirty: false,
+        };
+
+        let (mut app, cmd_rx, res_tx, _sentinel_tx) = make_test_app();
+        app.meta = Some(meta);
+        app.session = Some(sess.clone_sealed().expect("clone sealed"));
+        app.records = vec![rec_v1.clone()];
+        app.summaries = sess.build_summaries(&app.records);
+        app.local_records_version = 1;
+
+        // Kick off background sync at base_version = 1
+        app.spawn_bg_sync(false);
+        assert!(app.sync_in_flight);
+        let first_cmd = cmd_rx.try_recv().expect("expected first BgSync command");
+        match first_cmd {
+            VaultWorkerCmd::BgSync { base_version, .. } => assert_eq!(base_version, 1),
+            _ => panic!("expected BgSync"),
+        }
+
+        // User mutates local records while sync is in flight!
+        let svc_v2 = make_test_service(1, "EditedLocally#2");
+        let env_v2 = sess.encrypt_service(&svc_v2).expect("encrypt v2");
+        let rec_v2 = StoredEncryptedRecord {
+            item_id: svc_v2.id.clone(),
+            envelope: env_v2,
+            revision: 1,
+            deleted: false,
+            updated_at: 2000,
+            dirty: true,
+        };
+        app.records = vec![rec_v2];
+        app.summaries = sess.build_summaries(&app.records);
+        app.bump_local_records_version();
+        assert_eq!(app.local_records_version, 2);
+
+        // Stale sync finishes for base_version = 1
+        res_tx
+            .send(VaultWorkerResult::BgSync {
+                gen: app.session_gen,
+                base_version: 1,
+                result: Ok(BgSyncDone {
+                    token: "tok-1".into(),
+                    records: vec![rec_v1],
+                    summaries: Some(Vec::new()),
+                    remote_changed: true,
+                }),
+            })
+            .unwrap();
+
+        app.poll_worker_results();
+
+        // Local edit must be preserved!
+        let decrypted = app
+            .session
+            .as_mut()
+            .unwrap()
+            .decrypt_record_jit("svc-1", &app.records[0].envelope)
+            .expect("decrypt preserved record");
+        assert_eq!(decrypted.accounts[0].password, "EditedLocally#2");
+        assert!(app.records[0].dirty);
+
+        // And a follow-up sync must have been triggered with base_version = 2
+        assert!(app.sync_in_flight);
+        let followup_cmd = cmd_rx.try_recv().expect("expected follow-up BgSync command");
+        match &followup_cmd {
+            VaultWorkerCmd::BgSync {
+                base_version,
+                local_records,
+                ..
+            } => {
+                assert_eq!(*base_version, 2);
+                assert_eq!(local_records.len(), 1);
+                assert!(local_records[0].dirty);
+            }
+            _ => panic!("expected follow-up BgSync"),
+        }
+    }
+
+    #[test]
+    fn sentinel_events_trip_runtime_tamper_on_debugger_and_dll() {
+        let mut sess = make_test_session();
+        let meta = make_test_meta(&mut sess);
+
+        // Case 1: Debugger detected
+        let (mut app, _cmd_rx, _res_tx, sentinel_tx) = make_test_app();
+        app.meta = Some(meta.clone());
+        app.session = Some(sess.clone_sealed().expect("clone sealed"));
+        let gen_before = app.session_gen;
+
+        sentinel_tx
+            .send(SentinelEvent::RuntimeAudit {
+                debugger_detected: false,
+                suspicious_dlls: vec!["c:\\trusted\\baseline.dll".into()],
+            })
+            .unwrap();
+        app.poll_sentinel_events();
+        assert!(app.session.is_some());
+        assert!(app.runtime_integrity_ok);
+
+        sentinel_tx
+            .send(SentinelEvent::RuntimeAudit {
+                debugger_detected: true,
+                suspicious_dlls: vec!["c:\\trusted\\baseline.dll".into()],
+            })
+            .unwrap();
+        app.poll_sentinel_events();
+        assert!(app.session.is_none());
+        assert!(!app.runtime_integrity_ok);
+        assert!(app.session_gen > gen_before);
+
+        // Case 2: Newly injected untrusted DLL
+        let (mut app2, _cmd_rx2, _res_tx2, sentinel_tx2) = make_test_app();
+        app2.meta = Some(meta);
+        app2.session = Some(sess.clone_sealed().expect("clone sealed"));
+        sentinel_tx2
+            .send(SentinelEvent::RuntimeAudit {
+                debugger_detected: false,
+                suspicious_dlls: vec!["c:\\trusted\\baseline.dll".into()],
+            })
+            .unwrap();
+        app2.poll_sentinel_events();
+        assert!(app2.session.is_some());
+
+        sentinel_tx2
+            .send(SentinelEvent::RuntimeAudit {
+                debugger_detected: false,
+                suspicious_dlls: vec![
+                    "c:\\trusted\\baseline.dll".into(),
+                    "c:\\temp\\injected_hook.dll".into(),
+                ],
+            })
+            .unwrap();
+        app2.poll_sentinel_events();
+        assert!(app2.session.is_none());
+        assert!(!app2.runtime_integrity_ok);
+    }
+
+    #[test]
+    fn dispatch_handlers_return_under_2ms() {
+        let mut sess = make_test_session();
+        let meta = make_test_meta(&mut sess);
+        let (mut app, cmd_rx, _res_tx, _sentinel_tx) = make_test_app();
+        app.meta = Some(meta);
+        app.master_password = "TestMasterPass#2026".into();
+        app.secret_key = "A3-ABCDEF-123456-GHIJKL-789012-MNOPQR".into();
+
+        let t0 = Instant::now();
+        app.handle_auth_submit();
+        assert!(
+            t0.elapsed() < Duration::from_millis(2),
+            "handle_auth_submit took {:?}",
+            t0.elapsed()
+        );
+        assert!(app.auth_in_flight);
+        assert!(matches!(cmd_rx.try_recv(), Ok(VaultWorkerCmd::UnlockVault { .. })));
+
+        app.auth_in_flight = false;
+        let t1 = Instant::now();
+        app.handle_remote_phone_login();
+        assert!(
+            t1.elapsed() < Duration::from_millis(2),
+            "handle_remote_phone_login took {:?}",
+            t1.elapsed()
+        );
+        assert!(matches!(cmd_rx.try_recv(), Ok(VaultWorkerCmd::RemotePhoneLogin { .. })));
+
+        app.session = Some(sess);
+        let t2 = Instant::now();
+        app.dispatch_phone_approval(
+            "Test",
+            "Detail",
+            "Modal",
+            "Detail",
+            PendingApprovalAction::ExportColdBackup,
+        );
+        assert!(
+            t2.elapsed() < Duration::from_millis(2),
+            "dispatch_phone_approval took {:?}",
+            t2.elapsed()
+        );
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(VaultWorkerCmd::CreatePhoneApproval { .. })
+        ));
+
+        let t3 = Instant::now();
+        app.dispatch_rekey_and_sync("NewMasterPass#2026".into(), "A3-SK".into(), false);
+        assert!(
+            t3.elapsed() < Duration::from_millis(2),
+            "dispatch_rekey_and_sync took {:?}",
+            t3.elapsed()
+        );
+        assert!(matches!(cmd_rx.try_recv(), Ok(VaultWorkerCmd::RekeyAndSync { .. })));
+    }
+
+    #[test]
+    fn update_frame_time_under_16ms_with_500_records() {
+        let mut sess = make_test_session();
+        let meta = make_test_meta(&mut sess);
+
+        let mut records = Vec::with_capacity(500);
+        for i in 0..500 {
+            let svc = make_test_service(i, "StrongPass#2026!XYZ");
+            let env = sess.encrypt_service(&svc).expect("encrypt 500 records");
+            records.push(StoredEncryptedRecord {
+                item_id: svc.id.clone(),
+                envelope: env,
+                revision: 1,
+                deleted: false,
+                updated_at: svc.updated_at,
+                dirty: false,
+            });
+        }
+        let summaries = sess.build_summaries(&records);
+        assert_eq!(summaries.len(), 500);
+
+        let (mut app, _cmd_rx, res_tx, sentinel_tx) = make_test_app();
+        app.meta = Some(meta);
+        app.session = Some(sess);
+        app.records = records.clone();
+        app.summaries = summaries.clone();
+        app.selected_service_id = summaries.first().map(|s| s.id.clone());
+        app.selected_account_id = summaries
+            .first()
+            .and_then(|s| s.accounts.first())
+            .map(|a| a.id.clone());
+
+        let ctx = egui::Context::default();
+        let mut raw_input = egui::RawInput::default();
+        raw_input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1160.0, 760.0),
+        ));
+
+        // Warm-up frame (initializes egui font atlas & layout cache)
+        let _ = ctx.run(raw_input.clone(), |ctx| {
+            app.poll_worker_results();
+            app.poll_sentinel_events();
+            let p = app.palette();
+            m3::apply_m3_style(ctx, &p, app.dark_mode);
+            app.show_main_ui(ctx, &p);
+            app.poll_and_render_phone_approval(ctx, &p);
+        });
+
+        // Measure 5 consecutive frames with an active 500-record BgSync completion + Sentinel events
+        let mut max_frame = Duration::ZERO;
+        let mut max_poll = Duration::ZERO;
+        for frame_idx in 0..5 {
+            if frame_idx == 2 {
+                // Deliver a completed 500-record worker sync result
+                app.sync_in_flight = true;
+                res_tx
+                    .send(VaultWorkerResult::BgSync {
+                        gen: app.session_gen,
+                        base_version: app.local_records_version,
+                        result: Ok(BgSyncDone {
+                            token: "fresh-token".into(),
+                            records: records.clone(),
+                            summaries: Some(summaries.clone()),
+                            remote_changed: true,
+                        }),
+                    })
+                    .unwrap();
+                // Deliver periodic sentinel scan results
+                sentinel_tx.send(SentinelEvent::CaptureThreats(Vec::new())).unwrap();
+                sentinel_tx
+                    .send(SentinelEvent::RuntimeAudit {
+                        debugger_detected: false,
+                        suspicious_dlls: Vec::new(),
+                    })
+                    .unwrap();
+                sentinel_tx
+                    .send(SentinelEvent::ExeSha256(Some("abc123def456".into())))
+                    .unwrap();
+            }
+
+            let start = Instant::now();
+            let _ = ctx.run(raw_input.clone(), |ctx| {
+                let poll_start = Instant::now();
+                app.poll_worker_results();
+                app.poll_sentinel_events();
+                let poll_elapsed = poll_start.elapsed();
+                if poll_elapsed > max_poll {
+                    max_poll = poll_elapsed;
+                }
+                let p = app.palette();
+                m3::apply_m3_style(ctx, &p, app.dark_mode);
+                app.show_main_ui(ctx, &p);
+                app.poll_and_render_phone_approval(ctx, &p);
+            });
+            let elapsed = start.elapsed();
+            if elapsed > max_frame {
+                max_frame = elapsed;
+            }
+        }
+
+        eprintln!(
+            "500-record vault max poll={:?}, max frame={:?} during sync + sentinel events",
+            max_poll, max_frame
+        );
+        assert!(
+            max_poll < Duration::from_millis(2),
+            "max worker+sentinel poll {:?} exceeded 2 ms budget!",
+            max_poll
+        );
+        let frame_budget = if cfg!(debug_assertions) {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(16)
+        };
+        assert!(
+            max_frame < frame_budget,
+            "max frame duration {:?} exceeded {:?} budget!",
+            max_frame,
+            frame_budget
+        );
+    }
 }

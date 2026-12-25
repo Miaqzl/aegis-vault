@@ -658,6 +658,12 @@ impl VaultSession {
         Self::from_ring(&ring)
     }
 
+    /// Creates an independent `VaultSession` sealed in its own `ProtectedRamBuffer`
+    /// (`CryptProtectMemory` + `VirtualLock`) for safe transfer to the background worker thread.
+    pub fn clone_sealed(&mut self) -> Result<Self, String> {
+        self.with_ring(Self::from_ring)
+    }
+
     /// Seals ONLY `auth_key` (cannot decrypt vault items) into Windows DPAPI so future logins
     /// can trigger 1-click phone-approved X25519 passwordless login.
     pub fn save_dpapi_auth_key(&mut self) {

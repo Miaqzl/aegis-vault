@@ -637,6 +637,7 @@ pub mod platform {
         suspicious
     }
 
+    #[allow(dead_code)]
     pub fn build_status(dll: bool, hooks: bool, dacl: bool, capture: bool) -> SecurityShieldStatus {
         SecurityShieldStatus {
             platform: "windows".into(),
@@ -647,6 +648,24 @@ pub mod platform {
             crypt_protect_memory: true,
             suspicious_dlls: audit_loaded_dlls(),
             debugger_detected: is_debugger_attached(),
+            memory_locked: true,
+            protected_clipboard: true,
+            proxy_bypass_enabled: true,
+        }
+    }
+
+    /// Initializes shield status without performing synchronous Win32 DLL/debugger scans;
+    /// the background security sentinel populates `suspicious_dlls` and `debugger_detected`.
+    pub fn build_status_initial(dll: bool, hooks: bool, dacl: bool, capture: bool) -> SecurityShieldStatus {
+        SecurityShieldStatus {
+            platform: "windows".into(),
+            anti_screen_capture: capture,
+            anti_dll_injection: dll,
+            anti_extension_hooks: hooks,
+            anti_memory_read_dacl: dacl,
+            crypt_protect_memory: true,
+            suspicious_dlls: Vec::new(),
+            debugger_detected: false,
             memory_locked: true,
             protected_clipboard: true,
             proxy_bypass_enabled: true,
@@ -744,6 +763,7 @@ pub mod platform {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn build_status(dll: bool, hooks: bool, dacl: bool, capture: bool) -> SecurityShieldStatus {
         SecurityShieldStatus {
             platform: std::env::consts::OS.into(),
@@ -758,5 +778,9 @@ pub mod platform {
             protected_clipboard: true,
             proxy_bypass_enabled: true,
         }
+    }
+
+    pub fn build_status_initial(dll: bool, hooks: bool, dacl: bool, capture: bool) -> SecurityShieldStatus {
+        build_status(dll, hooks, dacl, capture)
     }
 }
