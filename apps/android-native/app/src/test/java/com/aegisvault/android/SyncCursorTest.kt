@@ -16,6 +16,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.security.MessageDigest
 
 class SyncCursorTest {
 
@@ -98,6 +99,47 @@ class SyncCursorTest {
         } finally {
             server.shutdown()
             ring.wipe()
+        }
+    }
+
+    @Test
+    fun authenticatedRequestSignsEncodedPathWithPrefixAndTrailingSlash() {
+        val server = MockWebServer()
+        server.start()
+        try {
+            server.enqueue(
+                MockResponse().setBody(
+                    JSONObject().put("items", JSONArray()).put("serverTime", 999999L).toString()
+                )
+            )
+            val token = "tok-sign-check"
+            val client = CloudflareSyncClient(server.url("/custom/prefix/").toString())
+
+            val pulled = client.pullAllRecords(token, 42L)
+            assertTrue(pulled.isEmpty())
+
+            val recorded = server.takeRequest()
+            assertEquals("/custom/prefix/api/sync/pull", recorded.path)
+            assertEquals("Bearer $token", recorded.getHeader("Authorization"))
+
+            val ts = recorded.getHeader("X-Aegis-Timestamp")
+            val nonce = recorded.getHeader("X-Aegis-Nonce")
+            val sig = recorded.getHeader("X-Aegis-Signature")
+            assertNotNull(ts)
+            assertNotNull(nonce)
+            assertNotNull(sig)
+
+            val rawBody = recorded.body.readUtf8()
+            val bodyHash = AegisCrypto.b64Encode(
+                MessageDigest.getInstance("SHA-256").digest(rawBody.toByteArray(Charsets.UTF_8))
+            )
+            val expectedSig = AegisCrypto.hmacSha256B64(
+                "aegis-req-key:$token",
+                "POST|/custom/prefix/api/sync/pull|$ts|$nonce|$bodyHash"
+            )
+            assertEquals(expectedSig, sig)
+        } finally {
+            server.shutdown()
         }
     }
 
