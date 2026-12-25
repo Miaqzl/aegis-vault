@@ -1,3 +1,5 @@
+# NOTE: This file is a dormant build-only reference template for native binaries.
+# Active pull request and `main` branch testing is owned by `.github/workflows/ci.yml`.
 name: Build AegisVault Pure Native (Windows + Android)
 
 on:
