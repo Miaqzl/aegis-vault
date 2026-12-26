@@ -74,6 +74,8 @@ import com.aegisvault.android.net.SyncClientException
 import com.aegisvault.android.net.SyncConflictException
 import com.aegisvault.android.net.SyncErrorCode
 import com.aegisvault.android.net.UnauthorizedException
+import com.aegisvault.android.net.isServerUnavailableError
+import com.aegisvault.android.net.normalizeBackupServerUrl
 import com.aegisvault.android.security.AndroidSecurity
 import com.aegisvault.android.security.ColdBackupBundle
 import com.aegisvault.android.security.ColdBackupCodec
@@ -391,6 +393,7 @@ fun AegisAndroidM3App(
     var isRegisterMode by remember { mutableStateOf(false) }
     var email by remember { mutableStateOf(AndroidSecurity.loadEmail(activity)) }
     var serverUrl by remember { mutableStateOf(AndroidSecurity.loadServerUrl(activity)) }
+    var backupServerUrl by remember { mutableStateOf(AndroidSecurity.loadBackupServerUrl(activity)) }
     var showServerFieldOnAuth by remember { mutableStateOf(isPlaceholderServerUrl(serverUrl)) }
     var secretKey by remember { mutableStateOf(AndroidSecurity.loadSecretKeyHardware(activity) ?: "") }
     var masterPassword by remember { mutableStateOf("") }
@@ -414,6 +417,8 @@ fun AegisAndroidM3App(
 
     var ring by remember { mutableStateOf<DerivedKeyRing?>(null) }
     var token by remember { mutableStateOf<String?>(null) }
+    var backupToken by remember { mutableStateOf<String?>(null) }
+    var usingBackupServer by remember { mutableStateOf(false) }
     var cachedRecords by remember { mutableStateOf<List<CloudVaultRecord>>(emptyList()) }
     var services by remember { mutableStateOf<List<AndroidServiceSummary>>(emptyList()) }
     var pendingOutbox by remember { mutableStateOf<List<OutboxEntry>>(emptyList()) }
@@ -568,6 +573,8 @@ fun AegisAndroidM3App(
         onRegisterLockCallback {
             ring = null
             token = null
+            backupToken = null
+            usingBackupServer = false
             detailSheetId = null
             editorTarget = null
             dismissedApprovalIds = emptySet()
@@ -608,6 +615,8 @@ fun AegisAndroidM3App(
         val active = ring
         ring = null
         token = null
+        backupToken = null
+        usingBackupServer = false
         active?.wipe()
         services = emptyList()
         pendingApprovals = emptyList()
@@ -663,6 +672,39 @@ fun AegisAndroidM3App(
                 lockVaultOnRevocation()
                 throw e
             }
+        }
+    }
+
+    /** Authenticated call against the configured backup sync server (auto-registers on 404). */
+    suspend fun <T> withValidBackupToken(
+        r: DerivedKeyRing,
+        backupUrl: String,
+        block: (CloudflareSyncClient, String) -> T,
+    ): T {
+        val client = CloudflareSyncClient(backupUrl)
+        val curTok = backupToken ?: withContext(Dispatchers.IO) {
+            client.authenticateOrRegisterWithRing(email, saltB64, wrappedVaultKey, r)
+        }.also { backupToken = it }
+        return try {
+            withContext(Dispatchers.IO) { block(client, curTok) }
+        } catch (_: UnauthorizedException) {
+            val fresh = withContext(Dispatchers.IO) {
+                client.authenticateOrRegisterWithRing(email, saltB64, wrappedVaultKey, r)
+            }
+            backupToken = fresh
+            withContext(Dispatchers.IO) { block(client, fresh) }
+        }
+    }
+
+    /** Mirrors an upload or delete (`deleted = true`) to the backup server if configured. */
+    suspend fun mirrorEntryToBackupBestEffort(r: DerivedKeyRing, entry: OutboxEntry) {
+        val bk = normalizeBackupServerUrl(serverUrl, backupServerUrl) ?: return
+        try {
+            withValidBackupToken(r, bk) { client, bkTok ->
+                client.mirrorPushEnvelope(bkTok, entry.itemId, entry.envelope, entry.baseRevision, entry.deleted)
+            }
+        } catch (_: Exception) {
+            // Best-effort mirror; primary sync succeeded.
         }
     }
 
@@ -723,9 +765,12 @@ fun AegisAndroidM3App(
             initialRecords = cachedRecords,
             ring = r,
             pushEntry = { entry ->
-                withValidToken(r) { client, t ->
+                val acceptedRev = withValidToken(r) { client, t ->
                     client.pushEnvelope(t, entry.itemId, entry.envelope, entry.baseRevision, entry.deleted)
                 }
+                // Dual-write: mirror every uploaded or deleted item to the backup server as well.
+                mirrorEntryToBackupBestEffort(r, entry)
+                acceptedRev
             },
             pullLatestForConflict = { conflictId ->
                 val cursor = lastPullSince
@@ -758,7 +803,64 @@ fun AegisAndroidM3App(
         }
 
         if (replayRes.stoppedByNetworkError) {
+            val bkUrl = normalizeBackupServerUrl(serverUrl, backupServerUrl)
+            if (bkUrl != null) {
+                try {
+                    // Failover to backup server when primary is unreachable: push queued writes & pull.
+                    val outboxSnapshot = pendingOutbox
+                    for (entry in outboxSnapshot) {
+                        withValidBackupToken(r, bkUrl) { client, bkTok ->
+                            client.mirrorPushEnvelope(bkTok, entry.itemId, entry.envelope, entry.baseRevision, entry.deleted)
+                        }
+                    }
+                    val backupRecs = withValidBackupToken(r, bkUrl) { client, bkTok ->
+                        client.pullAllRecords(bkTok, 0L)
+                    }
+                    offlineMode = false
+                    usingBackupServer = true
+                    lastSyncAtMs = System.currentTimeMillis()
+                    val protectedIds = pendingOutbox.mapTo(HashSet()) { it.itemId }
+                    val currentServices = services
+                    val currentCursor = lastPullSince
+                    val computed = withContext(Dispatchers.Default) {
+                        val mr = mergeAuthenticatedRecords(
+                            replayRes.updatedRecords,
+                            backupRecs,
+                            r,
+                            protectedItemIds = protectedIds,
+                        )
+                        val allChanged = LinkedHashSet<String>().apply {
+                            addAll(replayRes.changedItemIds)
+                            addAll(mr.changedItemIds)
+                        }
+                        val parsed = if (allChanged.isNotEmpty()) {
+                            patchSummaries(currentServices, mr.records, allChanged, r)
+                        } else {
+                            currentServices
+                        }
+                        AndroidSecurity.saveOfflineCache(
+                            activity,
+                            email,
+                            saltB64,
+                            wrappedVaultKey,
+                            AegisCrypto.createCanary(r),
+                            mr.records,
+                            currentCursor,
+                        )
+                        Pair(mr.records, parsed)
+                    }
+                    cachedRecords = computed.first
+                    services = computed.second
+                    if (showSyncedBannerOnFlush) {
+                        toastMsg = activity.getString(R.string.vault_sync_backup_failover, services.size)
+                    }
+                    return@withLock services.size
+                } catch (_: Exception) {
+                    // Both primary and backup unreachable; stay in offline cache mode.
+                }
+            }
             offlineMode = true
+            usingBackupServer = false
             if (replayRes.changedItemIds.isNotEmpty() || replayRes.pulledServerRecords.isNotEmpty()) {
                 val protectedIds = pendingOutbox.mapTo(HashSet()) { it.itemId }
                 val currentServices = services
@@ -799,10 +901,24 @@ fun AegisAndroidM3App(
         }
 
         val pullCursor = if (fullPull) 0L else lastPullSince
-        val remoteRecs = withValidToken(r) { client, t ->
-            client.pullAllRecords(t, pullCursor)
+        val (remoteRecs, pulledViaBackup) = try {
+            val recs = withValidToken(r) { client, t ->
+                client.pullAllRecords(t, pullCursor)
+            }
+            Pair(recs, false)
+        } catch (primaryErr: Exception) {
+            val bkUrl = normalizeBackupServerUrl(serverUrl, backupServerUrl)
+            if (bkUrl != null && isServerUnavailableError(primaryErr)) {
+                val recs = withValidBackupToken(r, bkUrl) { client, bkTok ->
+                    client.pullAllRecords(bkTok, 0L)
+                }
+                Pair(recs, true)
+            } else {
+                throw primaryErr
+            }
         }
         offlineMode = false
+        usingBackupServer = pulledViaBackup
         lastSyncAtMs = System.currentTimeMillis()
 
         val combinedRemote = if (replayRes.pulledServerRecords.isEmpty()) {
@@ -1327,6 +1443,19 @@ fun AegisAndroidM3App(
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth(),
                         )
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = backupServerUrl,
+                            onValueChange = {
+                                backupServerUrl = it
+                                backupToken = null
+                                AndroidSecurity.saveBackupServerUrl(activity, it)
+                            },
+                            label = { Text(stringResource(R.string.auth_backup_server_label)) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                         Spacer(Modifier.height(6.dp))
                     }
 
@@ -1363,9 +1492,23 @@ fun AegisAndroidM3App(
                             scope.launch {
                                 try {
                                     val client = CloudflareSyncClient(serverUrl)
+                                    val bkUrl = normalizeBackupServerUrl(serverUrl, backupServerUrl)
                                     if (isRegisterMode) {
                                         val res = withContext(Dispatchers.IO) {
                                             client.registerAndAuthenticate(email, masterPassword, secretKey)
+                                        }
+                                        if (bkUrl != null) {
+                                            withContext(Dispatchers.IO) {
+                                                try {
+                                                    val bkTok = CloudflareSyncClient(bkUrl).authenticateOrRegisterWithRing(
+                                                        email,
+                                                        res.saltB64,
+                                                        res.wrappedVaultKey,
+                                                        res.ring,
+                                                    )
+                                                    backupToken = bkTok
+                                                } catch (_: Exception) {}
+                                            }
                                         }
                                         saltB64 = res.saltB64
                                         wrappedVaultKey = res.wrappedVaultKey
@@ -1381,8 +1524,19 @@ fun AegisAndroidM3App(
                                         toastMsg = activity.getString(R.string.auth_register_success)
                                     } else {
                                         try {
-                                            val res = withContext(Dispatchers.IO) {
-                                                client.authenticateAndPull(email, masterPassword, secretKey)
+                                            val (res, fromBackup) = withContext(Dispatchers.IO) {
+                                                try {
+                                                    Pair(client.authenticateAndPull(email, masterPassword, secretKey), false)
+                                                } catch (primaryErr: Exception) {
+                                                    if (bkUrl != null && isServerUnavailableError(primaryErr)) {
+                                                        Pair(
+                                                            CloudflareSyncClient(bkUrl).authenticateAndPull(email, masterPassword, secretKey),
+                                                            true,
+                                                        )
+                                                    } else {
+                                                        throw primaryErr
+                                                    }
+                                                }
                                             }
                                             saltB64 = res.saltB64
                                             wrappedVaultKey = res.wrappedVaultKey
@@ -1394,7 +1548,15 @@ fun AegisAndroidM3App(
                                             }
                                             masterPassword = ""
                                             usePasswordFallback = false
-                                            unlockWithKeyRing(res.ring, res.token, res.records)
+                                            usingBackupServer = fromBackup
+                                            if (fromBackup) {
+                                                backupToken = res.token
+                                                unlockWithKeyRing(res.ring, null, res.records)
+                                                offlineMode = false
+                                                toastMsg = activity.getString(R.string.vault_sync_backup_failover, res.records.size)
+                                            } else {
+                                                unlockWithKeyRing(res.ring, res.token, res.records)
+                                            }
                                         } catch (lockedErr: AccountLoginLockedException) {
                                             throw lockedErr
                                         } catch (revokedErr: SessionRevokedException) {
@@ -2972,7 +3134,7 @@ fun AegisAndroidM3App(
                                 }
                             }
 
-                            // Custom Cloud Database / Sync Node URL Card
+                            // Custom Cloud Database / Sync Node URL Card (Primary + Backup Failover)
                             Surface(shape = RoundedCornerShape(22.dp), color = m3.surfaceLow, modifier = Modifier.fillMaxWidth()) {
                                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                     Text(stringResource(R.string.settings_server_title), fontWeight = FontWeight.Bold, fontSize = 14.sp, color = m3.text)
@@ -2980,6 +3142,15 @@ fun AegisAndroidM3App(
                                     OutlinedTextField(
                                         value = serverUrl,
                                         onValueChange = { serverUrl = it },
+                                        label = { Text(stringResource(R.string.settings_server_primary_label)) },
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    OutlinedTextField(
+                                        value = backupServerUrl,
+                                        onValueChange = { backupServerUrl = it },
+                                        label = { Text(stringResource(R.string.settings_server_backup_label)) },
                                         singleLine = true,
                                         shape = RoundedCornerShape(14.dp),
                                         modifier = Modifier.fillMaxWidth(),
@@ -2988,8 +3159,11 @@ fun AegisAndroidM3App(
                                         OutlinedButton(
                                             onClick = {
                                                 serverUrl = AndroidSecurity.DEFAULT_SERVER_URL
+                                                backupServerUrl = ""
+                                                backupToken = null
                                                 lastPullSince = 0L
                                                 AndroidSecurity.saveServerUrl(activity, serverUrl)
+                                                AndroidSecurity.saveBackupServerUrl(activity, "")
                                                 toastMsg = activity.getString(R.string.settings_server_reset_toast)
                                             },
                                             shape = RoundedCornerShape(999.dp),
@@ -3000,21 +3174,53 @@ fun AegisAndroidM3App(
                                         Button(
                                             onClick = {
                                                 lastPullSince = 0L
+                                                backupToken = null
                                                 AndroidSecurity.saveServerUrl(activity, serverUrl)
+                                                AndroidSecurity.saveBackupServerUrl(activity, backupServerUrl)
                                                 val r = ring
                                                 if (r != null) {
                                                     scope.launch {
                                                         try {
                                                             token = null
-                                                            val recs = withValidToken(r) { client, t ->
-                                                                client.pullAllRecords(t, 0L)
+                                                            val bkUrl = normalizeBackupServerUrl(serverUrl, backupServerUrl)
+                                                            val (recs, fromBackup) = try {
+                                                                val pRecs = withValidToken(r) { client, t ->
+                                                                    client.pullAllRecords(t, 0L)
+                                                                }
+                                                                Pair(pRecs, false)
+                                                            } catch (primaryErr: Exception) {
+                                                                if (bkUrl != null && isServerUnavailableError(primaryErr)) {
+                                                                    val bRecs = withValidBackupToken(r, bkUrl) { client, bkTok ->
+                                                                        client.pullAllRecords(bkTok, 0L)
+                                                                    }
+                                                                    Pair(bRecs, true)
+                                                                } else {
+                                                                    throw primaryErr
+                                                                }
                                                             }
-                                                            val mergeRes = mergeAuthenticatedRecords(emptyList(), recs, r)
-                                                            lastPullSince = mergeRes.maxAcceptedUpdatedAt
+                                                            val mergeRes = mergeAuthenticatedRecords(cachedRecords, recs, r)
+                                                            if (!fromBackup) {
+                                                                lastPullSince = mergeRes.maxAcceptedUpdatedAt
+                                                            }
+                                                            usingBackupServer = fromBackup
                                                             cachedRecords = mergeRes.records
                                                             services = parseSummaries(mergeRes.records, r)
                                                             AndroidSecurity.saveOfflineCache(activity, email, saltB64, wrappedVaultKey, AegisCrypto.createCanary(r), mergeRes.records, lastPullSince)
-                                                            toastMsg = activity.getString(R.string.settings_server_saved_synced, services.size)
+                                                            // Seed newly configured backup server with all current encrypted records.
+                                                            if (bkUrl != null && !fromBackup) {
+                                                                try {
+                                                                    withValidBackupToken(r, bkUrl) { bkClient, bkTok ->
+                                                                        for (rec in mergeRes.records) {
+                                                                            bkClient.mirrorPushEnvelope(bkTok, rec.itemId, rec.envelope, rec.revision, rec.deleted)
+                                                                        }
+                                                                    }
+                                                                } catch (_: Exception) {}
+                                                            }
+                                                            toastMsg = if (fromBackup) {
+                                                                activity.getString(R.string.vault_sync_backup_failover, services.size)
+                                                            } else {
+                                                                activity.getString(R.string.settings_server_saved_synced, services.size)
+                                                            }
                                                         } catch (e: Exception) {
                                                             toastMsg = activity.getString(R.string.settings_server_saved_sync_err, formatSyncError(activity, e))
                                                         }
@@ -3149,6 +3355,24 @@ fun AegisAndroidM3App(
                                                                     CloudflareSyncClient(AndroidSecurity.DEFAULT_SERVER_URL)
                                                                         .rekeyLocalOnly(email, currentRing, pwToApply, resolvedSk)
                                                                 }
+                                                            }
+                                                            // Mirror master password rotation to backup server if configured.
+                                                            val bkUrl = normalizeBackupServerUrl(serverUrl, backupServerUrl)
+                                                            if (bkUrl != null) {
+                                                                try {
+                                                                    withValidBackupToken(currentRing, bkUrl) { bkClient, bkTok ->
+                                                                        bkClient.mirrorRekeyToBackup(
+                                                                            email = email,
+                                                                            currentRing = currentRing,
+                                                                            currentToken = bkTok,
+                                                                            newSaltB64 = res.newSaltB64,
+                                                                            newRing = res.newRing,
+                                                                            newWrappedVk = res.newWrappedVaultKey,
+                                                                            deviceName = "Android",
+                                                                        )
+                                                                    }
+                                                                    backupToken = null
+                                                                } catch (_: Exception) {}
                                                             }
                                                             val oldRing = ring
                                                             ring = res.newRing

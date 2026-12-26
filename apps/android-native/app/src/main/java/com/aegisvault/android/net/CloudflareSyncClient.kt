@@ -99,6 +99,26 @@ class SyncConflictException(val serverRevision: Long, detail: String? = null) :
     SyncClientException(SyncErrorCode.SYNC_CONFLICT, serverDetail = detail)
 
 /**
+ * Returns true only for force-majeure server availability outages (network/DNS/timeout/TLS IO errors
+ * or HTTP 408/429/5xx). Never returns true for 401/revoked, 403, 404, 423, or credential errors.
+ */
+fun isServerUnavailableError(e: Throwable): Boolean {
+    if (e is java.io.IOException) return true
+    if (e is SyncClientException && e.code == SyncErrorCode.HTTP_ERROR) {
+        val status = e.httpStatus ?: return true
+        return status == 408 || status == 429 || status >= 500
+    }
+    return false
+}
+
+fun normalizeBackupServerUrl(primaryUrl: String, backupUrl: String): String? {
+    val primary = primaryUrl.trim().trimEnd('/')
+    val backup = backupUrl.trim().trimEnd('/')
+    if (backup.isEmpty() || backup.equals(primary, ignoreCase = true)) return null
+    return backup
+}
+
+/**
  * Hardened OkHttp client for AegisVault Pro v2:
  * Ed25519 asymmetric zero-knowledge auth + VaultKey DEK + HMAC-SHA-256 anti-replay headers.
  */
@@ -163,6 +183,82 @@ class CloudflareSyncClient(private val baseUrl: String) {
         val sig = AegisCrypto.signAuthChallenge(ring.authEd25519Seed, cleanEmail, ch.getString("challenge"))
         val ver = postJson("/api/auth/verify", JSONObject().put("email", cleanEmail).put("signature", sig))
         return ver.getString("token")
+    }
+
+    /**
+     * Authenticates an existing account on a sync node (such as a newly configured backup server),
+     * automatically registering the same zero-knowledge Ed25519 identity + wrapped VaultKey on 404.
+     */
+    fun authenticateOrRegisterWithRing(
+        email: String,
+        saltB64: String,
+        wrappedVaultKey: WrappedVaultKey?,
+        ring: DerivedKeyRing,
+    ): String {
+        return try {
+            authenticateWithRing(email, ring)
+        } catch (e: SyncClientException) {
+            val isMissing = e.code == SyncErrorCode.ACCOUNT_NOT_FOUND ||
+                e.httpStatus == 404 ||
+                e.serverDetail?.contains("not found", ignoreCase = true) == true
+            if (!isMissing || saltB64.isBlank() || wrappedVaultKey == null) throw e
+            val cleanEmail = email.trim().lowercase()
+            val authPubKey = AegisCrypto.getAuthPublicKeyB64(ring.authEd25519Seed)
+            val reg = postJson(
+                "/api/auth/register",
+                JSONObject()
+                    .put("email", cleanEmail)
+                    .put("saltB64", saltB64)
+                    .put("authPubKey", authPubKey)
+                    .put("wrappedVaultKey", wrappedVaultKey.toJson()),
+            )
+            reg.optString("token", "").ifBlank { authenticateWithRing(cleanEmail, ring) }
+        }
+    }
+
+    /**
+     * Mirrors an upload or delete (`deleted = true`) to a backup server, automatically reconciling
+     * independent backup revision numbers on conflict so authoritative writes stay mirrored.
+     */
+    fun mirrorPushEnvelope(
+        token: String,
+        itemId: String,
+        envelope: EncryptedEnvelope,
+        baseRevision: Long = 0L,
+        deleted: Boolean = false,
+    ): Long {
+        return try {
+            pushEnvelope(token, itemId, envelope, baseRevision, deleted)
+        } catch (ce: SyncConflictException) {
+            pushEnvelope(token, itemId, envelope, ce.serverRevision, deleted)
+        }
+    }
+
+    /** Mirrors an already-derived master password rotation onto a backup server. */
+    fun mirrorRekeyToBackup(
+        email: String,
+        currentRing: DerivedKeyRing,
+        currentToken: String,
+        newSaltB64: String,
+        newRing: DerivedKeyRing,
+        newWrappedVk: WrappedVaultKey,
+        deviceName: String = "Android",
+    ) {
+        val cleanEmail = email.trim().lowercase()
+        val ch = postJson("/api/auth/challenge", JSONObject().put("email", cleanEmail))
+        val challenge = ch.getString("challenge")
+        val currentSignature = AegisCrypto.signAuthChallenge(currentRing.authEd25519Seed, cleanEmail, challenge)
+        val newAuthPubKey = AegisCrypto.getAuthPublicKeyB64(newRing.authEd25519Seed)
+        postJson(
+            "/api/auth/rekey",
+            JSONObject()
+                .put("currentSignature", currentSignature)
+                .put("newSaltB64", newSaltB64)
+                .put("newAuthPubKey", newAuthPubKey)
+                .put("newWrappedVaultKey", newWrappedVk.toJson())
+                .put("deviceName", deviceName),
+            currentToken,
+        )
     }
 
     fun registerAndAuthenticate(email: String, masterPassword: String, secretKey: String): AuthLoginResult {

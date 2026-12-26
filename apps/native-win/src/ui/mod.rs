@@ -18,14 +18,16 @@ use crate::ui::components::{icon_svg, Icon};
 use crate::ui::spring::SpringF32;
 use crate::ui::theme::{
     badge_box_style, elevated_card_style, panel_bg, pill_danger_btn, pill_ghost_btn,
-    pill_primary_btn, pill_tonal_btn, M3Seed, Palette,
+    pill_primary_btn, pill_tonal_btn, titlebar_close_btn, titlebar_style, titlebar_win_btn,
+    window_frame_style, M3Seed, Palette,
 };
 use crate::vault::{self, BgSyncResult, VaultError, VaultSession};
 use crate::win_security::{platform, SecurityError, SecurityShieldStatus};
 use iced::futures::SinkExt;
 use iced::keyboard;
 use iced::widget::{
-    button, column, container, row, scrollable, stack, text, text_editor, text_input, Column, Space,
+    button, column, container, mouse_area, row, scrollable, stack, text, text_editor, text_input,
+    Column, Space,
 };
 use iced::{window, Alignment, Color, Element, Length, Size, Subscription, Task, Theme};
 use raw_window_handle::RawWindowHandle;
@@ -149,6 +151,7 @@ pub enum SyncStatus {
     Running,
     Canceled,
     Synced,
+    SyncedBackup,
     Offline,
 }
 
@@ -160,6 +163,7 @@ impl SyncStatus {
             SyncStatus::Running => "vault.sync_running",
             SyncStatus::Canceled => "vault.sync_canceled",
             SyncStatus::Synced => "vault.sync_done",
+            SyncStatus::SyncedBackup => "vault.sync_done_backup",
             SyncStatus::Offline => "vault.sync_offline",
         };
         t(lang, key)
@@ -327,6 +331,8 @@ pub enum ColdBackupOutcome {
 pub struct AegisApp {
     pub main_window_id: window::Id,
     pub main_hwnd: isize,
+    pub is_maximized: bool,
+    pub last_titlebar_click: Option<Instant>,
     pub quick_window_id: Option<window::Id>,
     pub quick_input_id: text_input::Id,
     pub main_search_input_id: text_input::Id,
@@ -350,6 +356,8 @@ pub struct AegisApp {
     pub decoy_mode: bool,
     pub lockout: LockoutState,
     pub cached_token: Option<String>,
+    pub cached_backup_token: Option<String>,
+    pub backup_needs_seed: bool,
     pub has_dpapi_sk: bool,
     pub has_dpapi_auth_bundle: bool,
     pub has_dpapi_pin_ring: bool,
@@ -379,6 +387,7 @@ pub struct AegisApp {
     pub show_master_pw: bool,
     pub show_master_pw_confirm: bool,
     pub server_url_input: String,
+    pub backup_server_url_input: String,
     pub local_only_opt: bool,
     pub allow_insecure_local_opt: bool,
     pub save_dpapi_opt: bool,
@@ -439,6 +448,7 @@ pub struct AegisApp {
     pub gen_preview: String,
     pub gen_strength: (u8, u32, &'static str),
     pub settings_server_url: String,
+    pub settings_backup_server_url: String,
     pub settings_local_only: bool,
     pub settings_allow_insecure: bool,
     pub show_security_details: bool,
@@ -452,6 +462,13 @@ pub struct AegisApp {
 pub enum Message {
     WindowHandleReady(window::Id, isize, bool),
     WindowClosed(window::Id),
+    WindowResized(window::Id, Size),
+    WindowMaximizedState(bool),
+    TitlebarDrag,
+    TitlebarContextMenu,
+    WindowMinimize,
+    WindowToggleMaximize,
+    WindowClose,
     Tick(Instant),
     CountdownTick,
     SecurityLockTriggered(&'static str),
@@ -475,6 +492,7 @@ pub enum Message {
     SubmitShamirRecovery,
     WipeRecoveredSecretKey,
     ServerUrlChanged(String),
+    BackupServerUrlChanged(String),
     ToggleLocalOnlyOpt(bool),
     ToggleAllowInsecureOpt(bool),
     ToggleSaveDpapi(bool),
@@ -605,6 +623,7 @@ pub enum Message {
     ToggleDarkMode,
     ToggleLang,
     SettingsServerUrlChanged(String),
+    SettingsBackupServerUrlChanged(String),
     SettingsLocalOnlyToggled(bool),
     SettingsAllowInsecureToggled(bool),
     SaveServerSettings,
@@ -683,6 +702,8 @@ impl AegisApp {
             size: Size::new(1180.0, 740.0),
             min_size: Some(Size::new(960.0, 620.0)),
             position: window::Position::Centered,
+            decorations: false,
+            resizable: true,
             ..Default::default()
         });
 
@@ -690,10 +711,14 @@ impl AegisApp {
             .as_ref()
             .map(|m| m.server_url.clone())
             .unwrap_or_else(|| DEFAULT_SYNC_URL.to_string());
+        let backup_server_url = meta
+            .as_ref()
+            .map(|m| m.backup_server_url.clone())
+            .unwrap_or_default();
         let local_only = meta
             .as_ref()
             .map(|m| m.local_only)
-            .unwrap_or(server_url.is_empty());
+            .unwrap_or(server_url.is_empty() && backup_server_url.is_empty());
         let allow_insecure = meta
             .as_ref()
             .map(|m| m.allow_insecure_local)
@@ -702,6 +727,8 @@ impl AegisApp {
         let app = Self {
             main_window_id: main_id,
             main_hwnd: 0,
+            is_maximized: false,
+            last_titlebar_click: None,
             quick_window_id: None,
             quick_input_id: text_input::Id::unique(),
             main_search_input_id: text_input::Id::unique(),
@@ -721,6 +748,8 @@ impl AegisApp {
             decoy_mode: false,
             lockout: vault::load_lockout_state(),
             cached_token: None,
+            cached_backup_token: None,
+            backup_needs_seed: false,
             has_dpapi_sk: platform::dpapi_has_secret_key(),
             has_dpapi_auth_bundle: platform::dpapi_has_auth_bundle(),
             has_dpapi_pin_ring: platform::dpapi_has_pin_ring(),
@@ -746,6 +775,7 @@ impl AegisApp {
             show_master_pw: false,
             show_master_pw_confirm: false,
             server_url_input: server_url.clone(),
+            backup_server_url_input: backup_server_url.clone(),
             local_only_opt: local_only,
             allow_insecure_local_opt: allow_insecure,
             save_dpapi_opt: true,
@@ -798,6 +828,7 @@ impl AegisApp {
             gen_preview,
             gen_strength,
             settings_server_url: server_url,
+            settings_backup_server_url: backup_server_url,
             settings_local_only: local_only,
             settings_allow_insecure: allow_insecure,
             show_security_details: false,
@@ -915,7 +946,7 @@ impl AegisApp {
         }
         self.meta
             .as_ref()
-            .map(|m| m.auto_sync && !m.local_only && !m.server_url.trim().is_empty())
+            .map(|m| m.auto_sync && vault::has_configured_sync_server(m))
             .unwrap_or(false)
     }
 
@@ -942,6 +973,7 @@ impl AegisApp {
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
             window::close_events().map(Message::WindowClosed),
+            window::resize_events().map(|(id, size)| Message::WindowResized(id, size)),
             keyboard::on_key_press(|key, mods| {
                 let modified_key = key.clone();
                 Some(Message::KeyEvent(keyboard::Event::KeyPressed {
@@ -1053,7 +1085,122 @@ impl AegisApp {
             layers = layers.push(toast_banner);
         }
 
-        layers.into()
+        let shell = column![
+            self.view_custom_titlebar(p),
+            container(Space::with_height(1.0))
+                .width(Length::Fill)
+                .style(panel_bg(p.border_subtle)),
+            container(layers).width(Length::Fill).height(Length::Fill),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        container(shell)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(window_frame_style(p, self.is_maximized))
+            .into()
+    }
+
+    fn view_custom_titlebar(&self, p: Palette) -> Element<'_, Message> {
+        let lang = self.lang;
+        let mut brand_row = row![
+            container(icon_svg(Icon::Shield, 13.0, p.on_primary))
+                .width(22)
+                .height(22)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(badge_box_style(p.primary, 6.0)),
+            text(t(lang, "app.name")).size(13).color(p.text),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if self.session.is_some() {
+            if let Some(ref meta) = self.meta {
+                brand_row = brand_row
+                    .push(text("·").size(13).color(p.text_muted))
+                    .push(text(&meta.email).size(12).color(p.text_muted));
+            }
+        }
+
+        let drag_region = mouse_area(
+            container(
+                row![brand_row, Space::with_width(Length::Fill)]
+                    .padding(iced::Padding {
+                        top: 0.0,
+                        right: 8.0,
+                        bottom: 0.0,
+                        left: 14.0,
+                    })
+                    .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(38)
+            .align_y(Alignment::Center),
+        )
+        .on_press(Message::TitlebarDrag)
+        .on_right_press(Message::TitlebarContextMenu);
+
+        let win_controls = row![
+            button(
+                container(icon_svg(Icon::WinMinimize, 13.0, p.text))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+            )
+            .width(46)
+            .height(38)
+            .padding(0)
+            .style(titlebar_win_btn(p))
+            .on_press(Message::WindowMinimize),
+            button(
+                container(icon_svg(
+                    if self.is_maximized {
+                        Icon::WinRestore
+                    } else {
+                        Icon::WinMaximize
+                    },
+                    13.0,
+                    p.text,
+                ))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+            )
+            .width(46)
+            .height(38)
+            .padding(0)
+            .style(titlebar_win_btn(p))
+            .on_press(Message::WindowToggleMaximize),
+            button(
+                container(icon_svg(Icon::WinClose, 13.0, p.text))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+            )
+            .width(46)
+            .height(38)
+            .padding(0)
+            .style(titlebar_close_btn(p))
+            .on_press(Message::WindowClose),
+        ]
+        .spacing(0)
+        .align_y(Alignment::Center);
+
+        container(
+            row![drag_region, win_controls]
+                .width(Length::Fill)
+                .height(38)
+                .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(38)
+        .style(titlebar_style(p))
+        .into()
     }
 
     fn view_confirm_modal<'a>(
@@ -1236,6 +1383,7 @@ mod tests {
             email: "tester@aegis.local".into(),
             salt_b64: salt,
             server_url: "https://sync.example.com".into(),
+            backup_server_url: String::new(),
             local_only: true,
             allow_insecure_local: false,
             wrapped_vault_key: wrapped,
@@ -1543,7 +1691,10 @@ mod i18n_tests {
         for status in [
             SyncStatus::Ready,
             SyncStatus::LocalOnly,
+            SyncStatus::Running,
+            SyncStatus::Canceled,
             SyncStatus::Synced,
+            SyncStatus::SyncedBackup,
             SyncStatus::Offline,
         ] {
             let en = status.label(Lang::EnUs);

@@ -1,9 +1,15 @@
 use crate::ui::spring::lerp_color;
 use crate::ui::theme::{badge_box_style, Palette};
+use iced::font::Weight;
 use iced::widget::canvas::{self, Canvas, Geometry, Path, Stroke};
 use iced::widget::{container, rich_text, row, span, svg, text, Column, Row, Space};
 use iced::{Alignment, Color, Element, Font, Length, Point, Rectangle, Renderer, Size, Theme};
 use std::sync::OnceLock;
+
+const MONO_BOLD: Font = Font {
+    weight: Weight::Semibold,
+    ..Font::MONOSPACE
+};
 
 /// Crisp embedded Lucide-inspired vector SVG icons (pre-cached OnceLock handles for zero per-frame hashing).
 #[derive(Debug, Clone, Copy)]
@@ -33,10 +39,14 @@ pub enum Icon {
     Fingerprint,
     Download,
     Upload,
+    WinMinimize,
+    WinMaximize,
+    WinRestore,
+    WinClose,
 }
 
 impl Icon {
-    const ALL: [Icon; 24] = [
+    const ALL: [Icon; 28] = [
         Icon::Shield,
         Icon::Key,
         Icon::Star,
@@ -61,6 +71,10 @@ impl Icon {
         Icon::Fingerprint,
         Icon::Download,
         Icon::Upload,
+        Icon::WinMinimize,
+        Icon::WinMaximize,
+        Icon::WinRestore,
+        Icon::WinClose,
     ];
 
     fn svg_bytes(self) -> &'static [u8] {
@@ -89,11 +103,15 @@ impl Icon {
             Icon::Fingerprint => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="3"/><circle cx="8" cy="8" r="1"/><circle cx="12" cy="8" r="1"/><circle cx="16" cy="8" r="1"/><circle cx="8" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="16" cy="12" r="1"/><circle cx="12" cy="16" r="1"/></svg>"#,
             Icon::Download => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>"#,
             Icon::Upload => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>"#,
+            Icon::WinMinimize => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><line x1="3" y1="8.5" x2="13" y2="8.5"/></svg>"#,
+            Icon::WinMaximize => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><rect x="3" y="3" width="10" height="10" rx="1.6"/></svg>"#,
+            Icon::WinRestore => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"><rect x="2.8" y="4.8" width="8.4" height="8.4" rx="1.4"/><path d="M5.2 4.8V3.6A1.2 1.2 0 0 1 6.4 2.4h6a1.2 1.2 0 0 1 1.2 1.2v6a1.2 1.2 0 0 1-1.2 1.2h-1.2"/></svg>"#,
+            Icon::WinClose => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><line x1="3.5" y1="3.5" x2="12.5" y2="12.5"/><line x1="12.5" y1="3.5" x2="3.5" y2="12.5"/></svg>"#,
         }
     }
 
     fn handle(self) -> svg::Handle {
-        static CACHE: OnceLock<[svg::Handle; 24]> = OnceLock::new();
+        static CACHE: OnceLock<[svg::Handle; 28]> = OnceLock::new();
         let table =
             CACHE.get_or_init(|| Icon::ALL.map(|ic| svg::Handle::from_memory(ic.svg_bytes())));
         table[self as usize].clone()
@@ -124,12 +142,7 @@ pub fn color_coded_password<'a, M: Clone + 'static>(
         } else {
             p.text
         };
-        spans.push(
-            span(ch.to_string())
-                .font(Font::MONOSPACE)
-                .size(size)
-                .color(color),
-        );
+        spans.push(span(ch.to_string()).font(MONO_BOLD).size(size).color(color));
     }
     rich_text(spans).into()
 }
@@ -153,12 +166,7 @@ pub fn large_type_grid<'a, M: 'a>(pw: &str, p: Palette) -> Element<'a, M> {
                 Column::new()
                     .align_x(Alignment::Center)
                     .spacing(2)
-                    .push(
-                        text(ch.to_string())
-                            .font(Font::MONOSPACE)
-                            .size(24)
-                            .color(color),
-                    )
+                    .push(text(ch.to_string()).font(MONO_BOLD).size(24).color(color))
                     .push(text(format!("{}", idx)).size(10).color(p.text_muted)),
             )
             .width(46)
@@ -251,7 +259,7 @@ impl<M> canvas::Program<M> for TotpRing {
                 self.palette.text
             },
             size: 11.0.into(),
-            font: Font::MONOSPACE,
+            font: MONO_BOLD,
             horizontal_alignment: iced::alignment::Horizontal::Center,
             vertical_alignment: iced::alignment::Vertical::Center,
             ..Default::default()

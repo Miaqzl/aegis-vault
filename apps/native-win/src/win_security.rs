@@ -532,19 +532,28 @@ pub mod platform {
         }
     }
 
-    /// Syncs native Windows 11 titlebar Light/Dark mode WITHOUT forcing DWMWA_SYSTEMBACKDROP_TYPE
-    /// (avoids Win11 Mica-vs-swapchain compositing flicker on opaque custom-rendered windows).
+    /// Syncs native Windows 11 titlebar Light/Dark mode and rounded corners WITHOUT forcing
+    /// DWMWA_SYSTEMBACKDROP_TYPE (avoids Win11 Mica-vs-swapchain compositing flicker).
     pub fn apply_win11_visuals(raw_hwnd: isize, dark: bool, _mica_alt: bool) -> bool {
         unsafe {
             let hwnd = HWND(raw_hwnd as *mut c_void);
             let dark_val: i32 = if dark { 1 } else { 0 };
-            DwmSetWindowAttribute(
+            let ok = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
                 &dark_val as *const i32 as *const c_void,
                 size_of::<i32>() as u32,
             )
-            .is_ok()
+            .is_ok();
+            // DWMWA_WINDOW_CORNER_PREFERENCE (33) = DWMWCP_ROUND (2) for crisp Win11 frameless corners
+            let corner_pref: u32 = 2;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(33),
+                &corner_pref as *const u32 as *const c_void,
+                size_of::<u32>() as u32,
+            );
+            ok
         }
     }
 

@@ -159,6 +159,8 @@ pub struct VaultMeta {
     #[serde(default)]
     pub server_url: String,
     #[serde(default)]
+    pub backup_server_url: String,
+    #[serde(default)]
     pub local_only: bool,
     #[serde(default)]
     pub allow_insecure_local: bool,

@@ -71,6 +71,19 @@ impl NetSyncError {
         }
     }
 
+    /// Returns true only for force-majeure server availability failures (network unreachable,
+    /// timeout, TLS/DNS failure, invalid/HTML gateway error, HTTP 408/429/5xx) where falling
+    /// back to the configured backup sync server is safe. Never returns true for 401/403/404/423.
+    pub fn is_unavailable(&self) -> bool {
+        match self {
+            NetSyncError::Network(_) | NetSyncError::InvalidJson(_) => true,
+            NetSyncError::HttpStatus { status, .. } => {
+                *status == 408 || *status == 429 || *status >= 500
+            }
+            _ => false,
+        }
+    }
+
     pub fn localized(&self, lang: Lang) -> String {
         match self {
             NetSyncError::ClientInit(e) => tf(lang, "err.net_client_init", &[e]),

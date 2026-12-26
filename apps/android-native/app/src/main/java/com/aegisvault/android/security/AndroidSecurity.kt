@@ -295,6 +295,16 @@ object AndroidSecurity {
         context.getSharedPreferences(UI_PREF_NAME, Context.MODE_PRIVATE)
             .getString("server_url", DEFAULT_SERVER_URL)?.takeIf { it.isNotBlank() } ?: DEFAULT_SERVER_URL
 
+    fun saveBackupServerUrl(context: Context, url: String) {
+        val clean = url.trim().trimEnd('/')
+        context.getSharedPreferences(UI_PREF_NAME, Context.MODE_PRIVATE)
+            .edit().putString("backup_server_url", clean).commit()
+    }
+
+    fun loadBackupServerUrl(context: Context): String =
+        context.getSharedPreferences(UI_PREF_NAME, Context.MODE_PRIVATE)
+            .getString("backup_server_url", "")?.trim().orEmpty()
+
     fun savePersistentLogin(context: Context, enabled: Boolean) {
         context.getSharedPreferences(UI_PREF_NAME, Context.MODE_PRIVATE)
             .edit().putBoolean("persistent_login", enabled).commit()

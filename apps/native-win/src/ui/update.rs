@@ -101,6 +101,8 @@ impl AegisApp {
         set_session_unlocked(false);
         self.session = None;
         self.cached_token = None;
+        self.cached_backup_token = None;
+        self.backup_needs_seed = false;
         self.summaries.clear();
         self.records.clear();
         self.jit_reveal = None;
@@ -256,6 +258,45 @@ impl AegisApp {
                     Task::none()
                 }
             }
+            Message::WindowResized(id, _size) => {
+                if id == self.main_window_id {
+                    window::get_maximized(id).map(Message::WindowMaximizedState)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::WindowMaximizedState(maximized) => {
+                self.is_maximized = maximized;
+                Task::none()
+            }
+            Message::TitlebarDrag => {
+                let now = Instant::now();
+                let is_double = self
+                    .last_titlebar_click
+                    .map(|prev| now.duration_since(prev) <= Duration::from_millis(350))
+                    .unwrap_or(false);
+                if is_double {
+                    self.last_titlebar_click = None;
+                    let id = self.main_window_id;
+                    Task::batch([
+                        window::toggle_maximize(id),
+                        window::get_maximized(id).map(Message::WindowMaximizedState),
+                    ])
+                } else {
+                    self.last_titlebar_click = Some(now);
+                    window::drag(self.main_window_id)
+                }
+            }
+            Message::TitlebarContextMenu => window::show_system_menu(self.main_window_id),
+            Message::WindowMinimize => window::minimize(self.main_window_id, true),
+            Message::WindowToggleMaximize => {
+                let id = self.main_window_id;
+                Task::batch([
+                    window::toggle_maximize(id),
+                    window::get_maximized(id).map(Message::WindowMaximizedState),
+                ])
+            }
+            Message::WindowClose => window::close(self.main_window_id),
             Message::Tick(now) => {
                 self.strength_spring.step(0.033);
                 if let Some(until) = self.clipboard_until {
@@ -617,6 +658,10 @@ impl AegisApp {
                 self.server_url_input = s;
                 Task::none()
             }
+            Message::BackupServerUrlChanged(s) => {
+                self.backup_server_url_input = s;
+                Task::none()
+            }
             Message::ToggleLocalOnlyOpt(v) => {
                 self.local_only_opt = v;
                 Task::none()
@@ -723,6 +768,7 @@ impl AegisApp {
                         self.has_dpapi_sk = platform::dpapi_has_secret_key();
                         self.has_dpapi_auth_bundle = platform::dpapi_has_auth_bundle();
                         self.settings_server_url = out.meta.server_url.clone();
+                        self.settings_backup_server_url = out.meta.backup_server_url.clone();
                         self.settings_local_only = out.meta.local_only;
                         self.settings_allow_insecure = out.meta.allow_insecure_local;
                         self.selected_service_id = out.summaries.first().map(|s| s.id.clone());
@@ -1577,7 +1623,13 @@ impl AegisApp {
                         else {
                             return Task::none();
                         };
-                        self.cached_token = Some(res.token);
+                        if let Some(tok) = res.token {
+                            self.cached_token = Some(tok);
+                        }
+                        if res.backup_token.is_some() {
+                            self.cached_backup_token = res.backup_token;
+                            self.backup_needs_seed = false;
+                        }
                         let mut next_records = self.records.clone();
                         for (id, rev, ts) in res.accepted {
                             if let Some(r) = next_records.iter_mut().find(|x| x.item_id == id) {
@@ -1595,7 +1647,9 @@ impl AegisApp {
                         }
                         self.records = next_records;
                         self.summaries = sess.build_summaries(&self.records);
-                        if merge.max_accepted_updated_at > next_meta.last_pull_since {
+                        if !res.used_backup
+                            && merge.max_accepted_updated_at > next_meta.last_pull_since
+                        {
                             next_meta.last_pull_since = merge.max_accepted_updated_at;
                             if let Err(e) = vault::save_meta(&next_meta) {
                                 self.sync_status = SyncStatus::Offline;
@@ -1605,9 +1659,20 @@ impl AegisApp {
                             self.meta = Some(next_meta);
                         }
                         self.storage_error = None;
-                        self.sync_status = SyncStatus::Synced;
+                        self.sync_status = if res.used_backup {
+                            SyncStatus::SyncedBackup
+                        } else {
+                            SyncStatus::Synced
+                        };
                         if manual {
-                            self.set_toast(t(self.lang, "toast.sync_ok"));
+                            self.set_toast(t(
+                                self.lang,
+                                if res.used_backup {
+                                    "toast.sync_ok_backup"
+                                } else {
+                                    "toast.sync_ok"
+                                },
+                            ));
                         }
                     }
                     Err(e) if e.is_revoked() => {
@@ -1686,7 +1751,7 @@ impl AegisApp {
                 let (Some(meta), Some(sess)) = (self.meta.clone(), self.session.as_mut()) else {
                     return Task::none();
                 };
-                if meta.local_only || meta.server_url.trim().is_empty() {
+                if !vault::has_configured_sync_server(&meta) {
                     let mut next_records = self.records.clone();
                     let before = next_records.len();
                     next_records.retain(|r| !r.deleted);
@@ -1828,6 +1893,10 @@ impl AegisApp {
                 self.settings_server_url = s;
                 Task::none()
             }
+            Message::SettingsBackupServerUrlChanged(s) => {
+                self.settings_backup_server_url = s;
+                Task::none()
+            }
             Message::SettingsLocalOnlyToggled(v) => {
                 self.settings_local_only = v;
                 Task::none()
@@ -1844,9 +1913,21 @@ impl AegisApp {
                         .trim()
                         .trim_end_matches('/')
                         .to_string();
+                    let prev_backup = meta
+                        .backup_server_url
+                        .trim()
+                        .trim_end_matches('/')
+                        .to_string();
+                    let next_backup = self
+                        .settings_backup_server_url
+                        .trim()
+                        .trim_end_matches('/')
+                        .to_string();
                     let mut next_meta = meta.clone();
                     next_meta.server_url = next_url.clone();
-                    next_meta.local_only = self.settings_local_only || next_url.is_empty();
+                    next_meta.backup_server_url = next_backup.clone();
+                    next_meta.local_only =
+                        self.settings_local_only || (next_url.is_empty() && next_backup.is_empty());
                     next_meta.allow_insecure_local = self.settings_allow_insecure;
                     if prev_url != next_url {
                         next_meta.last_pull_since = 0;
@@ -1856,6 +1937,11 @@ impl AegisApp {
                         Ok(()) => {
                             if prev_url != next_url {
                                 self.cached_token = None;
+                            }
+                            if prev_backup != next_backup {
+                                self.cached_backup_token = None;
+                                self.backup_needs_seed =
+                                    !next_backup.is_empty() && next_backup != next_url;
                             }
                             let is_local = next_meta.local_only;
                             self.meta = Some(next_meta);
@@ -1942,6 +2028,7 @@ impl AegisApp {
                             self.meta = Some(next_meta);
                             self.session = Some(sess);
                             self.cached_token = None;
+                            self.cached_backup_token = None;
                             self.rekey_new_pw.zeroize();
                             self.storage_error = None;
                             self.set_toast(t(
@@ -2324,11 +2411,13 @@ impl AegisApp {
                     let sums = backup_sess.build_summaries(&backup_recs);
                     self.selected_service_id = sums.first().map(|s| s.id.clone());
                     self.settings_server_url = meta.server_url.clone();
+                    self.settings_backup_server_url = meta.backup_server_url.clone();
                     self.settings_local_only = meta.local_only;
                     self.settings_allow_insecure = meta.allow_insecure_local;
                     self.meta = Some(meta);
                     self.session = Some(backup_sess);
                     self.cached_token = None;
+                    self.cached_backup_token = None;
                     self.records = backup_recs;
                     self.summaries = sums;
                     self.has_dpapi_sk = platform::dpapi_has_secret_key();
@@ -2449,6 +2538,7 @@ impl AegisApp {
                     self.has_dpapi_sk = platform::dpapi_has_secret_key();
                     self.has_dpapi_auth_bundle = platform::dpapi_has_auth_bundle();
                     self.settings_server_url = meta.server_url.clone();
+                    self.settings_backup_server_url = meta.backup_server_url.clone();
                     self.settings_local_only = meta.local_only;
                     self.settings_allow_insecure = meta.allow_insecure_local;
                     self.selected_service_id = sums.first().map(|s| s.id.clone());
@@ -2501,7 +2591,9 @@ impl AegisApp {
             let mut master_pw = self.master_pw_input.clone();
             let mut secret_key = self.secret_key_input.clone();
             let server_url = self.server_url_input.trim().to_string();
-            let local_only = self.local_only_opt || server_url.is_empty();
+            let backup_server_url = self.backup_server_url_input.trim().to_string();
+            let local_only =
+                self.local_only_opt || (server_url.is_empty() && backup_server_url.is_empty());
             let allow_insecure_local = self.allow_insecure_local_opt;
             let save_dpapi = self.save_dpapi_opt;
 
@@ -2530,6 +2622,7 @@ impl AegisApp {
                             email,
                             salt_b64,
                             server_url,
+                            backup_server_url,
                             local_only,
                             allow_insecure_local,
                             wrapped_vault_key: wrapped_vk,
@@ -2581,6 +2674,7 @@ impl AegisApp {
         } else {
             let email = self.email_input.clone();
             let server_url = self.server_url_input.clone();
+            let backup_server_url = self.backup_server_url_input.clone();
             let allow_insecure_local = self.allow_insecure_local_opt;
             let master_pw = self.master_pw_input.clone();
             let secret_key = self.secret_key_input.clone();
@@ -2591,6 +2685,7 @@ impl AegisApp {
                     let (meta, sess, records, summaries) = vault::restore_from_server_async(
                         email,
                         server_url,
+                        backup_server_url,
                         allow_insecure_local,
                         master_pw,
                         secret_key,
@@ -2923,7 +3018,7 @@ impl AegisApp {
         let (Some(meta), Some(sess)) = (self.meta.clone(), self.session.as_mut()) else {
             return Task::none();
         };
-        if meta.local_only || meta.server_url.trim().is_empty() {
+        if !vault::has_configured_sync_server(&meta) {
             if manual {
                 self.set_toast(t(self.lang, "toast.sync_local_skip"));
             }
@@ -2941,12 +3036,26 @@ impl AegisApp {
             .filter(|r| r.dirty || r.revision == 0)
             .cloned()
             .collect();
+        let backup_mirror =
+            if self.backup_needs_seed && vault::normalized_backup_url(&meta).is_some() {
+                self.records.clone()
+            } else {
+                Vec::new()
+            };
         let cached_token = self.cached_token.clone();
+        let cached_backup_token = self.cached_backup_token.clone();
         self.sync_inflight = true;
         self.sync_status = SyncStatus::Running;
         let epoch = self.session_epoch;
         let (task, handle) = Task::perform(
-            vault::run_bg_sync_job_async(meta, bundle, cached_token, dirty),
+            vault::run_bg_sync_job_async(
+                meta,
+                bundle,
+                cached_token,
+                cached_backup_token,
+                dirty,
+                backup_mirror,
+            ),
             move |result| Message::SyncFinished {
                 epoch,
                 manual,
@@ -3023,6 +3132,7 @@ mod tests {
             email: "tester@aegis.local".into(),
             salt_b64: salt,
             server_url: "https://sync.example.com".into(),
+            backup_server_url: String::new(),
             local_only: false,
             allow_insecure_local: false,
             wrapped_vault_key: wrapped,
@@ -3094,9 +3204,11 @@ mod tests {
             epoch: stale_epoch,
             manual: true,
             result: Ok(BgSyncResult {
-                token: "stale-tok".into(),
+                token: Some("stale-tok".into()),
+                backup_token: None,
                 accepted: Vec::new(),
                 remote: Vec::new(),
+                used_backup: false,
             }),
         });
         assert!(app.cached_token.is_none());
@@ -3341,9 +3453,11 @@ mod tests {
                 epoch,
                 manual: true,
                 result: Ok(BgSyncResult {
-                    token: "tok-1".into(),
+                    token: Some("tok-1".into()),
+                    backup_token: None,
                     accepted: Vec::new(),
                     remote: vec![pulled],
+                    used_backup: false,
                 }),
             });
         }
@@ -3397,6 +3511,7 @@ mod confirmation_tests {
             email: "user@example.com".into(),
             salt_b64: salt,
             server_url: String::new(),
+            backup_server_url: String::new(),
             local_only: true,
             allow_insecure_local: false,
             wrapped_vault_key: wrapped,
@@ -3617,6 +3732,7 @@ mod interaction_tests {
             email: "u@test.com".into(),
             salt_b64: salt,
             server_url: "https://sync.example.com".into(),
+            backup_server_url: String::new(),
             local_only: false,
             allow_insecure_local: false,
             wrapped_vault_key: wrapped,

@@ -531,11 +531,24 @@ pub fn view_settings<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> 
                 .size(16)
                 .text_size(12)
                 .on_toggle(Message::SettingsLocalOnlyToggled),
+            text(t(lang, "settings.sync_primary_label"))
+                .size(12)
+                .color(p.text_muted),
+            text_input(t(lang, "auth.server_placeholder"), &app.settings_server_url)
+                .padding([9, 12])
+                .style(input_style(p, false))
+                .on_input(Message::SettingsServerUrlChanged),
+            text(t(lang, "settings.sync_backup_label"))
+                .size(12)
+                .color(p.text_muted),
             row![
-                text_input(t(lang, "auth.server_placeholder"), &app.settings_server_url)
-                    .padding([9, 12])
-                    .style(input_style(p, false))
-                    .on_input(Message::SettingsServerUrlChanged),
+                text_input(
+                    t(lang, "auth.backup_server_placeholder"),
+                    &app.settings_backup_server_url
+                )
+                .padding([9, 12])
+                .style(input_style(p, false))
+                .on_input(Message::SettingsBackupServerUrlChanged),
                 button(text(t(lang, "settings.sync_save")).size(12))
                     .padding([9, 16])
                     .style(pill_primary_btn(p))

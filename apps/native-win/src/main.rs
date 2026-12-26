@@ -11,7 +11,8 @@ mod ui;
 mod vault;
 mod win_security;
 
-use iced::Font;
+use iced::font::{Family, Weight};
+use iced::{Font, Pixels};
 use std::borrow::Cow;
 use ui::AegisApp;
 use win_security::platform;
@@ -36,16 +37,28 @@ fn main() -> iced::Result {
         std::env::set_var("ICED_PRESENT_MODE", "fifo");
     }
 
-    // 3. Launch Pure-Rust Zero-WebView Iced Daemon (DX12 GPU acceleration, SDF rounded borders, crisp CJK text)
+    // 3. Launch Pure-Rust Zero-WebView Iced Daemon (DX12 GPU acceleration, crisp high-contrast CJK typography)
+    let ui_font = Font {
+        family: Family::Name("Microsoft YaHei UI"),
+        weight: Weight::Semibold,
+        ..Font::DEFAULT
+    };
+
     let mut app = iced::daemon(AegisApp::title, AegisApp::update, AegisApp::view)
         .subscription(AegisApp::subscription)
         .theme(AegisApp::theme)
-        .default_font(Font::with_name("Microsoft YaHei UI"));
+        .settings(iced::Settings {
+            default_font: ui_font,
+            default_text_size: Pixels(14.5),
+            ..iced::Settings::default()
+        });
 
     for font_path in [
-        r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\msyhbd.ttc",
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\consolab.ttf",
         r"C:\Windows\Fonts\consola.ttf",
+        r"C:\Windows\Fonts\segoeuib.ttf",
         r"C:\Windows\Fonts\segoeui.ttf",
     ] {
         if let Some(bytes) = load_font_if_exists(font_path) {

@@ -312,4 +312,10 @@
     <string name="err_sync_http">Server error (HTTP %1$d): %2$s</string>
     <string name="err_sync_http_plain">Server error (HTTP %1$d)</string>
     <string name="err_network_generic">Network connection failed. Please check your connection and try again.</string>
+
+    <!-- Backup / Failover Sync Server -->
+    <string name="auth_backup_server_label">Backup Sync Server URL (optional · auto-failover, mirrors uploads &amp; deletes)</string>
+    <string name="settings_server_primary_label">Primary Sync Server</string>
+    <string name="settings_server_backup_label">Backup Sync Server (optional)</string>
+    <string name="vault_sync_backup_failover">Primary server unavailable — synced %1$d items via backup server</string>
 </resources>

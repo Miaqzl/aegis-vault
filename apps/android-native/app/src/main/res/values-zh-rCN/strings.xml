@@ -312,4 +312,10 @@
     <string name="err_sync_http">服务器错误（HTTP %1$d）：%2$s</string>
     <string name="err_sync_http_plain">服务器错误（HTTP %1$d）</string>
     <string name="err_network_generic">网络连接失败，请检查网络或代理后重试。</string>
+
+    <!-- Backup / Failover Sync Server -->
+    <string name="auth_backup_server_label">备用同步服务器地址（可选 · 主节点不可用时自动切换，上传删除双写）</string>
+    <string name="settings_server_primary_label">主同步服务器</string>
+    <string name="settings_server_backup_label">备用同步服务器（可选）</string>
+    <string name="vault_sync_backup_failover">主服务器暂不可用，已通过备用服务器同步 %1$d 条记录</string>
 </resources>

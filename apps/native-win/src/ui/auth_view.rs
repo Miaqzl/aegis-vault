@@ -667,6 +667,16 @@ pub fn view_auth<'a>(app: &'a AegisApp, p: Palette) -> Element<'a, Message> {
                         .padding([10, 14])
                         .style(input_style(p, false))
                         .on_input(Message::ServerUrlChanged),
+                    text(t(lang, "auth.backup_server_label"))
+                        .size(12)
+                        .color(p.text_muted),
+                    text_input(
+                        t(lang, "auth.backup_server_placeholder"),
+                        &app.backup_server_url_input
+                    )
+                    .padding([10, 14])
+                    .style(input_style(p, false))
+                    .on_input(Message::BackupServerUrlChanged),
                     checkbox(
                         t(lang, "settings.allow_insecure_local"),
                         app.allow_insecure_local_opt

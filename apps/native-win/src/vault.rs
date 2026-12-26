@@ -58,6 +58,10 @@ impl VaultError {
         matches!(self, VaultError::AccountAlreadyExists)
     }
 
+    pub fn is_unavailable(&self) -> bool {
+        matches!(self, VaultError::NetSync(e) if e.is_unavailable())
+    }
+
     pub fn localized(&self, lang: Lang) -> String {
         match self {
             VaultError::Storage(e) => e.localized(lang),
@@ -140,9 +144,26 @@ pub enum RemoteLoginPollResult {
 
 #[derive(Debug, Clone)]
 pub struct BgSyncResult {
-    pub token: String,
+    pub token: Option<String>,
+    pub backup_token: Option<String>,
     pub accepted: Vec<(String, i64, i64)>,
     pub remote: Vec<StoredEncryptedRecord>,
+    pub used_backup: bool,
+}
+
+pub fn normalized_backup_url(meta: &VaultMeta) -> Option<String> {
+    let primary = meta.server_url.trim().trim_end_matches('/');
+    let backup = meta.backup_server_url.trim().trim_end_matches('/');
+    if backup.is_empty() || backup == primary {
+        None
+    } else {
+        Some(backup.to_string())
+    }
+}
+
+pub fn has_configured_sync_server(meta: &VaultMeta) -> bool {
+    !meta.local_only
+        && (!meta.server_url.trim().is_empty() || !meta.backup_server_url.trim().is_empty())
 }
 
 #[derive(Debug, Clone)]
@@ -750,11 +771,15 @@ impl VaultSession {
 
 // ===== Async Remote Sync, Rekey, Breach Audit & X25519 Remote Login Helpers =====
 
-pub async fn register_on_server_async(meta: &VaultMeta, pubkey: &str) -> Result<(), VaultError> {
-    if meta.local_only || meta.server_url.trim().is_empty() {
+async fn register_at_url_async(
+    base_url: &str,
+    meta: &VaultMeta,
+    pubkey: &str,
+) -> Result<(), VaultError> {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
         return Ok(());
     }
-    let base = meta.server_url.trim_end_matches('/');
     let res = net_sync::post_json(
         &format!("{}/api/auth/register", base),
         None,
@@ -773,6 +798,27 @@ pub async fn register_on_server_async(meta: &VaultMeta, pubkey: &str) -> Result<
         Err(e) if e.is_conflict() => Err(VaultError::AccountAlreadyExists),
         Err(e) => Err(VaultError::from(e)),
     }
+}
+
+pub async fn register_on_server_async(meta: &VaultMeta, pubkey: &str) -> Result<(), VaultError> {
+    if !has_configured_sync_server(meta) {
+        return Ok(());
+    }
+    let primary = meta.server_url.trim().trim_end_matches('/');
+    let backup = normalized_backup_url(meta);
+
+    let primary_res = if !primary.is_empty() {
+        register_at_url_async(primary, meta, pubkey).await
+    } else {
+        Ok(())
+    };
+
+    if let Some(ref bk_url) = backup {
+        // Mirror account registration to backup server so failover & dual-upload work immediately.
+        let _ = register_at_url_async(bk_url, meta, pubkey).await;
+    }
+
+    primary_res
 }
 
 pub async fn pull_with_token_async(
@@ -804,36 +850,51 @@ pub async fn pull_with_token_async(
     Ok(out)
 }
 
-pub async fn authenticate_with_bundle_async(
-    meta: &VaultMeta,
+pub async fn authenticate_at_url_async(
+    base_url: &str,
+    email: &str,
+    allow_insecure_local: bool,
     bundle: &AuthOnlyBundle,
 ) -> Result<String, VaultError> {
-    let base = meta.server_url.trim_end_matches('/');
-    let email = meta.email.trim().to_lowercase();
+    let base = base_url.trim().trim_end_matches('/');
+    let email_clean = email.trim().to_lowercase();
     let ch = net_sync::post_json(
         &format!("{}/api/auth/challenge", base),
         None,
-        &json!({ "email": email }),
-        meta.allow_insecure_local,
+        &json!({ "email": email_clean }),
+        allow_insecure_local,
     )
     .await?;
     let challenge = ch
         .get("challenge")
         .and_then(|v| v.as_str())
         .ok_or(VaultError::MissingChallenge)?;
-    let sig = crypto::sign_auth_challenge(&bundle.auth_ed25519_seed, &email, challenge)
+    let sig = crypto::sign_auth_challenge(&bundle.auth_ed25519_seed, &email_clean, challenge)
         .map_err(VaultError::Crypto)?;
     let ver = net_sync::post_json(
         &format!("{}/api/auth/verify", base),
         None,
-        &json!({ "email": email, "signature": sig }),
-        meta.allow_insecure_local,
+        &json!({ "email": email_clean, "signature": sig }),
+        allow_insecure_local,
     )
     .await?;
     ver.get("token")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .ok_or(VaultError::AuthFailed)
+}
+
+pub async fn authenticate_with_bundle_async(
+    meta: &VaultMeta,
+    bundle: &AuthOnlyBundle,
+) -> Result<String, VaultError> {
+    authenticate_at_url_async(
+        &meta.server_url,
+        &meta.email,
+        meta.allow_insecure_local,
+        bundle,
+    )
+    .await
 }
 
 pub const COLD_BACKUP_FORMAT_V2: &str = "aegis-cold-backup-v2";
@@ -1001,6 +1062,54 @@ pub fn format_emergency_kit(
     )
 }
 
+struct RekeyRemotePayload<'a> {
+    email: &'a str,
+    allow_insecure_local: bool,
+    old_bundle: &'a AuthOnlyBundle,
+    new_salt_b64: &'a str,
+    new_auth_pubkey: &'a str,
+    new_wrapped_vk: &'a WrappedVaultKey,
+}
+
+async fn rekey_at_url_async(
+    base_url: &str,
+    old_token: &str,
+    payload: &RekeyRemotePayload<'_>,
+) -> Result<(), VaultError> {
+    let base = base_url.trim().trim_end_matches('/');
+    let email_clean = payload.email.trim().to_lowercase();
+    let ch = net_sync::post_json(
+        &format!("{}/api/auth/challenge", base),
+        Some(old_token),
+        &json!({ "email": email_clean }),
+        payload.allow_insecure_local,
+    )
+    .await?;
+    let challenge = ch
+        .get("challenge")
+        .and_then(|v| v.as_str())
+        .ok_or(VaultError::MissingChallenge)?;
+    let current_signature = crypto::sign_auth_challenge(
+        &payload.old_bundle.auth_ed25519_seed,
+        &email_clean,
+        challenge,
+    )
+    .map_err(VaultError::Crypto)?;
+    net_sync::post_json(
+        &format!("{}/api/auth/rekey", base),
+        Some(old_token),
+        &json!({
+            "currentSignature": current_signature,
+            "newSaltB64": payload.new_salt_b64,
+            "newAuthPubKey": payload.new_auth_pubkey,
+            "newWrappedVaultKey": payload.new_wrapped_vk
+        }),
+        payload.allow_insecure_local,
+    )
+    .await?;
+    Ok(())
+}
+
 pub async fn rekey_and_sync_async(
     mut meta: VaultMeta,
     mut existing_vk: [u8; 32],
@@ -1014,6 +1123,18 @@ pub async fn rekey_and_sync_async(
         authenticate_with_bundle_async(&meta, &old_bundle)
             .await
             .ok()
+    };
+    let backup_url = if meta.local_only {
+        None
+    } else {
+        normalized_backup_url(&meta)
+    };
+    let old_backup_token = if let Some(ref bk) = backup_url {
+        authenticate_at_url_async(bk, &meta.email, meta.allow_insecure_local, &old_bundle)
+            .await
+            .ok()
+    } else {
+        None
     };
 
     let email_for_kdf = meta.email.clone();
@@ -1054,37 +1175,28 @@ pub async fn rekey_and_sync_async(
         .await
         .map_err(|e| VaultError::Crypto(e.to_string()))??;
 
+    let rekey_payload = RekeyRemotePayload {
+        email: &meta.email,
+        allow_insecure_local: meta.allow_insecure_local,
+        old_bundle: &old_bundle,
+        new_salt_b64: &new_salt_b64,
+        new_auth_pubkey: &new_auth_pubkey,
+        new_wrapped_vk: &new_wrapped_vk,
+    };
+
     let mut synced = false;
     if let Some(tok) = old_token {
-        let base = meta.server_url.trim_end_matches('/');
-        let email = meta.email.trim().to_lowercase();
-        let ch = net_sync::post_json(
-            &format!("{}/api/auth/challenge", base),
-            Some(&tok),
-            &json!({ "email": email }),
-            meta.allow_insecure_local,
-        )
-        .await?;
-        let challenge = ch
-            .get("challenge")
-            .and_then(|v| v.as_str())
-            .ok_or(VaultError::MissingChallenge)?;
-        let current_signature =
-            crypto::sign_auth_challenge(&old_bundle.auth_ed25519_seed, &email, challenge)
-                .map_err(VaultError::Crypto)?;
-        net_sync::post_json(
-            &format!("{}/api/auth/rekey", base),
-            Some(&tok),
-            &json!({
-                "currentSignature": current_signature,
-                "newSaltB64": new_salt_b64,
-                "newAuthPubKey": new_auth_pubkey,
-                "newWrappedVaultKey": new_wrapped_vk
-            }),
-            meta.allow_insecure_local,
-        )
-        .await?;
+        rekey_at_url_async(&meta.server_url, &tok, &rekey_payload).await?;
         synced = true;
+    }
+
+    if let (Some(bk_url), Some(bk_tok)) = (backup_url, old_backup_token) {
+        if rekey_at_url_async(&bk_url, &bk_tok, &rekey_payload)
+            .await
+            .is_ok()
+        {
+            synced = true;
+        }
     }
 
     meta.salt_b64 = new_salt_b64;
@@ -1102,12 +1214,14 @@ pub async fn rekey_and_sync_async(
     Ok((meta, new_session, synced))
 }
 
-pub async fn purge_server_tombstones_async(
-    meta: VaultMeta,
-    bundle: AuthOnlyBundle,
+async fn purge_at_url_async(
+    base_url: &str,
+    meta: &VaultMeta,
+    bundle: &AuthOnlyBundle,
 ) -> Result<u64, VaultError> {
-    let base = meta.server_url.trim_end_matches('/');
-    let token = authenticate_with_bundle_async(&meta, &bundle).await?;
+    let base = base_url.trim().trim_end_matches('/');
+    let token =
+        authenticate_at_url_async(base, &meta.email, meta.allow_insecure_local, bundle).await?;
     let res = net_sync::post_json(
         &format!("{}/api/sync/purge", base),
         Some(&token),
@@ -1116,6 +1230,35 @@ pub async fn purge_server_tombstones_async(
     )
     .await?;
     Ok(res.get("purged").and_then(|v| v.as_u64()).unwrap_or(0))
+}
+
+pub async fn purge_server_tombstones_async(
+    meta: VaultMeta,
+    bundle: AuthOnlyBundle,
+) -> Result<u64, VaultError> {
+    let primary = meta.server_url.trim().trim_end_matches('/').to_string();
+    let backup = normalized_backup_url(&meta);
+    let primary_res = if !primary.is_empty() {
+        Some(purge_at_url_async(&primary, &meta, &bundle).await)
+    } else {
+        None
+    };
+
+    // Always mirror tombstone purges to backup server as well.
+    let backup_res = if let Some(ref bk) = backup {
+        Some(purge_at_url_async(bk, &meta, &bundle).await)
+    } else {
+        None
+    };
+
+    match (primary_res, backup_res) {
+        (Some(Ok(n)), _) => Ok(n),
+        (Some(Err(e)), Some(Ok(bn))) if e.is_unavailable() => Ok(bn),
+        (Some(Err(e)), _) => Err(e),
+        (None, Some(Ok(bn))) => Ok(bn),
+        (None, Some(Err(e))) => Err(e),
+        (None, None) => Ok(0),
+    }
 }
 
 pub async fn run_breach_audit_async(
@@ -1156,6 +1299,7 @@ pub async fn run_breach_audit_async(
 pub async fn restore_from_server_async(
     email: String,
     server_url: String,
+    backup_server_url: String,
     allow_insecure_local: bool,
     mut master_pw: String,
     mut secret_key: String,
@@ -1169,22 +1313,65 @@ pub async fn restore_from_server_async(
     ),
     VaultError,
 > {
-    let base = server_url.trim_end_matches('/').to_string();
+    let primary_base = server_url.trim().trim_end_matches('/').to_string();
+    let backup_base = backup_server_url.trim().trim_end_matches('/').to_string();
     let email_clean = email.trim().to_lowercase();
-    let ch = net_sync::post_json(
-        &format!("{}/api/auth/challenge", base),
-        None,
-        &json!({ "email": email_clean }),
-        allow_insecure_local,
-    )
-    .await;
-    let ch = match ch {
-        Ok(v) => v,
-        Err(e) => {
-            master_pw.zeroize();
-            secret_key.zeroize();
-            return Err(VaultError::from(e));
+
+    let (active_base, ch) = if !primary_base.is_empty() {
+        match net_sync::post_json(
+            &format!("{}/api/auth/challenge", primary_base),
+            None,
+            &json!({ "email": email_clean }),
+            allow_insecure_local,
+        )
+        .await
+        {
+            Ok(v) => (primary_base.clone(), v),
+            Err(e)
+                if e.is_unavailable() && !backup_base.is_empty() && backup_base != primary_base =>
+            {
+                match net_sync::post_json(
+                    &format!("{}/api/auth/challenge", backup_base),
+                    None,
+                    &json!({ "email": email_clean }),
+                    allow_insecure_local,
+                )
+                .await
+                {
+                    Ok(v) => (backup_base.clone(), v),
+                    Err(be) => {
+                        master_pw.zeroize();
+                        secret_key.zeroize();
+                        return Err(VaultError::from(be));
+                    }
+                }
+            }
+            Err(e) => {
+                master_pw.zeroize();
+                secret_key.zeroize();
+                return Err(VaultError::from(e));
+            }
         }
+    } else if !backup_base.is_empty() {
+        match net_sync::post_json(
+            &format!("{}/api/auth/challenge", backup_base),
+            None,
+            &json!({ "email": email_clean }),
+            allow_insecure_local,
+        )
+        .await
+        {
+            Ok(v) => (backup_base.clone(), v),
+            Err(be) => {
+                master_pw.zeroize();
+                secret_key.zeroize();
+                return Err(VaultError::from(be));
+            }
+        }
+    } else {
+        master_pw.zeroize();
+        secret_key.zeroize();
+        return Err(VaultError::ServerNotConfigured);
     };
     let challenge = ch
         .get("challenge")
@@ -1252,7 +1439,7 @@ pub async fn restore_from_server_async(
     .map_err(|e| VaultError::Crypto(e.to_string()))??;
 
     let ver = net_sync::post_json(
-        &format!("{}/api/auth/verify", base),
+        &format!("{}/api/auth/verify", active_base),
         None,
         &json!({ "email": email_clean, "signature": sig }),
         allow_insecure_local,
@@ -1263,7 +1450,7 @@ pub async fn restore_from_server_async(
         .and_then(|v| v.as_str())
         .ok_or(VaultError::MissingToken)?;
 
-    let pulled = pull_with_token_async(&base, token, 0, allow_insecure_local).await?;
+    let pulled = pull_with_token_async(&active_base, token, 0, allow_insecure_local).await?;
 
     tokio::task::spawn_blocking(move || {
         let mut records = Vec::new();
@@ -1273,7 +1460,8 @@ pub async fn restore_from_server_async(
         let mut meta = VaultMeta {
             email: email_clean,
             salt_b64,
-            server_url: base,
+            server_url: primary_base,
+            backup_server_url: backup_base,
             local_only: false,
             allow_insecure_local,
             wrapped_vault_key: wrapped_vk,
@@ -1294,13 +1482,14 @@ pub async fn restore_from_server_async(
     .map_err(|e| VaultError::Crypto(e.to_string()))?
 }
 
-async fn auth_or_register_async(
+async fn auth_or_register_at_url_async(
+    base_url: &str,
     meta: &VaultMeta,
     bundle: &AuthOnlyBundle,
 ) -> Result<String, VaultError> {
-    let base = meta.server_url.trim_end_matches('/');
+    let base = base_url.trim().trim_end_matches('/');
     let allow_http = meta.allow_insecure_local;
-    match authenticate_with_bundle_async(meta, bundle).await {
+    match authenticate_at_url_async(base, &meta.email, allow_http, bundle).await {
         Ok(t) => Ok(t),
         Err(VaultError::NetSync(ref e)) if e.is_not_found() => {
             let email = meta.email.trim().to_lowercase();
@@ -1327,21 +1516,97 @@ async fn auth_or_register_async(
     }
 }
 
-pub async fn run_bg_sync_job_async(
-    meta: VaultMeta,
-    bundle: AuthOnlyBundle,
-    cached_token: Option<String>,
-    dirty_records: Vec<StoredEncryptedRecord>,
-) -> Result<BgSyncResult, VaultError> {
-    if meta.local_only || meta.server_url.trim().is_empty() {
-        return Err(VaultError::LocalOnly);
-    }
-    let base = meta.server_url.trim_end_matches('/');
+/// Pushes uploads & tombstones to a backup server, automatically reconciling independent
+/// backup revision numbers via one conflict-retry pass so authoritative writes mirror cleanly.
+async fn mirror_push_to_backup_async(
+    backup_base: &str,
+    meta: &VaultMeta,
+    bundle: &AuthOnlyBundle,
+    cached_backup_token: Option<String>,
+    records_to_push: &[StoredEncryptedRecord],
+) -> Result<String, VaultError> {
     let allow_http = meta.allow_insecure_local;
+    let mut bk_token = match cached_backup_token {
+        Some(t) => t,
+        None => auth_or_register_at_url_async(backup_base, meta, bundle).await?,
+    };
+    if records_to_push.is_empty() {
+        return Ok(bk_token);
+    }
 
+    let push_url = format!("{}/api/sync/push", backup_base);
+    let build_payload = |recs: &[StoredEncryptedRecord], rev_overrides: &HashMap<String, i64>| {
+        let items: Vec<_> = recs
+            .iter()
+            .map(|r| {
+                let base_rev = rev_overrides.get(&r.item_id).copied().unwrap_or(r.revision);
+                json!({
+                    "itemId": r.item_id,
+                    "envelope": r.envelope,
+                    "baseRevision": base_rev,
+                    "deleted": r.deleted
+                })
+            })
+            .collect();
+        json!({ "items": items })
+    };
+
+    let empty_map = HashMap::new();
+    let push_body = build_payload(records_to_push, &empty_map);
+    let push_res =
+        match net_sync::post_json(&push_url, Some(&bk_token), &push_body, allow_http).await {
+            Ok(v) => v,
+            Err(e) if e.is_revoked() => return Err(VaultError::from(e)),
+            Err(e) if e.is_unauthorized() => {
+                bk_token = auth_or_register_at_url_async(backup_base, meta, bundle).await?;
+                net_sync::post_json(&push_url, Some(&bk_token), &push_body, allow_http).await?
+            }
+            Err(e) => return Err(VaultError::from(e)),
+        };
+
+    // If backup D1 had higher revision numbers than primary's baseRevision, retry those items once
+    // with the backup server's reported serverRevision so uploads/deletes stay mirrored.
+    if let Some(conflicts) = push_res.get("conflicts").and_then(|v| v.as_array()) {
+        if !conflicts.is_empty() {
+            let mut overrides = HashMap::new();
+            for c in conflicts {
+                if let (Some(id), Some(srev)) = (
+                    c.get("itemId").and_then(|v| v.as_str()),
+                    c.get("serverRevision").and_then(|v| v.as_i64()),
+                ) {
+                    overrides.insert(id.to_string(), srev);
+                }
+            }
+            if !overrides.is_empty() {
+                let retry_recs: Vec<StoredEncryptedRecord> = records_to_push
+                    .iter()
+                    .filter(|r| overrides.contains_key(&r.item_id))
+                    .cloned()
+                    .collect();
+                if !retry_recs.is_empty() {
+                    let retry_body = build_payload(&retry_recs, &overrides);
+                    let _ =
+                        net_sync::post_json(&push_url, Some(&bk_token), &retry_body, allow_http)
+                            .await;
+                }
+            }
+        }
+    }
+
+    Ok(bk_token)
+}
+
+async fn sync_single_primary_async(
+    primary_base: &str,
+    meta: &VaultMeta,
+    bundle: &AuthOnlyBundle,
+    cached_token: Option<String>,
+    dirty_records: &[StoredEncryptedRecord],
+) -> Result<(String, Vec<(String, i64, i64)>, Vec<StoredEncryptedRecord>), VaultError> {
+    let allow_http = meta.allow_insecure_local;
     let mut token = match cached_token {
         Some(t) => t,
-        None => auth_or_register_async(&meta, &bundle).await?,
+        None => auth_or_register_at_url_async(primary_base, meta, bundle).await?,
     };
 
     let mut accepted_out = Vec::new();
@@ -1351,14 +1616,14 @@ pub async fn run_bg_sync_job_async(
             .iter()
             .map(|r| json!({ "itemId": r.item_id, "envelope": r.envelope, "baseRevision": r.revision, "deleted": r.deleted }))
             .collect();
-        let push_url = format!("{}/api/sync/push", base);
+        let push_url = format!("{}/api/sync/push", primary_base);
         let push_body = json!({ "items": dirty_items });
         let push_res =
             match net_sync::post_json(&push_url, Some(&token), &push_body, allow_http).await {
                 Ok(v) => v,
                 Err(e) if e.is_revoked() => return Err(VaultError::from(e)),
                 Err(e) if e.is_unauthorized() => {
-                    token = auth_or_register_async(&meta, &bundle).await?;
+                    token = auth_or_register_at_url_async(primary_base, meta, bundle).await?;
                     net_sync::post_json(&push_url, Some(&token), &push_body, allow_http).await?
                 }
                 Err(e) => return Err(VaultError::from(e)),
@@ -1386,20 +1651,114 @@ pub async fn run_bg_sync_job_async(
     } else {
         meta.last_pull_since.max(0)
     };
-    let remote = match pull_with_token_async(base, &token, pull_since, allow_http).await {
+    let remote = match pull_with_token_async(primary_base, &token, pull_since, allow_http).await {
         Ok(r) => r,
         Err(e) if e.is_revoked() => return Err(e),
         Err(VaultError::NetSync(ref e)) if e.is_unauthorized() => {
-            token = auth_or_register_async(&meta, &bundle).await?;
-            pull_with_token_async(base, &token, pull_since, allow_http).await?
+            token = auth_or_register_at_url_async(primary_base, meta, bundle).await?;
+            pull_with_token_async(primary_base, &token, pull_since, allow_http).await?
         }
         Err(e) => return Err(e),
     };
 
+    Ok((token, accepted_out, remote))
+}
+
+pub async fn run_bg_sync_job_async(
+    meta: VaultMeta,
+    bundle: AuthOnlyBundle,
+    cached_token: Option<String>,
+    cached_backup_token: Option<String>,
+    dirty_records: Vec<StoredEncryptedRecord>,
+    backup_mirror_records: Vec<StoredEncryptedRecord>,
+) -> Result<BgSyncResult, VaultError> {
+    if !has_configured_sync_server(&meta) {
+        return Err(VaultError::LocalOnly);
+    }
+    let primary_base = meta.server_url.trim().trim_end_matches('/').to_string();
+    let backup_base = normalized_backup_url(&meta);
+    let allow_http = meta.allow_insecure_local;
+
+    let mut primary_err: Option<VaultError> = None;
+    if !primary_base.is_empty() {
+        match sync_single_primary_async(
+            &primary_base,
+            &meta,
+            &bundle,
+            cached_token.clone(),
+            &dirty_records,
+        )
+        .await
+        {
+            Ok((token, accepted, remote)) => {
+                // Primary succeeded: mirror uploads/deletes (or full snapshot if newly configured) to backup.
+                let next_backup_token = if let Some(ref bk) = backup_base {
+                    let mirror_batch = if !backup_mirror_records.is_empty() {
+                        &backup_mirror_records
+                    } else {
+                        &dirty_records
+                    };
+                    mirror_push_to_backup_async(
+                        bk,
+                        &meta,
+                        &bundle,
+                        cached_backup_token.clone(),
+                        mirror_batch,
+                    )
+                    .await
+                    .ok()
+                    .or(cached_backup_token)
+                } else {
+                    cached_backup_token
+                };
+
+                return Ok(BgSyncResult {
+                    token: Some(token),
+                    backup_token: next_backup_token,
+                    accepted,
+                    remote,
+                    used_backup: false,
+                });
+            }
+            Err(e) => {
+                if !e.is_unavailable() || backup_base.is_none() {
+                    return Err(e);
+                }
+                primary_err = Some(e);
+            }
+        }
+    }
+
+    // Failover path: only reached when primary is unavailable (force majeure) or empty AND backup is configured.
+    let Some(bk) = backup_base else {
+        return Err(primary_err.unwrap_or(VaultError::ServerNotConfigured));
+    };
+
+    let push_batch = if !backup_mirror_records.is_empty() {
+        &backup_mirror_records
+    } else {
+        &dirty_records
+    };
+    let mut bk_token =
+        mirror_push_to_backup_async(&bk, &meta, &bundle, cached_backup_token, push_batch).await?;
+
+    let remote = match pull_with_token_async(&bk, &bk_token, 0, allow_http).await {
+        Ok(r) => r,
+        Err(e) if e.is_revoked() => return Err(e),
+        Err(VaultError::NetSync(ref e)) if e.is_unauthorized() => {
+            bk_token = auth_or_register_at_url_async(&bk, &meta, &bundle).await?;
+            pull_with_token_async(&bk, &bk_token, 0, allow_http).await?
+        }
+        Err(e) => return Err(e),
+    };
+
+    // Keep `accepted` empty on failover so local dirty records remain queued for upload once primary recovers.
     Ok(BgSyncResult {
-        token,
-        accepted: accepted_out,
+        token: cached_token,
+        backup_token: Some(bk_token),
+        accepted: Vec::new(),
         remote,
+        used_backup: true,
     })
 }
 
@@ -1734,6 +2093,7 @@ mod tests {
             email: email.into(),
             salt_b64: salt,
             server_url: String::new(),
+            backup_server_url: String::new(),
             local_only: true,
             allow_insecure_local: false,
             wrapped_vault_key: wrapped_vk,
@@ -1819,5 +2179,318 @@ mod tests {
 
         let msg_destroyed = format_unlock_error(Lang::EnUs, 10, true, true);
         assert!(msg_destroyed.contains("cleared") || msg_destroyed.contains("shredded"));
+    }
+
+    #[test]
+    fn backup_server_dual_uploads_deletes_and_fails_over_only_on_outage() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        #[derive(Clone, Copy)]
+        enum MockMode {
+            Healthy,
+            Outage503,
+            Revoked401,
+        }
+
+        async fn spawn_mock_sync_server(
+            mode: MockMode,
+            pull_items: Vec<StoredEncryptedRecord>,
+        ) -> (String, Arc<Mutex<Vec<(String, bool)>>>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let pushed = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+            let pushed_clone = Arc::clone(&pushed);
+            let pull_json = serde_json::to_value(&pull_items).unwrap();
+
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let pushed_inner = Arc::clone(&pushed_clone);
+                    let pull_val = pull_json.clone();
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut header_end = None;
+                        let mut content_len = 0usize;
+                        loop {
+                            let Ok(n) = sock.read(&mut tmp).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if header_end.is_none() {
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    header_end = Some(pos + 4);
+                                    let head = String::from_utf8_lossy(&buf[..pos]);
+                                    for line in head.lines() {
+                                        if let Some((k, v)) = line.split_once(':') {
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                content_len = v.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(he) = header_end {
+                                if buf.len() >= he + content_len {
+                                    break;
+                                }
+                            }
+                        }
+                        let Some(he) = header_end else {
+                            return;
+                        };
+                        let head = String::from_utf8_lossy(&buf[..he]);
+                        let path = head
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let body_slice = &buf[he..buf.len().min(he + content_len)];
+                        let body_val: serde_json::Value =
+                            serde_json::from_slice(body_slice).unwrap_or_default();
+
+                        let (status, resp_body) = match mode {
+                            MockMode::Outage503 => (
+                                "503 Service Unavailable",
+                                json!({ "error": "upstream unavailable" }),
+                            ),
+                            MockMode::Revoked401 => (
+                                "401 Unauthorized",
+                                json!({ "error": "Session revoked by kill-switch", "revoked": true }),
+                            ),
+                            MockMode::Healthy => match path {
+                                "/api/auth/challenge" => {
+                                    ("200 OK", json!({ "challenge": "test-challenge-nonce" }))
+                                }
+                                "/api/auth/verify" => ("200 OK", json!({ "token": "tok-mock" })),
+                                "/api/sync/push" => {
+                                    let mut accepted = Vec::new();
+                                    if let Some(items) =
+                                        body_val.get("items").and_then(|v| v.as_array())
+                                    {
+                                        let mut guard = pushed_inner.lock().unwrap();
+                                        for it in items {
+                                            let id = it
+                                                .get("itemId")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("")
+                                                .to_string();
+                                            let del = it
+                                                .get("deleted")
+                                                .and_then(|v| v.as_bool())
+                                                .unwrap_or(false);
+                                            guard.push((id.clone(), del));
+                                            accepted.push(json!({
+                                                "itemId": id,
+                                                "revision": 2,
+                                                "updatedAt": 5000
+                                            }));
+                                        }
+                                    }
+                                    ("200 OK", json!({ "accepted": accepted, "conflicts": [] }))
+                                }
+                                "/api/sync/pull" => ("200 OK", json!({ "items": pull_val })),
+                                _ => ("404 Not Found", json!({ "error": "Not found" })),
+                            },
+                        };
+
+                        let body_bytes = resp_body.to_string();
+                        let http = format!(
+                            "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            status,
+                            body_bytes.len(),
+                            body_bytes
+                        );
+                        let _ = sock.write_all(http.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                    });
+                }
+            });
+
+            (format!("http://{}", addr), pushed)
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let salt = password_tools::generate_salt_b64();
+            let sk = password_tools::generate_secret_key();
+            let (mut sess, wrapped) =
+                VaultSession::create_new("failover@aegis.dev", "MasterPass#2026!", &sk, &salt)
+                    .unwrap();
+            let bundle = sess.auth_bundle().unwrap();
+            let canary = sess.create_canary().unwrap();
+
+            let svc_save = VaultServiceSecret {
+                id: "svc-upload-1".into(),
+                category: "login".into(),
+                title: "GitHub".into(),
+                url: "https://github.com".into(),
+                favorite: false,
+                is_honeypot: false,
+                trashed_at: None,
+                accounts: vec![],
+                updated_at: 3000,
+            };
+            let dirty_save = StoredEncryptedRecord {
+                item_id: svc_save.id.clone(),
+                envelope: sess.encrypt_service(&svc_save).unwrap(),
+                revision: 1,
+                deleted: false,
+                updated_at: 3000,
+                dirty: true,
+            };
+            let dirty_delete = StoredEncryptedRecord {
+                item_id: "svc-delete-2".into(),
+                envelope: sess.shred_envelope("svc-delete-2").unwrap(),
+                revision: 1,
+                deleted: true,
+                updated_at: 3100,
+                dirty: true,
+            };
+            let primary_only_rec = StoredEncryptedRecord {
+                item_id: "svc-from-primary".into(),
+                envelope: sess
+                    .encrypt_service(&VaultServiceSecret {
+                        id: "svc-from-primary".into(),
+                        category: "login".into(),
+                        title: "Primary Item".into(),
+                        url: String::new(),
+                        favorite: false,
+                        is_honeypot: false,
+                        trashed_at: None,
+                        accounts: vec![],
+                        updated_at: 4000,
+                    })
+                    .unwrap(),
+                revision: 1,
+                deleted: false,
+                updated_at: 4000,
+                dirty: false,
+            };
+            let backup_only_rec = StoredEncryptedRecord {
+                item_id: "svc-from-backup".into(),
+                envelope: sess
+                    .encrypt_service(&VaultServiceSecret {
+                        id: "svc-from-backup".into(),
+                        category: "login".into(),
+                        title: "Backup Item".into(),
+                        url: String::new(),
+                        favorite: false,
+                        is_honeypot: false,
+                        trashed_at: None,
+                        accounts: vec![],
+                        updated_at: 4100,
+                    })
+                    .unwrap(),
+                revision: 1,
+                deleted: false,
+                updated_at: 4100,
+                dirty: false,
+            };
+
+            // 1) Primary healthy: pulls from primary ONLY, but mirrors uploads AND deletes to BOTH.
+            let (p_url, p_pushed) =
+                spawn_mock_sync_server(MockMode::Healthy, vec![primary_only_rec.clone()]).await;
+            let (b_url, b_pushed) =
+                spawn_mock_sync_server(MockMode::Healthy, vec![backup_only_rec.clone()]).await;
+
+            let meta = VaultMeta {
+                email: "failover@aegis.dev".into(),
+                salt_b64: salt.clone(),
+                server_url: p_url,
+                backup_server_url: b_url.clone(),
+                local_only: false,
+                allow_insecure_local: true,
+                wrapped_vault_key: wrapped.clone(),
+                auto_sync: true,
+                require_phone_approval: false,
+                meta_policy_mac: String::new(),
+                duress_hash: String::new(),
+                last_pull_since: 0,
+                canary_envelope: canary.clone(),
+            };
+
+            let res1 = run_bg_sync_job_async(
+                meta.clone(),
+                bundle.clone(),
+                Some("tok-p".into()),
+                Some("tok-b".into()),
+                vec![dirty_save.clone(), dirty_delete.clone()],
+                Vec::new(),
+            )
+            .await
+            .expect("healthy primary sync");
+
+            assert!(!res1.used_backup);
+            assert_eq!(res1.remote.len(), 1);
+            assert_eq!(res1.remote[0].item_id, "svc-from-primary");
+            assert_eq!(
+                *p_pushed.lock().unwrap(),
+                vec![
+                    ("svc-upload-1".to_string(), false),
+                    ("svc-delete-2".to_string(), true)
+                ]
+            );
+            assert_eq!(
+                *b_pushed.lock().unwrap(),
+                vec![
+                    ("svc-upload-1".to_string(), false),
+                    ("svc-delete-2".to_string(), true)
+                ]
+            );
+
+            // 2) Primary 503 outage: automatically fails over to backup to pull & upload.
+            let (down_url, _) = spawn_mock_sync_server(MockMode::Outage503, Vec::new()).await;
+            let mut meta_outage = meta.clone();
+            meta_outage.server_url = down_url;
+            b_pushed.lock().unwrap().clear();
+
+            let res2 = run_bg_sync_job_async(
+                meta_outage,
+                bundle.clone(),
+                Some("tok-p".into()),
+                Some("tok-b".into()),
+                vec![dirty_save.clone()],
+                Vec::new(),
+            )
+            .await
+            .expect("failover to backup on 503");
+
+            assert!(res2.used_backup);
+            assert!(res2.accepted.is_empty());
+            assert_eq!(res2.remote.len(), 1);
+            assert_eq!(res2.remote[0].item_id, "svc-from-backup");
+            assert_eq!(
+                *b_pushed.lock().unwrap(),
+                vec![("svc-upload-1".to_string(), false)]
+            );
+
+            // 3) Primary returns 401 revoked: MUST NOT fail over to backup (security boundary).
+            let (revoked_url, _) = spawn_mock_sync_server(MockMode::Revoked401, Vec::new()).await;
+            let mut meta_revoked = meta;
+            meta_revoked.server_url = revoked_url;
+            let err3 = run_bg_sync_job_async(
+                meta_revoked,
+                bundle,
+                Some("tok-p".into()),
+                Some("tok-b".into()),
+                vec![dirty_save],
+                Vec::new(),
+            )
+            .await
+            .expect_err("revoked session must never failover");
+            assert!(err3.is_revoked());
+        });
     }
 }

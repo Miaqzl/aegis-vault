@@ -120,8 +120,8 @@ impl Palette {
                 surface_input: Color::WHITE,
                 border_subtle: rgb(0xE5, 0xE7, 0xEB),
                 border_strong: rgb(0xD0, 0xD7, 0xDE),
-                text: rgb(0x1F, 0x23, 0x28),
-                text_muted: rgb(0x65, 0x6D, 0x76),
+                text: rgb(0x11, 0x18, 0x27),
+                text_muted: rgb(0x4B, 0x55, 0x63),
                 digit_accent: rgb(0x09, 0x69, 0xDA),
                 symbol_accent: rgb(0xB4, 0x53, 0x09),
                 success: rgb(0x1A, 0x7F, 0x37),
@@ -172,8 +172,8 @@ impl Palette {
                 surface_input: Color::WHITE,
                 border_subtle: rgb(0xDF, 0xE7, 0xF3),
                 border_strong: rgb(0xC3, 0xD3, 0xE9),
-                text: rgb(0x17, 0x20, 0x30),
-                text_muted: rgb(0x5E, 0x6E, 0x85),
+                text: rgb(0x0F, 0x17, 0x2A),
+                text_muted: rgb(0x47, 0x55, 0x69),
                 digit_accent: rgb(0x1D, 0x4E, 0xD8),
                 symbol_accent: rgb(0xB4, 0x53, 0x09),
                 success: rgb(0x16, 0x80, 0x4A),
@@ -224,8 +224,8 @@ impl Palette {
                 surface_input: Color::WHITE,
                 border_subtle: rgb(0xE3, 0xE5, 0xF2),
                 border_strong: rgb(0xCA, 0xCE, 0xE6),
-                text: rgb(0x1B, 0x1D, 0x2A),
-                text_muted: rgb(0x63, 0x68, 0x7E),
+                text: rgb(0x13, 0x15, 0x24),
+                text_muted: rgb(0x4C, 0x51, 0x6B),
                 digit_accent: rgb(0x43, 0x55, 0xC8),
                 symbol_accent: rgb(0xB4, 0x53, 0x09),
                 success: rgb(0x16, 0x80, 0x4A),
@@ -276,8 +276,8 @@ impl Palette {
                 surface_input: Color::WHITE,
                 border_subtle: rgb(0xDC, 0xE7, 0xE0),
                 border_strong: rgb(0xC0, 0xD3, 0xC7),
-                text: rgb(0x18, 0x24, 0x1E),
-                text_muted: rgb(0x5B, 0x6E, 0x63),
+                text: rgb(0x10, 0x1C, 0x16),
+                text_muted: rgb(0x44, 0x58, 0x4D),
                 digit_accent: rgb(0x1D, 0x5F, 0xB4),
                 symbol_accent: rgb(0xB4, 0x53, 0x09),
                 success: rgb(0x1F, 0x7A, 0x4E),
@@ -328,8 +328,8 @@ impl Palette {
                 surface_input: Color::WHITE,
                 border_subtle: rgb(0xE8, 0xE1, 0xD8),
                 border_strong: rgb(0xD4, 0xC9, 0xBC),
-                text: rgb(0x26, 0x21, 0x1D),
-                text_muted: rgb(0x73, 0x68, 0x5F),
+                text: rgb(0x1C, 0x18, 0x15),
+                text_muted: rgb(0x57, 0x4E, 0x47),
                 digit_accent: rgb(0x25, 0x63, 0xEB),
                 symbol_accent: rgb(0xB4, 0x53, 0x09),
                 success: rgb(0x26, 0x7A, 0x4F),
@@ -743,6 +743,72 @@ pub fn text_editor_style(p: Palette) -> impl Fn(&Theme, text_editor::Status) -> 
             placeholder: p.text_muted,
             value: p.text,
             selection: p.primary_container,
+        }
+    }
+}
+
+pub fn window_frame_style(p: Palette, maximized: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(p.surface_base)),
+        border: Border {
+            color: if maximized {
+                Color::TRANSPARENT
+            } else {
+                p.border_strong
+            },
+            width: if maximized { 0.0 } else { 1.0 },
+            radius: 0.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn titlebar_style(p: Palette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(p.surface_rail)),
+        border: Border {
+            color: p.border_subtle,
+            width: 0.0,
+            radius: 0.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn titlebar_win_btn(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let bg = match status {
+            button::Status::Hovered => p.hover_bg,
+            button::Status::Pressed => p.secondary_container,
+            _ => Color::TRANSPARENT,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: p.text,
+            border: Border {
+                radius: 0.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
+
+pub fn titlebar_close_btn(p: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let (bg, fg) = match status {
+            button::Status::Hovered => (p.danger_bg, p.danger),
+            button::Status::Pressed => (rgba(0xDC, 0x26, 0x26, 0.28), p.danger),
+            _ => (Color::TRANSPARENT, p.text),
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: fg,
+            border: Border {
+                radius: 0.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
         }
     }
 }
