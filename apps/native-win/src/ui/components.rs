@@ -7,7 +7,7 @@ use iced::{Alignment, Color, Element, Font, Length, Point, Rectangle, Renderer, 
 use std::sync::OnceLock;
 
 const MONO_BOLD: Font = Font {
-    weight: Weight::Semibold,
+    weight: Weight::Bold,
     ..Font::MONOSPACE
 };
 
